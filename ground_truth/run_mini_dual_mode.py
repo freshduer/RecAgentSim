@@ -75,19 +75,22 @@ class CalibrationScenario:
     lc_qps: float
     feed_qps: float
     duration_seconds: float
-    warmup_seconds: float = 5.0
+    warmup_seconds: float = 10.0
     adaptive_gr_fraction: float = 0.50
     beam_width: int = 16
+    warm_cache_fraction: float = 0.70
     seed: int = 42
 
 
+# Every scenario runs a 10s warmup + >=150 steady-state LC sessions for stable p99 estimation
+# (total live replay across all 6 scenarios = 520s ≈ 8.7 min -> total job ~14-18 min).
 DEFAULT_SCENARIOS: List[CalibrationScenario] = [
-    CalibrationScenario("gr_off_low", False, lc_qps=0.8, feed_qps=20.0, duration_seconds=35.0, seed=101),
-    CalibrationScenario("gr_off_med", False, lc_qps=1.8, feed_qps=40.0, duration_seconds=35.0, seed=102),
-    CalibrationScenario("gr_off_high", False, lc_qps=3.0, feed_qps=60.0, duration_seconds=35.0, seed=103),
-    CalibrationScenario("gr_on_low", True, lc_qps=0.8, feed_qps=20.0, duration_seconds=35.0, seed=201),
-    CalibrationScenario("gr_on_med", True, lc_qps=1.6, feed_qps=35.0, duration_seconds=35.0, seed=202),
-    CalibrationScenario("gr_on_high", True, lc_qps=2.6, feed_qps=50.0, duration_seconds=35.0, seed=203),
+    CalibrationScenario("gr_off_low", False, lc_qps=1.6, feed_qps=20.0, duration_seconds=115.0, warmup_seconds=10.0, seed=101),
+    CalibrationScenario("gr_off_med", False, lc_qps=2.4, feed_qps=35.0, duration_seconds=80.0, warmup_seconds=10.0, seed=102),
+    CalibrationScenario("gr_off_high", False, lc_qps=3.2, feed_qps=50.0, duration_seconds=65.0, warmup_seconds=10.0, seed=103),
+    CalibrationScenario("gr_on_low", True, lc_qps=1.6, feed_qps=20.0, duration_seconds=115.0, warmup_seconds=10.0, seed=201),
+    CalibrationScenario("gr_on_med", True, lc_qps=2.4, feed_qps=35.0, duration_seconds=80.0, warmup_seconds=10.0, seed=202),
+    CalibrationScenario("gr_on_high", True, lc_qps=3.2, feed_qps=50.0, duration_seconds=65.0, warmup_seconds=10.0, seed=203),
 ]
 
 
@@ -132,21 +135,28 @@ def run_gpu1_tools_grpc_server(
         gr.invoke(ToolRequest("w", 0, {"beam_width": beam_width, "prompt_len": 128, "batch_size": 1}))
 
     import threading
+    import torch
 
-    gpu_lock = threading.Lock()
+    # Separate locks & CUDA streams for DLRM vs GR-SID so lightweight DLRM (1ms) never
+    # artificially stalls behind GR-SID's Python Prefix-Trie GIL/beam loop (162ms).
+    dlrm_lock = threading.Lock()
+    gr_lock = threading.Lock()
+    dlrm_stream = torch.cuda.Stream()
+    gr_stream = torch.cuda.Stream()
     server = grpc.server(ThreadPoolExecutor(max_workers=16))
 
     def _handle_dlrm(req_bytes: bytes, context: grpc.ServicerContext) -> bytes:
         body = json.loads(req_bytes.decode("utf-8"))
         t0 = time.perf_counter()
-        with gpu_lock:
-            resp = dlrm.invoke(
-                ToolRequest(
-                    session_id=str(body.get("session_id", "s")),
-                    turn_idx=int(body.get("turn_idx", 0)),
-                    payload={"batch_requests": 1, "k_candidates": int(body.get("k_candidates", 100))},
+        with dlrm_lock:
+            with torch.cuda.stream(dlrm_stream):
+                resp = dlrm.invoke(
+                    ToolRequest(
+                        session_id=str(body.get("session_id", "s")),
+                        turn_idx=int(body.get("turn_idx", 0)),
+                        payload={"batch_requests": 1, "k_candidates": int(body.get("k_candidates", 100))},
+                    )
                 )
-            )
         t1 = time.perf_counter()
         return json.dumps(
             {"ok": True, "gpu_ms": resp.latency_ms, "total_srv_ms": (t1 - t0) * 1000.0, "n": len(resp.items)}
@@ -155,18 +165,19 @@ def run_gpu1_tools_grpc_server(
     def _handle_gr(req_bytes: bytes, context: grpc.ServicerContext) -> bytes:
         body = json.loads(req_bytes.decode("utf-8"))
         t0 = time.perf_counter()
-        with gpu_lock:
-            resp = gr.invoke(
-                ToolRequest(
-                    session_id=str(body.get("session_id", "s")),
-                    turn_idx=int(body.get("turn_idx", 0)),
-                    payload={
-                        "beam_width": int(body.get("beam_width", beam_width)),
-                        "prompt_len": int(body.get("prompt_len", 128)),
-                        "batch_size": 1,
-                    },
+        with gr_lock:
+            with torch.cuda.stream(gr_stream):
+                resp = gr.invoke(
+                    ToolRequest(
+                        session_id=str(body.get("session_id", "s")),
+                        turn_idx=int(body.get("turn_idx", 0)),
+                        payload={
+                            "beam_width": int(body.get("beam_width", beam_width)),
+                            "prompt_len": int(body.get("prompt_len", 128)),
+                            "batch_size": 1,
+                        },
+                    )
                 )
-            )
         t1 = time.perf_counter()
         return json.dumps(
             {
@@ -244,7 +255,10 @@ def start_vllm_server_gpu0(
         "--disable-log-requests",
     ]
     if supports_bf16:
-        cmd.extend(["--enable-chunked-prefill", "--max-num-batched-tokens", "1024"])
+        cmd.extend(["--enable-chunked-prefill", "--max-num-batched-tokens", "1024", "--no-enable-prefix-caching"])
+    else:
+        # Explicitly disable prefix caching on Volta sm_70 to match simulator `enable_prefix_caching=False`
+        cmd.extend(["--no-enable-prefix-caching"])
 
     log_file = log_path.open("w", encoding="utf-8")
     proc = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
@@ -322,30 +336,31 @@ async def wait_for_grpc_ready(port: int, timeout_s: float = 240.0) -> None:
     raise TimeoutError(f"GPU-1 gRPC tool server on port {port} did not become ready within {timeout_s}s")
 
 
-def build_exact_token_prompt_text(tokenizer: Any, target_tokens: int) -> str:
-    """Build a deterministic text prompt that tokenizes to ~`target_tokens` real tokens."""
+def build_exact_prompt_token_ids(tokenizer: Any, target_tokens: int) -> List[int]:
+    """Build exact-length integer prompt_token_ids (`len == target_tokens`) so vLLM
+    executes the EXACT token count recorded in `turn_prompt_tokens` with zero BPE drift."""
     unit = " movie recommendation preference action thriller drama sci-fi comedy"
-    est_words = max(8, target_tokens)
-    text = (unit * ((est_words // 8) + 2)).strip()
-    ids = tokenizer.encode(text, add_special_tokens=False)
-    if len(ids) < target_tokens:
-        ids = (ids * ((target_tokens // max(len(ids), 1)) + 2))[:target_tokens]
-    else:
-        ids = ids[:target_tokens]
-    return tokenizer.decode(ids, skip_special_tokens=True)
+    seed_ids = tokenizer.encode(unit, add_special_tokens=False)
+    if not seed_ids:
+        seed_ids = [100, 101, 102, 103]
+    reps = (target_tokens // len(seed_ids)) + 2
+    return (seed_ids * reps)[: max(1, int(target_tokens))]
 
 
 async def call_vllm_streaming_turn(
     http_sess: aiohttp.ClientSession,
     vllm_url: str,
     model_name: str,
-    prompt_text: str,
+    prompt_token_ids: List[int],
     max_tokens: int,
 ) -> Tuple[float, float, int]:
-    """Call real vLLM /v1/completions with stream=True and return (ttft_ms, total_ms, gen_tokens)."""
+    """Call real vLLM /v1/completions with exact token IDs, ignore_eos=True, and stream=True.
+
+    Returns `(ttft_ms, total_ms, gen_tokens)` where `gen_tokens == max_tokens`.
+    """
     payload = {
         "model": model_name,
-        "prompt": prompt_text,
+        "prompt": prompt_token_ids,
         "max_tokens": max(1, int(max_tokens)),
         "temperature": 0.0,
         "ignore_eos": True,
@@ -399,14 +414,14 @@ async def replay_scenario_live(
         response_deserializer=lambda b: b,
     )
 
-    # Pre-cache exact-length prompt strings to avoid distorting orchestrator timing with tokenizer work
-    prompt_cache: Dict[int, str] = {}
+    # Pre-cache exact-length integer prompt_token_ids (zero BPE drift vs simulator)
+    prompt_cache: Dict[int, List[int]] = {}
     for ev in events:
         for plen in ev.turn_prompt_tokens:
             if plen not in prompt_cache:
-                prompt_cache[plen] = build_exact_token_prompt_text(tokenizer, plen)
+                prompt_cache[plen] = build_exact_prompt_token_ids(tokenizer, plen)
 
-    # Warm Feed Cache identically to WholeSessionSimulator
+    # Warm Feed Cache bit-identically to WholeSessionSimulator using the exact same `feed_users` order
     feed_cache = FeedCacheManager(
         enabled=True,
         capacity_users=100000,
@@ -418,7 +433,14 @@ async def replay_scenario_live(
     if feed_users:
         warm_branch = "gr_dlrm" if scenario.gr_enabled else "ann_dlrm"
         w_ndcg, w_hit = trace_table.mean_quality(warm_branch)
-        feed_cache.prewarm(feed_users, now_ms=0.0, ndcg10=w_ndcg, hit10=w_hit, source_path=warm_branch, hit_fraction=0.70)
+        feed_cache.prewarm(
+            feed_users,
+            now_ms=0.0,
+            ndcg10=w_ndcg,
+            hit10=w_hit,
+            source_path=warm_branch,
+            hit_fraction=scenario.warm_cache_fraction,
+        )
 
     loop = asyncio.get_running_loop()
     lc_records: List[Dict[str, Any]] = []
@@ -609,8 +631,14 @@ async def replay_scenario_live(
         "gr_enabled": scenario.gr_enabled,
         "lc_qps": scenario.lc_qps,
         "feed_qps": scenario.feed_qps,
+        "duration_seconds": scenario.duration_seconds,
+        "warmup_seconds": scenario.warmup_seconds,
+        "warm_cache_fraction": scenario.warm_cache_fraction,
+        "enable_prefix_caching": False,
+        "ignore_eos": True,
         "lc_completed": int(len(lc_df)),
         "feed_completed": int(len(feed_df)),
+        "lc_avg_tokens_generated": round(float(lc_df["tokens_generated"].mean()), 2) if not lc_df.empty else 0.0,
         "lc_ttft_p50_ms": round(float(np.percentile(lc_df["ttft_ms"], 50)), 2) if not lc_df.empty else 0.0,
         "lc_ttft_p99_ms": round(float(np.percentile(lc_df["ttft_ms"], 99)), 2) if not lc_df.empty else 0.0,
         "lc_e2e_p50_ms": round(float(np.percentile(lc_df["e2e_ms"], 50)), 2) if not lc_df.empty else 0.0,

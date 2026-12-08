@@ -166,6 +166,7 @@ class WholeSessionSimulator:
         sla_feed_fallback_ms: float = 100.0,
         warm_cache_fraction: float = 0.70,
         enable_prefix_caching: bool = False,
+        dlrm_max_batch_size: int = 32,
         seed: int = 42,
     ) -> None:
         self.topology = topology
@@ -180,6 +181,7 @@ class WholeSessionSimulator:
         self.sla_feed_fallback_ms = float(sla_feed_fallback_ms)
         self.warm_cache_fraction = float(warm_cache_fraction)
         self.enable_prefix_caching = bool(enable_prefix_caching)
+        self.dlrm_max_batch_size = max(1, int(dlrm_max_batch_size))
         self.rng = np.random.default_rng(seed)
 
         # Build TP=1 Small-LLM Replicas
@@ -205,8 +207,9 @@ class WholeSessionSimulator:
         dlrm_cfg = topology.tool_nodes["dlrm_ranker"]
         gr_cfg = topology.tool_nodes.get("gr_onerec")
 
-        # CPU ANN (FAISS IVF) serves concurrent threads per CPU replica; GPU DLRM/GR serialize per GPU replica
-        ann_conc_per_rep = 8 if "faiss" in str(ann_cfg.extra.get("backend", "faiss")).lower() else 2
+        # CPU ANN (FAISS IVF) serves up to 16 concurrent worker threads per CPU replica (matches ThreadPoolExecutor(16));
+        # GPU DLRM/GR serialize per GPU replica via explicit DES queueing so queueing is NEVER double-counted.
+        ann_conc_per_rep = 16 if "faiss" in str(ann_cfg.extra.get("backend", "faiss")).lower() else 2
         self.tool_pools: Dict[str, _ToolPoolState] = {
             "ann_search": _ToolPoolState("ann_search", ann_cfg.num_replicas, concurrency_per_replica=ann_conc_per_rep),
             "dlrm_ranker": _ToolPoolState("dlrm_ranker", dlrm_cfg.num_replicas, concurrency_per_replica=1),
@@ -547,14 +550,16 @@ class WholeSessionSimulator:
             pool.in_flight += 1
             pool.total_calls += 1
 
-            # Sample hardware-calibrated tool service latency
+            # Sample hardware-calibrated tool service latency (strictly no double-queueing:
+            # ANN clamps active thread-contention lookup to per-replica worker pool size <=16;
+            # DLRM uses synchronous single-batch GPU kernel time; GR uses conc=1 service time).
             if pool.tool_name == "ann_search":
-                service_ms = self.cal.tools.sample_ann_ms(pool.in_flight, self.rng)
+                service_ms = self.cal.tools.sample_ann_ms(min(pool.in_flight, 16), self.rng)
             elif pool.tool_name == "dlrm_ranker":
-                # Dynamic batching on DLRM GPU if multiple requests queued
+                # Dynamic batching on DLRM GPU up to dlrm_max_batch_size (1 for synchronous gRPC calibration)
                 batch_items = [payload]
                 enq_times = [enq_ms]
-                while pool.queue and len(batch_items) < 32:
+                while pool.queue and len(batch_items) < self.dlrm_max_batch_size:
                     _, e2, _, p2 = heapq.heappop(pool.queue)
                     batch_items.append(p2)
                     enq_times.append(e2)

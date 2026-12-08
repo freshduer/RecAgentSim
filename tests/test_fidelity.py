@@ -28,9 +28,13 @@ def _rel_err(sim_val: float, gt_val: float) -> float:
 
 
 def _build_2gpu_calibration_topology(gr_enabled: bool, beam_width: int = 16) -> TopologyConfig:
-    """Exact topology matching `ground_truth/run_mini_dual_mode.py` (GPU 0: 1x vLLM; GPU 1: DLRM + GR)."""
+    """Exact topology matching `ground_truth/run_mini_dual_mode.py`:
+    GPU 0: 1x vLLM HTTP server (FCFS continuous batching -> naive_colocate, no prefix caching on V100S);
+    GPU 1: separate-stream DLRM + optional GR-SID gRPC server;
+    Host CPU: 1M FAISS IVF (16 worker threads) + identical warm Feed Cache.
+    """
     return TopologyConfig(
-        cluster_mode="sota_prio",
+        cluster_mode="naive_colocate",
         orchestrator={"cpu_nodes": 1, "serialization": "grpc"},
         small_llm_pool=SmallLLMPoolConfig(
             model_name="Qwen2.5-3B-Instruct",
@@ -95,10 +99,13 @@ def test_simulator_fidelity_under_10pct_error() -> None:
             topology=topo,
             calibration=bundle,
             trace_table=trace_table,
-            enable_prefix_caching=False,  # Matches V100S sm_70 vLLM V0 server config
+            warm_cache_fraction=float(gt.get("warm_cache_fraction", 0.70)),
+            enable_prefix_caching=bool(gt.get("enable_prefix_caching", False)),
+            dlrm_max_batch_size=1,  # Matches synchronous bs=1 gRPC DLRM calls on GPU 1
             seed=42,
         )
-        res = sim.run(events, warmup_ms=5000.0)
+        warmup_ms = float(gt.get("warmup_seconds", 10.0)) * 1000.0
+        res = sim.run(events, warmup_ms=warmup_ms)
         s = res.summary
 
         err_p50 = _rel_err(s["lc_e2e_p50_ms"], gt["lc_e2e_p50_ms"])

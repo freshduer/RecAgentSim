@@ -231,3 +231,29 @@ def test_ground_truth_sbatch_hygiene() -> None:
     assert "-lt 50" in txt
     assert "1000000" in txt
     assert "tests/test_fidelity.py" in txt
+
+
+def test_calibration_alignment_invariants() -> None:
+    from ground_truth.run_mini_dual_mode import DEFAULT_SCENARIOS, build_exact_prompt_token_ids
+
+    class _FakeTok:
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return list(range(100, 100 + len(text.split())))
+
+    # 1) Exact prompt_token_ids length with zero BPE drift
+    for plen in (128, 192, 547, 833, 2048):
+        ids = build_exact_prompt_token_ids(_FakeTok(), plen)
+        assert len(ids) == plen and all(isinstance(x, int) for x in ids)
+
+    # 2) Every calibration scenario has >=10s warmup & >=150 steady-state LC sessions
+    assert len(DEFAULT_SCENARIOS) == 6
+    for sc in DEFAULT_SCENARIOS:
+        assert sc.warmup_seconds >= 10.0
+        steady_lc = (sc.duration_seconds - sc.warmup_seconds) * sc.lc_qps
+        assert steady_lc >= 150.0, f"{sc.name} has only {steady_lc:.1f} steady-state LC sessions"
+
+    # 3) Explicit --no-enable-prefix-caching & ignore_eos=True in ground-truth runner
+    gt_src = Path("ground_truth/run_mini_dual_mode.py").read_text(encoding="utf-8")
+    assert "--no-enable-prefix-caching" in gt_src
+    assert '"ignore_eos": True' in gt_src
+    assert '"prompt": prompt_token_ids' in gt_src
