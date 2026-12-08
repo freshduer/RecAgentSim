@@ -1,0 +1,134 @@
+"""Phase 2 Simulator Fidelity Assertions (<10% Relative Error vs 2x V100S Ground Truth).
+
+Replays the EXACT SAME deterministic Open-Loop Poisson Arrival Trace JSONL files
+(`data/ground_truth/trace_<scenario>.jsonl`) captured during `slurm/04_ground_truth.sbatch`
+through `WholeSessionSimulator` (zero magic scaling factors!), prints a full stage-by-stage
+attribution diff table, and asserts <10% relative error on LC E2E p50, E2E p99, and Goodput
+across both GR-disabled (`gr_off_*`) and GR-enabled (`gr_on_*`) topologies.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+
+from rec_sim.config import SmallLLMPoolConfig, ToolNodeConfig, TopologyConfig
+from rec_sim.core.session_engine import WholeSessionSimulator
+from rec_sim.core.vidur_adapter import HardwareCalibrationBundle
+from rec_sim.core.workload_generator import TrajectoryLookupTable, load_arrival_trace
+
+GT_SUMMARY_PATH = Path("data/ground_truth/gt_summary.json")
+
+
+def _rel_err(sim_val: float, gt_val: float) -> float:
+    return abs(sim_val - gt_val) / max(abs(gt_val), 1e-6)
+
+
+def _build_2gpu_calibration_topology(gr_enabled: bool, beam_width: int = 16) -> TopologyConfig:
+    """Exact topology matching `ground_truth/run_mini_dual_mode.py` (GPU 0: 1x vLLM; GPU 1: DLRM + GR)."""
+    return TopologyConfig(
+        cluster_mode="sota_prio",
+        orchestrator={"cpu_nodes": 1, "serialization": "grpc"},
+        small_llm_pool=SmallLLMPoolConfig(
+            model_name="Qwen2.5-3B-Instruct",
+            gpu_type="V100S-32GB",
+            tp_size=1,
+            num_replicas=1,
+            chunked_prefill_size=512,
+            kv_retention_policy="lru_recompute",
+            dram_offload_gb_per_replica=64.0,
+        ),
+        tool_nodes={
+            "ann_search": ToolNodeConfig(
+                name="ann_search", enabled=True, num_replicas=1, extra={"backend": "faiss_ivf"}
+            ),
+            "dlrm_ranker": ToolNodeConfig(
+                name="dlrm_ranker", enabled=True, num_replicas=1, gpu_type="V100S-32GB"
+            ),
+            "gr_onerec": ToolNodeConfig(
+                name="gr_onerec",
+                enabled=gr_enabled,
+                num_replicas=1,
+                gpu_type="V100S-32GB",
+                extra={"beam_width": beam_width},
+            ),
+        },
+        feed_cache={
+            "enabled": True,
+            "capacity_users": 100000,
+            "low_watermark_screens": 2,
+            "ttl_seconds": 300,
+            "forced_fallback_on_miss": True,
+        },
+    )
+
+
+@pytest.mark.skipif(
+    not GT_SUMMARY_PATH.exists(),
+    reason="Ground-truth calibration outputs not yet generated; run `sbatch slurm/04_ground_truth.sbatch` first.",
+)
+def test_simulator_fidelity_under_10pct_error() -> None:
+    gt_summaries: List[Dict[str, Any]] = json.loads(GT_SUMMARY_PATH.read_text(encoding="utf-8"))
+    assert len(gt_summaries) >= 2, "Expected both GR-disabled and GR-enabled calibration scenarios."
+
+    trace_table = TrajectoryLookupTable("data/traces/offline_trajectories.parquet")
+    bundle = HardwareCalibrationBundle(
+        model_name="Qwen2.5-3B-Instruct",
+        profile_dir="data/profiles",
+        ann_backend="faiss_ivf",
+        ann_catalog_size=1000000,
+        gr_beam_width=16,
+        orchestrator_transport="grpc",
+    )
+
+    failures: List[str] = []
+    print("\n================ Phase 2 Simulator vs 2x V100S Ground-Truth Fidelity Report ================")
+    for gt in gt_summaries:
+        name = gt["scenario"]
+        gr_enabled = bool(gt["gr_enabled"])
+        events = load_arrival_trace(gt["trace_path"])
+        topo = _build_2gpu_calibration_topology(gr_enabled=gr_enabled, beam_width=16)
+        sim = WholeSessionSimulator(
+            topology=topo,
+            calibration=bundle,
+            trace_table=trace_table,
+            enable_prefix_caching=False,  # Matches V100S sm_70 vLLM V0 server config
+            seed=42,
+        )
+        res = sim.run(events, warmup_ms=5000.0)
+        s = res.summary
+
+        err_p50 = _rel_err(s["lc_e2e_p50_ms"], gt["lc_e2e_p50_ms"])
+        err_p99 = _rel_err(s["lc_e2e_p99_ms"], gt["lc_e2e_p99_ms"])
+        err_gp = _rel_err(s["lc_goodput_qps"], gt["lc_goodput_qps"])
+
+        sim_llm_mean = (
+            s["stage_mean_ms"]["llm_queue"]
+            + s["stage_mean_ms"]["llm_prefill"]
+            + s["stage_mean_ms"]["llm_decode"]
+            + s["stage_mean_ms"]["kv_recompute"]
+        )
+        print(
+            f"\n[{name:12s}] (gr={gr_enabled}, lc={gt['lc_qps']} QPS, feed={gt['feed_qps']} QPS)\n"
+            f"  LC E2E p50 : sim={s['lc_e2e_p50_ms']:7.1f}ms vs gt={gt['lc_e2e_p50_ms']:7.1f}ms (err={err_p50*100:5.2f}%)\n"
+            f"  LC E2E p99 : sim={s['lc_e2e_p99_ms']:7.1f}ms vs gt={gt['lc_e2e_p99_ms']:7.1f}ms (err={err_p99*100:5.2f}%)\n"
+            f"  Goodput QPS: sim={s['lc_goodput_qps']:7.3f}   vs gt={gt['lc_goodput_qps']:7.3f}   (err={err_gp*100:5.2f}%)\n"
+            f"  Stage Mean Attribution (ms):\n"
+            f"    Orchestrator: sim={s['stage_mean_ms']['orchestrator']:6.2f} vs gt={gt['stage_mean_ms']['orchestrator']:6.2f}\n"
+            f"    LLM Total   : sim={sim_llm_mean:6.2f} vs gt={gt['stage_mean_ms']['llm_total']:6.2f}\n"
+            f"    ANN (1M)    : sim={s['stage_mean_ms']['tool_ann']:6.2f} vs gt={gt['stage_mean_ms']['tool_ann']:6.2f}\n"
+            f"    GR-SID      : sim={s['stage_mean_ms']['tool_gr']:6.2f} vs gt={gt['stage_mean_ms']['tool_gr']:6.2f}\n"
+            f"    DLRM        : sim={s['stage_mean_ms']['tool_dlrm']:6.2f} vs gt={gt['stage_mean_ms']['tool_dlrm']:6.2f}"
+        )
+
+        if err_p50 > 0.10:
+            failures.append(f"{name} LC E2E p50 error {err_p50*100:.2f}% > 10%")
+        if err_p99 > 0.10:
+            failures.append(f"{name} LC E2E p99 error {err_p99*100:.2f}% > 10%")
+        if err_gp > 0.10:
+            failures.append(f"{name} Goodput error {err_gp*100:.2f}% > 10%")
+
+    assert not failures, "Fidelity assertions failed (>10% error):\n  - " + "\n  - ".join(failures)
