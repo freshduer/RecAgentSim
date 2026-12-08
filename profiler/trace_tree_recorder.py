@@ -48,6 +48,7 @@ from profiler.common import (
     configure_scratch_caches,
     detect_gpu_info,
     ensure_slurm_or_explicit_override,
+    prefetch_hf_model_with_retry,
     select_torch_dtype_name,
     utc_now_iso,
 )
@@ -345,6 +346,7 @@ class BatchedSmallLLMRunner:
         dtype_name: str,
         backend: str = "vllm",
         max_model_len: int = 4096,
+        enable_chunked_prefill: bool = True,
     ) -> None:
         if backend != "vllm":
             raise ValueError(f"Strict vLLM backend required; got backend={backend!r}.")
@@ -352,17 +354,25 @@ class BatchedSmallLLMRunner:
 
         self.model_name = model_name
         self.dtype_name = dtype_name
-        print(f"[TraceRecorder] Loading STRICT vLLM TP=1 model={model_name} dtype={dtype_name}...", flush=True)
-        self.llm = LLM(
-            model=model_name,
+        local_dir = prefetch_hf_model_with_retry(model_name, max_retries=6, max_workers=2)
+        print(
+            f"[TraceRecorder] Loading STRICT vLLM TP=1 model={model_name} dtype={dtype_name} "
+            f"chunked_prefill={enable_chunked_prefill}...",
+            flush=True,
+        )
+        llm_kwargs: Dict[str, Any] = dict(
+            model=local_dir,
             tensor_parallel_size=1,
             dtype=dtype_name,
             max_model_len=max_model_len,
             gpu_memory_utilization=0.80,
-            enable_chunked_prefill=True,
-            max_num_batched_tokens=1024,
+            enable_chunked_prefill=enable_chunked_prefill,
+            enable_prefix_caching=False,
             trust_remote_code=True,
         )
+        if enable_chunked_prefill:
+            llm_kwargs["max_num_batched_tokens"] = 1024
+        self.llm = LLM(**llm_kwargs)
         self.tokenizer = self.llm.get_tokenizer()
         self.backend_used = "vllm"
 
@@ -537,6 +547,7 @@ def main() -> None:
         model_name=args.model,
         dtype_name=dtype_name,
         backend=args.backend,
+        enable_chunked_prefill=bool(gpu_info.get("supports_bf16", False)),
     )
     ts = utc_now_iso()
 

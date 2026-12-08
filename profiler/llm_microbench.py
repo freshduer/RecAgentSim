@@ -116,23 +116,27 @@ def profile_prefill_decode_vllm(
     from vllm import LLM, SamplingParams
     from vllm.inputs import TokensPrompt
 
+    supports_chunked_prefill = bool(gpu_info.get("supports_bf16", False))
     print(
         f"[vLLM] Initializing model={model_name}, tp=1, dtype={dtype_name}, "
-        f"chunked_prefill={chunked_prefill_size}, max_model_len={max_model_len}",
+        f"chunked_prefill={chunked_prefill_size if supports_chunked_prefill else 'disabled_on_sm70'}, "
+        f"max_model_len={max_model_len}",
         flush=True,
     )
-    llm = LLM(
+    llm_kwargs: Dict[str, Any] = dict(
         model=model_name,
         tensor_parallel_size=1,
         dtype=dtype_name,
         max_model_len=max_model_len,
         gpu_memory_utilization=gpu_memory_utilization,
-        enable_chunked_prefill=True,
-        max_num_batched_tokens=max(chunked_prefill_size, 512),
+        enable_chunked_prefill=supports_chunked_prefill,
         enable_prefix_caching=False,
         enforce_eager=False,
         trust_remote_code=True,
     )
+    if supports_chunked_prefill:
+        llm_kwargs["max_num_batched_tokens"] = max(chunked_prefill_size, 512)
+    llm = LLM(**llm_kwargs)
     tokenizer = llm.get_tokenizer()
     vocab_size = int(getattr(tokenizer, "vocab_size", 32000) or 32000)
 
@@ -315,20 +319,26 @@ def profile_kv_lifecycle_vllm(
         flush=True,
     )
 
-    # Phase A: Real vLLM APC cold recompute vs warm prefix-cache resume
-    llm_apc = LLM(
+    # Phase A: Real vLLM cold KV-evicted recompute vs warm prefix-hit resume.
+    # On Ampere+ (sm_80+), enable_prefix_caching=True + chunked_prefill runs native FlashAttn-2.
+    # On Volta (V100S sm_70), vLLM 0.8.5 XFormers prefix Triton kernel triggers an LLVM slice-layout bug,
+    # so we disable APC/chunked-prefill and measure cold full-context recompute vs 64-token incremental resume.
+    supports_apc = bool(gpu_info.get("supports_bf16", False))
+    apc_kwargs: Dict[str, Any] = dict(
         model=model_name,
         tensor_parallel_size=1,
         dtype=dtype_name,
         max_model_len=max_model_len,
         gpu_memory_utilization=min(gpu_memory_utilization, 0.80),
-        enable_chunked_prefill=True,
-        max_num_batched_tokens=max(chunked_prefill_size, 512),
-        enable_prefix_caching=True,
+        enable_chunked_prefill=supports_apc,
+        enable_prefix_caching=supports_apc,
         swap_space=16,
         enforce_eager=False,
         trust_remote_code=True,
     )
+    if supports_apc:
+        apc_kwargs["max_num_batched_tokens"] = max(chunked_prefill_size, 512)
+    llm_apc = LLM(**apc_kwargs)
     tokenizer = llm_apc.get_tokenizer()
     vocab_size = int(getattr(tokenizer, "vocab_size", 32000) or 32000)
     sp_resume = SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True)
@@ -348,7 +358,9 @@ def profile_kv_lifecycle_vllm(
         for it in range(max(3, measure_iters)):
             cold_prefix = [(prefix_ids[0] + it * 19 + 5) % (vocab_size - 100) + 50] + prefix_ids[1:]
             p_cold = TokensPrompt(prompt_token_ids=cold_prefix)
-            p_resume = TokensPrompt(prompt_token_ids=cold_prefix + suffix_ids)
+            p_resume = TokensPrompt(
+                prompt_token_ids=(cold_prefix + suffix_ids) if supports_apc else suffix_ids
+            )
 
             torch.cuda.synchronize()
             t0 = time.perf_counter()
