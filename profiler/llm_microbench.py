@@ -42,6 +42,7 @@ from profiler.common import (
     configure_scratch_caches,
     detect_gpu_info,
     ensure_slurm_or_explicit_override,
+    prefetch_hf_model_with_retry,
     select_torch_dtype_name,
     summarize_latencies_ms,
     utc_now_iso,
@@ -534,8 +535,9 @@ def main() -> None:
     for model_name in models:
         slug = slugify_model(model_name)
         print(f"\n==================== Profiling Small-LLM (STRICT vLLM): {model_name} ====================", flush=True)
+        local_model_dir = prefetch_hf_model_with_retry(model_name, max_retries=6, max_workers=2)
         pd_rows = profile_prefill_decode_vllm(
-            model_name=model_name,
+            model_name=local_model_dir,
             dtype_name=dtype_name,
             gpu_info=gpu_info,
             chunked_prefill_size=args.chunked_prefill_size,
@@ -550,8 +552,10 @@ def main() -> None:
             max_model_len=args.max_model_len,
             seed=args.seed,
         )
+        for r in pd_rows:
+            r["model_name"] = model_name
         kv_rows = profile_kv_lifecycle_vllm(
-            model_name=model_name,
+            model_name=local_model_dir,
             dtype_name=dtype_name,
             gpu_info=gpu_info,
             chunked_prefill_size=args.chunked_prefill_size,
@@ -562,6 +566,8 @@ def main() -> None:
             max_model_len=args.max_model_len,
             seed=args.seed,
         )
+        for r in kv_rows:
+            r["model_name"] = model_name
 
         pd_path = write_rows_csv(out_dir / f"llm_prefill_decode_{slug}.csv", pd_rows)
         kv_path = write_rows_csv(out_dir / f"llm_kv_lifecycle_{slug}.csv", kv_rows)

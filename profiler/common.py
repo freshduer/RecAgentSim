@@ -148,3 +148,44 @@ def write_rows_csv(
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def prefetch_hf_model_with_retry(
+    model_name: str,
+    max_retries: int = 6,
+    max_workers: int = 2,
+) -> str:
+    """Resiliently prefetch HuggingFace model files into HF_HOME with low concurrency & retries.
+
+    Prevents transient campus-proxy disconnects during vLLM's internal multi-threaded download.
+    """
+    import time
+    from huggingface_hub import snapshot_download
+
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "120")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "60")
+    last_err: Optional[Exception] = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            print(
+                f"[HF Prefetch] Ensuring {model_name} in {os.environ.get('HF_HOME')} "
+                f"(attempt {attempt}/{max_retries}, max_workers={max_workers})...",
+                flush=True,
+            )
+            local_dir = snapshot_download(
+                repo_id=model_name,
+                max_workers=max_workers,
+                ignore_patterns=["*.msgpack", "*.h5", "original/*"],
+            )
+            print(f"[HF Prefetch] Ready: {model_name} -> {local_dir}", flush=True)
+            return local_dir
+        except Exception as exc:
+            last_err = exc
+            wait_s = min(30, 5 * attempt)
+            print(
+                f"[HF Prefetch] Attempt {attempt}/{max_retries} failed for {model_name}: {exc}; "
+                f"retrying in {wait_s}s...",
+                flush=True,
+            )
+            time.sleep(wait_s)
+    raise RuntimeError(f"Failed to prefetch {model_name} after {max_retries} attempts: {last_err}") from last_err

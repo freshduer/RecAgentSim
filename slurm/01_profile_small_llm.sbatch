@@ -8,7 +8,7 @@
 #SBATCH --gres=gpu:v100s:1
 #SBATCH --cpus-per-task=12
 #SBATCH --mem=128G
-#SBATCH --time=02:00:00
+#SBATCH --time=04:00:00
 #SBATCH --output=logs/%x_%j.out
 #SBATCH --error=logs/%x_%j.err
 
@@ -45,6 +45,8 @@ mkdir -p "${HF_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" "${VLLM_CACHE_R
 export LC_ALL=en_US.UTF-8
 export LANG=en_US.UTF-8
 export TOKENIZERS_PARALLELISM=false
+export HF_HUB_DOWNLOAD_TIMEOUT=120
+export HF_HUB_ETAG_TIMEOUT=60
 
 echo "====== Phase 1.1: Strict vLLM Small-LLM Micro-benchmark ($(date)) ======"
 echo "Job ID: ${SLURM_JOB_ID} | Host: $(hostname) | Python: $(which python)"
