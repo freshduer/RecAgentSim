@@ -1,0 +1,145 @@
+# Auto-generated from read-only Slurm environment discovery on 2026-12-08.
+# NEVER run GPU model loading or heavy index building on the login/head node;
+# always submit GPU workloads via sbatch using the partitions and scratch paths below.
+
+cluster:
+  probed_host: "gpu12"
+  user: "cswjyu"
+  scheduler: "slurm"
+  cuda_nvcc_version: "13.4"
+  container_runtime: null   # Neither singularity nor apptainer is installed
+
+partitions:
+  long:
+    default: true
+    qos: "qos_long"
+    max_walltime: "14-00:00:00"
+    node_groups:
+      - nodes: "gpu10-gpu19"
+        node_count: 10
+        gpu_gres: "gpu:rtx4090:2"
+        gpu_model: "RTX-4090"
+        gpu_vram_mb: 24564
+        compute_capability: "8.9"
+        supports_bf16: true
+        cpus_per_node: 128
+        mem_mb: 2063906
+      - nodes: "gpu23-gpu24"
+        node_count: 2
+        gpu_gres: "gpu:v100s:4"
+        gpu_model: "V100S-32GB"
+        gpu_vram_mb: 32000
+        compute_capability: "7.0"
+        supports_bf16: false
+        cpus_per_node: 48
+        mem_mb: 1031749
+  short:
+    default: false
+    qos: "qos_short"
+    max_walltime: "5-00:00:00"
+    node_groups:
+      - nodes: "gpu20-gpu21"
+        node_count: 2
+        gpu_gres: "gpu:l40s:2"
+        gpu_model: "L40S-46GB"
+        gpu_vram_mb: 46068
+        compute_capability: "8.9"
+        supports_bf16: true
+        cpus_per_node: 128
+        mem_mb: 2063906
+      - nodes: "gpu25-gpu28"
+        node_count: 4
+        gpu_gres: "gpu:a100:2"
+        gpu_model: "A100"
+        gpu_vram_mb: 32768   # Reported by Slurm gpu_mem:32K; actual VRAM logged at runtime via nvidia-smi
+        compute_capability: "8.0"
+        supports_bf16: true
+        cpus_per_node: 128
+        mem_mb: 1031781
+  debug:
+    default: false
+    qos: "qos_debug"
+    max_walltime: "1-00:00:00"
+    node_groups:
+      - nodes: "gpu10-gpu13"
+        node_count: 4
+        gpu_gres: "gpu:rtx4090:2"
+        gpu_model: "RTX-4090"
+        gpu_vram_mb: 24564
+        compute_capability: "8.9"
+        supports_bf16: true
+        cpus_per_node: 128
+        mem_mb: 2063906
+
+storage:
+  # CRITICAL: gpuhome:/home is at 350G / 400G quota (only ~50G free).
+  # Every GPU node has a 22TB local disk mounted at /tmp (/dev/sdc1, ~22T free).
+  home_dir: "/home/comp/cswjyu"
+  home_quota_gb: 400
+  home_used_gb: 350
+  project_root: "/home/comp/cswjyu/orion-yuwenjun/RecAgentSim"
+  scratch_cache_root: "/tmp/cswjyu_recagentsim_cache"
+  hf_home: "/tmp/cswjyu_recagentsim_cache/huggingface"
+  torch_home: "/tmp/cswjyu_recagentsim_cache/torch"
+  vllm_cache_root: "/tmp/cswjyu_recagentsim_cache/vllm"
+  triton_cache_dir: "/tmp/cswjyu_recagentsim_cache/triton"
+
+network:
+  http_proxy: "http://proxy.comp.hkbu.edu.hk:8080"
+  https_proxy: "http://proxy.comp.hkbu.edu.hk:8080"
+  no_proxy: "localhost,127.0.0.1,::1"
+
+python_environment:
+  conda_base: "/home/comp/cswjyu/anaconda3"
+  recommended_env: "onerec-infer"
+  python_bin: "/home/comp/cswjyu/anaconda3/envs/onerec-infer/bin/python"
+  python_version: "3.10.20"
+  installed_packages:
+    torch: "2.6.0"
+    vllm: "0.8.5.post1"
+    transformers: "5.5.3"
+    accelerate: "1.13.0"
+    faiss_cpu: "1.13.2"
+    pyarrow: "23.0.1"
+    pandas: "2.3.3"
+    scipy: "1.15.3"
+    scikit_learn: "1.7.2"
+    pyyaml: "6.0.3"
+    aiohttp: "3.13.5"
+    httpx: "0.28.1"
+    fastapi: "0.136.0"
+    uvicorn: "0.44.0"
+    grpcio: "1.80.0"
+    huggingface_hub: "1.10.2"
+  missing_optional_packages:
+    - "sglang"
+    - "vidur"
+    - "recbole"
+    - "rank-bm25"
+
+local_assets:
+  cached_hf_llms: []   # ~/.cache/huggingface/hub currently has no cached LLM weights; will pull to scratch_cache_root
+  default_small_llms:
+    primary: "Qwen/Qwen2.5-3B-Instruct"
+    secondary: "Qwen/Qwen2.5-7B-Instruct"
+  default_gr_sid_backbone: "Qwen/Qwen2.5-0.5B-Instruct"
+  local_datasets:
+    onerec_root: "/home/comp/cswjyu/orion-yuwenjun/OpenOneRec/raw_data/onerec_data"
+    onerec_product_sid: "/home/comp/cswjyu/orion-yuwenjun/OpenOneRec/raw_data/onerec_data/product_pid2sid.parquet"
+    onerec_video_sid: "/home/comp/cswjyu/orion-yuwenjun/OpenOneRec/raw_data/onerec_data/video_ad_pid2sid.parquet"
+    onerec_bench: "/home/comp/cswjyu/orion-yuwenjun/OpenOneRec/raw_data/onerec_data/onerec_bench_release.parquet"
+    onerec_captions: "/home/comp/cswjyu/orion-yuwenjun/OpenOneRec/raw_data/onerec_data/pid2caption.parquet"
+    amazon_beauty: "/home/comp/cswjyu/data/amazon-reviews/All_Beauty.jsonl"
+    ml1m_dir: "/home/comp/cswjyu/data/ml-1m"
+  local_models:
+    onerec_tokenizer: "/home/comp/cswjyu/models/OneRec-tokenizer/model.pt"
+
+recommended_phase1_defaults:
+  # Defaulting to L40S (46GB, Ampere/Ada BF16, FlashAttn-2) or A100 on `short`,
+  # with `long` (rtx4090 / v100s) overrideable via sbatch CLI flags.
+  llm_profile_partition: "short"
+  llm_profile_gres: "gpu:l40s:1"
+  tool_profile_partition: "long"
+  tool_profile_gres: "gpu:v100s:1"
+  trace_record_partition: "short"
+  trace_record_gres: "gpu:l40s:1"

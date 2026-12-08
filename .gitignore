@@ -1,0 +1,27 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Slurm job logs (keep logs/.gitkeep)
+logs/*.out
+logs/*.err
+logs/*.log
+
+# Large local caches / temporary files
+*.tmp
+*.pt
+*.bin
+*.safetensors
+.DS_Store

@@ -1,0 +1,38 @@
+cluster_mode: "dual_mode_shared"   # static_split | naive_colocate | sota_prio | dual_mode_shared
+
+orchestrator:
+  cpu_nodes: 2
+  serialization: "json_grpc"       # Profiled CPU overhead per tool turn
+
+small_llm_pool:
+  model_name: "Qwen2.5-7B-Instruct"  # Selected from Phase 1 profiled catalog (3B / 7B / 8B)
+  gpu_type: "A100-80GB"
+  tp_size: 1                       # Fixed TP=1 for Small LLM; scale out via replicas
+  num_replicas: 4                  # Total GPUs allocated to Small-LLM scheduling pool
+  chunked_prefill_size: 512
+  kv_retention_policy: "cdf_lease" # lru_recompute | cdf_lease | semantic_hint | dram_offload
+  dram_offload_gb_per_replica: 64
+
+tool_nodes:                        # Pluggable ToolNode Registry
+  ann_search:
+    enabled: true
+    backend: "bm25_or_faiss"       # Or shoppingbench / cuvs_cudf
+    num_replicas: 2
+  dlrm_ranker:
+    enabled: true
+    gpu_type: "A100-80GB"
+    num_replicas: 1
+    serves_feed_fallback: true
+  gr_onerec:
+    enabled: true                  # Toggleable! Set false to evaluate pure Small-LLM + ANN + DLRM
+    model_profile: "sid_4layer_1b"
+    gpu_type: "A100-80GB"
+    num_replicas: 2                # Dedicated GPUs for OneRec/SID generative retrieval
+    beam_width: 16
+
+feed_cache:
+  enabled: true
+  capacity_users: 100000
+  low_watermark_screens: 2
+  ttl_seconds: 300
+  forced_fallback_on_miss: true

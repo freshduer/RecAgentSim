@@ -1,0 +1,59 @@
+# Open-Loop Poisson Workload Specification for RecAgentSim (Phase 1 -> Phase 2/3)
+# Strictly obeys Rule B: NEVER use closed-loop fixed worker pools to drive arrival traffic.
+
+seed: 42
+
+arrival_process:
+  type: "open_loop_inhomogeneous_poisson"
+  duration_seconds: 600
+  warmup_seconds: 60
+  # Base arrival rates (requests/sec)
+  lc_chat_qps: 40.0                # Latency-Critical interactive multi-turn sessions
+  feed_request_qps: 400.0          # Foreground Feed queries (hit Feed Cache or forced ANN+DLRM fallback)
+  # Burst / Flash-sale schedule (multiplies both LC and Feed arrival rates)
+  bursts:
+    - name: "flash_sale_spike_1"
+      start_second: 180
+      end_second: 240
+      lc_multiplier: 2.5
+      feed_multiplier: 3.0
+    - name: "flash_sale_spike_2"
+      start_second: 420
+      end_second: 480
+      lc_multiplier: 3.0
+      feed_multiplier: 4.0
+
+user_popularity:
+  distribution: "zipf"
+  zipf_alpha: 1.05
+  active_user_pool: 100000
+
+session_profile:
+  # Multi-turn trajectories are sampled from Phase 1 offline branching traces.
+  trace_parquet_path: "data/traces/offline_trajectories.parquet"
+  max_turns: 4
+  # Routing shares across pluggable RecTool topologies (when gr_onerec.enabled == true)
+  routing_policy: "adaptive"       # ann_only | gr_only | adaptive
+  adaptive_gr_fraction: 0.45
+  # Early-exit budget guard (optional trade-off evaluated on 3D Pareto frontier)
+  early_exit_turn_cap: null        # null = natural session completion; 1 or 2 = forced early exit
+
+tool_tail_latency_model:
+  # Heavy-tail multiplier targets (Rule B: p90 = 1.60x-3.28x p50);
+  # actual distributions are fitted from Phase 1 data/profiles/tool_*.csv.
+  empirical_profile_dir: "data/profiles"
+  expected_p90_to_p50_ratio_range: [1.60, 3.28]
+
+sla_targets:
+  lc_ttft_p99_ms: 400.0
+  lc_tpot_p99_ms: 45.0
+  lc_e2e_p99_ms: 2500.0
+  feed_cache_hit_p99_ms: 50.0
+  feed_fallback_p99_ms: 100.0
+  min_effective_ndcg_at_10: 0.35
+
+be_async_refresh:
+  trigger_on_cache_miss: true
+  trigger_on_low_watermark: true
+  staleness_cancel_deadline_ms: 5000.0
+  priority_class: "best_effort"
