@@ -6,7 +6,7 @@ orchestrator:
 
 small_llm_pool:
   model_name: "Qwen2.5-7B-Instruct"  # Selected from Phase 1 profiled catalog (3B / 7B / 8B)
-  gpu_type: "A100-80GB"
+  gpu_type: "L40S-46GB"
   tp_size: 1                       # Fixed TP=1 for Small LLM; scale out via replicas
   num_replicas: 4                  # Total GPUs allocated to Small-LLM scheduling pool
   chunked_prefill_size: 512
@@ -20,13 +20,13 @@ tool_nodes:                        # Pluggable ToolNode Registry
     num_replicas: 2
   dlrm_ranker:
     enabled: true
-    gpu_type: "A100-80GB"
+    gpu_type: "L40S-46GB"
     num_replicas: 1
     serves_feed_fallback: true
   gr_onerec:
     enabled: true                  # Toggleable! Set false to evaluate pure Small-LLM + ANN + DLRM
     model_profile: "sid_4layer_1b"
-    gpu_type: "A100-80GB"
+    gpu_type: "L40S-46GB"
     num_replicas: 2                # Dedicated GPUs for OneRec/SID generative retrieval
     beam_width: 16
 

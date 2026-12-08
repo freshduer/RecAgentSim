@@ -336,113 +336,56 @@ class ML1MRecToolsEngine:
 
 
 class BatchedSmallLLMRunner:
-    """Real TP=1 Small-LLM batched text generator (vLLM primary, HF-CUDA fallback; zero mocks)."""
+    """Strict TP=1 Small-LLM vLLM batched generator (PagedAttention + Chunked Prefill; zero fallback)."""
 
     def __init__(
         self,
         model_name: str,
         dtype_name: str,
-        backend: str = "auto",
+        backend: str = "vllm",
         max_model_len: int = 4096,
     ) -> None:
+        if backend != "vllm":
+            raise ValueError(f"Strict vLLM backend required; got backend={backend!r}.")
+        from vllm import LLM
+
         self.model_name = model_name
         self.dtype_name = dtype_name
-        self.backend_used = ""
-        self.llm: Any = None
-        self.hf_model: Any = None
-        self.tokenizer: Any = None
-
-        if backend in ("auto", "vllm"):
-            try:
-                from vllm import LLM
-
-                print(f"[TraceRecorder] Loading vLLM TP=1 model={model_name} dtype={dtype_name}...", flush=True)
-                self.llm = LLM(
-                    model=model_name,
-                    tensor_parallel_size=1,
-                    dtype=dtype_name,
-                    max_model_len=max_model_len,
-                    gpu_memory_utilization=0.80,
-                    enable_chunked_prefill=True,
-                    max_num_batched_tokens=1024,
-                    trust_remote_code=True,
-                )
-                self.tokenizer = self.llm.get_tokenizer()
-                self.backend_used = "vllm"
-                return
-            except Exception as exc:
-                print(f"[WARN] vLLM unavailable in TraceRecorder ({exc}); falling back to HF-CUDA.", flush=True)
-                traceback.print_exc()
-                if backend == "vllm":
-                    raise
-
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        torch_dtype = torch.bfloat16 if dtype_name == "bfloat16" else torch.float16
-        print(f"[TraceRecorder] Loading HF-CUDA model={model_name} dtype={dtype_name}...", flush=True)
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-        self.tokenizer.padding_side = "left"
-        if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-        self.hf_model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            torch_dtype=torch_dtype,
-            device_map="cuda:0",
+        print(f"[TraceRecorder] Loading STRICT vLLM TP=1 model={model_name} dtype={dtype_name}...", flush=True)
+        self.llm = LLM(
+            model=model_name,
+            tensor_parallel_size=1,
+            dtype=dtype_name,
+            max_model_len=max_model_len,
+            gpu_memory_utilization=0.80,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=1024,
             trust_remote_code=True,
         )
-        self.hf_model.eval()
-        self.backend_used = "hf_cuda"
+        self.tokenizer = self.llm.get_tokenizer()
+        self.backend_used = "vllm"
 
-    def generate_batch(self, prompts: List[str], max_new_tokens: int, hf_batch_size: int = 16) -> List[Tuple[str, int, int]]:
+    def generate_batch(self, prompts: List[str], max_new_tokens: int) -> List[Tuple[str, int, int]]:
         """Return list of (generated_text, real_prompt_tokens, real_decode_tokens)."""
-        if self.backend_used == "vllm":
-            from vllm import SamplingParams
+        from vllm import SamplingParams
 
-            sp = SamplingParams(temperature=0.2, top_p=0.9, max_tokens=max_new_tokens)
-            outputs = self.llm.generate(prompts, sp, use_tqdm=False)
-            res: List[Tuple[str, int, int]] = []
-            for o in outputs:
-                p_len = len(o.prompt_token_ids)
-                g_ids = o.outputs[0].token_ids
-                res.append((o.outputs[0].text, p_len, len(g_ids)))
-            return res
-
-        # Real batched HF-CUDA generation
-        results: List[Tuple[str, int, int]] = []
-        with torch.inference_mode():
-            for start in range(0, len(prompts), hf_batch_size):
-                chunk = prompts[start : start + hf_batch_size]
-                enc = self.tokenizer(
-                    chunk,
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=2048,
-                )
-                attn_mask = enc["attention_mask"]
-                prompt_lens = attn_mask.sum(dim=1).tolist()
-                enc = {k: v.to("cuda:0") for k, v in enc.items()}
-                out_ids = self.hf_model.generate(
-                    **enc,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=True,
-                    temperature=0.2,
-                    top_p=0.9,
-                    pad_token_id=self.tokenizer.pad_token_id,
-                )
-                padded_in_len = enc["input_ids"].shape[1]
-                for idx in range(len(chunk)):
-                    gen_slice = out_ids[idx, padded_in_len:]
-                    # Strip trailing pad tokens for accurate decode token count
-                    valid = gen_slice[gen_slice != self.tokenizer.pad_token_id]
-                    dec_len = max(int(valid.numel()), 1)
-                    text = self.tokenizer.decode(valid, skip_special_tokens=True)
-                    results.append((text, int(prompt_lens[idx]), dec_len))
-        return results
+        sp = SamplingParams(temperature=0.2, top_p=0.9, max_tokens=max_new_tokens)
+        outputs = self.llm.generate(prompts, sp, use_tqdm=False)
+        res: List[Tuple[str, int, int]] = []
+        for o in outputs:
+            p_len = len(o.prompt_token_ids)
+            g_ids = o.outputs[0].token_ids
+            res.append((o.outputs[0].text, p_len, len(g_ids)))
+        return res
 
     def close(self) -> None:
-        del self.llm
-        del self.hf_model
+        try:
+            from vllm.distributed.parallel_state import destroy_model_parallel
+
+            del self.llm
+            destroy_model_parallel()
+        except Exception:
+            pass
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -524,7 +467,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Record >=500 multi-turn branching recommendation trajectory trees.")
     p.add_argument("--cluster-config", type=str, default="configs/slurm_cluster.yaml")
     p.add_argument("--model", type=str, default="Qwen/Qwen2.5-3B-Instruct")
-    p.add_argument("--backend", type=str, choices=["auto", "vllm", "hf_cuda"], default="auto")
+    p.add_argument("--backend", type=str, choices=["vllm"], default="vllm")
     p.add_argument("--dtype", type=str, choices=["auto", "float16", "bfloat16"], default="auto")
     p.add_argument("--num-sessions", type=int, default=512, help="Must be >= 500 per Phase 1 spec")
     p.add_argument("--gr-beam-width", type=int, default=16)

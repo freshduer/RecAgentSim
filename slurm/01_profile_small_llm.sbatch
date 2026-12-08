@@ -1,6 +1,6 @@
 #!/bin/bash
-# Phase 1 Job 01: Small-LLM (3B & 7B, TP=1 + Chunked Prefill) Prefill/Decode & KV Lifecycle Profiling
-# GPU budget: 1 GPU (L40S 46GB recommended on `short`; override via `--partition=long --gres=gpu:rtx4090:1` or `gpu:a100:1`)
+# Phase 1 Job 01: Strict vLLM Small-LLM (3B & 7B, TP=1 + Chunked Prefill) Prefill/Decode & KV Lifecycle Profiling
+# Unified Homogeneous GPU: 1x L40S (46GB, BF16, FlashAttention-2) on `short` (aligns with gpu20/gpu21 2x L40S Phase 2 nodes)
 
 #SBATCH --job-name=rec_p1_small_llm
 #SBATCH --partition=short
@@ -14,24 +14,25 @@
 
 set -euo pipefail
 
-# ── Conda Initialization ──────────────────────────────────────────────────────
-__conda_setup="$('/home/comp/cswjyu/anaconda3/bin/conda' 'shell.bash' 'hook' 2> /dev/null || true)"
-if [ -n "$__conda_setup" ]; then
-    eval "$__conda_setup"
-elif [ -f "/home/comp/cswjyu/anaconda3/etc/profile.d/conda.sh" ]; then
-    . "/home/comp/cswjyu/anaconda3/etc/profile.d/conda.sh"
-else
-    export PATH="/home/comp/cswjyu/anaconda3/bin:$PATH"
-fi
-unset __conda_setup
+PROJECT_DIR="/home/comp/cswjyu/orion-yuwenjun/RecAgentSim"
+cd "${PROJECT_DIR}"
+mkdir -p logs data/profiles
 
-conda activate onerec-infer
+# ── Activate Isolated vLLM-Compatible Virtual Environment (.venv) ─────────────
+source "${PROJECT_DIR}/.venv/bin/activate"
 
-# ── Network Proxy & Large Local Scratch Caches (NEVER fill $HOME quota) ──────
+# ── Network Proxy & Local Scratch Cache Guard (/tmp >= 50GB) ──────────────────
 export http_proxy="${http_proxy:-http://proxy.comp.hkbu.edu.hk:8080}"
 export https_proxy="${https_proxy:-http://proxy.comp.hkbu.edu.hk:8080}"
 export no_proxy="localhost,127.0.0.1,::1"
 export NO_PROXY="localhost,127.0.0.1,::1"
+
+AVAIL_TMP_GB=$(df -BG --output=avail /tmp | tail -n 1 | tr -dc '0-9')
+echo "Local /tmp available space: ${AVAIL_TMP_GB} GB"
+if [ "${AVAIL_TMP_GB}" -lt 50 ]; then
+    echo "[ERROR] /tmp has only ${AVAIL_TMP_GB}GB free (<50GB required); aborting to prevent disk exhaustion."
+    exit 1
+fi
 
 export RECAGENTSIM_CACHE_ROOT="/tmp/cswjyu_recagentsim_cache"
 export HF_HOME="${RECAGENTSIM_CACHE_ROOT}/huggingface"
@@ -45,21 +46,16 @@ export LC_ALL=en_US.UTF-8
 export LANG=en_US.UTF-8
 export TOKENIZERS_PARALLELISM=false
 
-PROJECT_DIR="/home/comp/cswjyu/orion-yuwenjun/RecAgentSim"
-cd "${PROJECT_DIR}"
-mkdir -p logs data/profiles
-
-echo "====== Phase 1.1: Small-LLM Micro-benchmark ($(date)) ======"
+echo "====== Phase 1.1: Strict vLLM Small-LLM Micro-benchmark ($(date)) ======"
 echo "Job ID: ${SLURM_JOB_ID} | Host: $(hostname) | Python: $(which python)"
 nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader
 df -h /tmp
 
 MODELS="${REC_LLM_MODELS:-Qwen/Qwen2.5-3B-Instruct,Qwen/Qwen2.5-7B-Instruct}"
-BACKEND="${REC_LLM_BACKEND:-auto}"
 
 python profiler/llm_microbench.py \
   --models "${MODELS}" \
-  --backend "${BACKEND}" \
+  --backend vllm \
   --dtype auto \
   --chunked-prefill-size 512 \
   --max-model-len 4096 \

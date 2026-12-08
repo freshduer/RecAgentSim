@@ -72,11 +72,15 @@ partitions:
         mem_mb: 2063906
 
 storage:
-  # CRITICAL: gpuhome:/home is at 350G / 400G quota (only ~50G free).
-  # Every GPU node has a 22TB local disk mounted at /tmp (/dev/sdc1, ~22T free).
+  # Verified via `mount`: `gpuhome:/home` is the ONLY cross-node shared NFS mount
+  # (350G / 400G quota used, only ~50G free). No shared /scratch, /work, or /data exists.
+  # Every GPU node mounts a 22TB local disk at /tmp (/dev/sdc1); all sbatch scripts
+  # enforce `df -BG /tmp >= 50GB` before downloading HuggingFace weights.
   home_dir: "/home/comp/cswjyu"
   home_quota_gb: 400
   home_used_gb: 350
+  shared_scratch_available: false
+  min_tmp_free_gb: 50
   project_root: "/home/comp/cswjyu/orion-yuwenjun/RecAgentSim"
   scratch_cache_root: "/tmp/cswjyu_recagentsim_cache"
   hf_home: "/tmp/cswjyu_recagentsim_cache/huggingface"
@@ -91,13 +95,18 @@ network:
 
 python_environment:
   conda_base: "/home/comp/cswjyu/anaconda3"
-  recommended_env: "onerec-infer"
-  python_bin: "/home/comp/cswjyu/anaconda3/envs/onerec-infer/bin/python"
+  base_conda_env: "onerec-infer"
+  # Isolated 68MB venv inheriting torch/vllm/faiss from onerec-infer while pinning
+  # transformers==4.51.3 + huggingface-hub==0.34.4 + tokenizers==0.21.4 for strict vLLM 0.8.5 compatibility.
+  recagentsim_venv: "/home/comp/cswjyu/orion-yuwenjun/RecAgentSim/.venv"
+  python_bin: "/home/comp/cswjyu/orion-yuwenjun/RecAgentSim/.venv/bin/python"
   python_version: "3.10.20"
   installed_packages:
     torch: "2.6.0"
     vllm: "0.8.5.post1"
-    transformers: "5.5.3"
+    transformers: "4.51.3"
+    huggingface_hub: "0.34.4"
+    tokenizers: "0.21.4"
     accelerate: "1.13.0"
     faiss_cpu: "1.13.2"
     pyarrow: "23.0.1"
@@ -110,7 +119,7 @@ python_environment:
     fastapi: "0.136.0"
     uvicorn: "0.44.0"
     grpcio: "1.80.0"
-    huggingface_hub: "1.10.2"
+    pytest: "9.2.0"
   missing_optional_packages:
     - "sglang"
     - "vidur"
@@ -135,11 +144,14 @@ local_assets:
     onerec_tokenizer: "/home/comp/cswjyu/models/OneRec-tokenizer/model.pt"
 
 recommended_phase1_defaults:
-  # Defaulting to L40S (46GB, Ampere/Ada BF16, FlashAttn-2) or A100 on `short`,
-  # with `long` (rtx4090 / v100s) overrideable via sbatch CLI flags.
+  # Unified homogeneous L40S-46GB across all 3 Phase 1 jobs (BF16 + FlashAttention-2).
+  # Confirmed via `sinfo`: gpu20 & gpu21 each provide 2x L40S (46GB) + 128 CPUs + 2TB RAM
+  # on a single node, aligning directly with Phase 2 single-node 2-GPU end-to-end calibration.
+  unified_gpu_model: "L40S-46GB"
+  phase2_multi_gpu_nodes: "gpu20,gpu21 (gpu:l40s:2 per node)"
   llm_profile_partition: "short"
   llm_profile_gres: "gpu:l40s:1"
-  tool_profile_partition: "long"
-  tool_profile_gres: "gpu:v100s:1"
+  tool_profile_partition: "short"
+  tool_profile_gres: "gpu:l40s:1"
   trace_record_partition: "short"
   trace_record_gres: "gpu:l40s:1"

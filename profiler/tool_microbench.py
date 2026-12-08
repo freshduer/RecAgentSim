@@ -5,13 +5,14 @@ Profiles real latency & throughput curves (p50/p90/p95/p99, p90/p50 heavy-tail r
 achieved QPS, and GIL/Trie overhead breakdown) for all enabled plugins in
 `configs/topology_dual_mode.yaml`:
   1. `ann_search` (Required): Real BM25 lexical search + metadata filter (τ-Rec style)
-     AND real FAISS dense ANN retrieval built over local real item catalogs.
+     AND real FAISS IVF-Flat dense ANN retrieval evaluated across realistic catalog
+     scales (`100K`, `500K`, `1,000,000` real items from local Amazon Reviews corpus).
   2. `dlrm_ranker` (Required): Real PyTorch DLRM/Neural-MF GPU ranker scoring K candidates
      per request across concurrency/batch sizes (used by both LC and Feed fallback).
   3. `gr_onerec` (Optional/Pluggable, controlled by `gr_onerec.enabled`):
      Real 4-layer Semantic-ID (SID) Prefix-Trie Constrained Beam Search using a
      lightweight 0.5B Transformer decoder across beam widths [4, 8, 16, 32] and
-     concurrency levels [1, 4, 8, 16, 32], explicitly separating GPU decode time vs
+     concurrency levels [1, 4, 8, 16], explicitly separating GPU decode time vs
      Python Prefix-Trie callback/GIL overhead.
 
 Outputs:
@@ -25,6 +26,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import json
 import math
 from pathlib import Path
@@ -63,51 +65,74 @@ def tokenize_text(text: str) -> List[str]:
 
 def load_real_item_catalog(
     cluster_cfg: Dict[str, Any],
-    max_items: int = 100000,
+    max_items: int = 1000000,
 ) -> Tuple[List[int], List[str], List[int], str]:
-    """Load real item titles/captions from cluster local datasets (Amazon/OneRec/ML-1M)."""
+    """Stream up to `max_items` real item titles/texts from local cluster datasets (up to 1M+)."""
     ds = cluster_cfg.get("local_assets", {}).get("local_datasets", {})
+    amazon_beauty = Path(ds.get("amazon_beauty", ""))
+    amazon_dir = amazon_beauty.parent if amazon_beauty.exists() else Path("/home/comp/cswjyu/data/amazon-reviews")
 
-    # 1) Amazon All_Beauty JSONL (fast to scan, real e-commerce titles & categories)
-    amazon_path = Path(ds.get("amazon_beauty", ""))
-    if amazon_path.exists():
+    # Prefer streaming real English Amazon e-commerce records across local JSONL files
+    candidate_files = [
+        amazon_dir / "All_Beauty.jsonl",
+        amazon_dir / "Video_Games.jsonl",
+        amazon_dir / "Toys_and_Games.jsonl",
+    ]
+    existing_files = [p for p in candidate_files if p.exists()]
+    if existing_files:
         pids: List[int] = []
         texts: List[str] = []
         cats: List[int] = []
-        with amazon_path.open("r", encoding="utf-8", errors="ignore") as f:
-            for idx, line in enumerate(f):
+        used_names: List[str] = []
+        global_idx = 0
+        for file_idx, fpath in enumerate(existing_files):
+            if len(pids) >= max_items:
+                break
+            used_names.append(fpath.name)
+            with fpath.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if len(pids) >= max_items:
+                        break
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    title = str(obj.get("title") or "").strip()
+                    body = str(obj.get("text") or "").strip()
+                    snippet = f"{title} {body[:120]}".strip()
+                    if len(snippet) < 4:
+                        continue
+                    pids.append(global_idx)
+                    texts.append(snippet[:200])
+                    cats.append((file_idx * 11 + hash(str(obj.get("asin", global_idx)))) % 32)
+                    global_idx += 1
+        if len(pids) >= min(10000, max_items):
+            return pids, texts, cats, "+".join(used_names)
+
+    # Fallback: OneRec pid2caption.parquet (12.66M real item captions)
+    onerec_cap = Path(ds.get("onerec_captions", ""))
+    if onerec_cap.exists():
+        import pyarrow.parquet as pq
+
+        pf = pq.ParquetFile(onerec_cap)
+        pids, texts, cats = [], [], []
+        for batch in pf.iter_batches(batch_size=100000, columns=["pid", "dense_caption"]):
+            b_pids = batch.column("pid").to_pylist()
+            b_caps = batch.column("dense_caption").to_pylist()
+            for pid, cap in zip(b_pids, b_caps):
                 if len(pids) >= max_items:
                     break
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                title = str(obj.get("title") or obj.get("text") or "").strip()
-                if not title:
-                    continue
-                pids.append(idx)
-                texts.append(title[:240])
-                cats.append(hash(str(obj.get("asin", idx))) % 32)
-        if len(pids) >= 1000:
-            return pids, texts, cats, str(amazon_path)
-
-    # 2) MovieLens-1M movies.dat
-    ml1m_movies = Path(ds.get("ml1m_dir", "")) / "movies.dat"
-    if ml1m_movies.exists():
-        pids, texts, cats = [], [], []
-        with ml1m_movies.open("r", encoding="latin-1") as f:
-            for line in f:
-                parts = line.strip().split("::")
-                if len(parts) == 3:
-                    pids.append(int(parts[0]))
-                    texts.append(f"{parts[1]} {parts[2].replace('|', ' ')}")
-                    cats.append(hash(parts[2].split("|")[0]) % 32)
+                pids.append(int(pid))
+                texts.append(str(cap or "")[:160])
+                cats.append(int(pid) % 32)
+            if len(pids) >= max_items:
+                break
         if pids:
-            return pids, texts, cats, str(ml1m_movies)
+            return pids, texts, cats, onerec_cap.name
 
     raise FileNotFoundError(
-        "No local real item catalog found in configs/slurm_cluster.yaml local_datasets; "
-        "refusing to fabricate a synthetic catalog."
+        "No local large-scale item catalog found under amazon-reviews or OpenOneRec; "
+        "refusing to fabricate synthetic documents."
     )
 
 
@@ -122,11 +147,14 @@ def load_real_sid_table(
     for key in ("onerec_product_sid", "onerec_video_sid"):
         p = Path(ds.get(key, ""))
         if p.exists():
-            table = pq.read_table(p, columns=["pid", "sid"])
-            n = min(max_items, table.num_rows)
-            sids_raw = table["sid"].slice(0, n).to_pylist()
-            # OneRec provides 3-layer [s_a, s_b, s_c]; add deterministic 4th collision-disambiguation
-            # layer s_d (standard TIGER/OneRec 4-codebook SID structure).
+            pf = pq.ParquetFile(p)
+            sids_raw: List[Any] = []
+            for batch in pf.iter_batches(batch_size=100000, columns=["sid"]):
+                sids_raw.extend(batch.column("sid").to_pylist())
+                if len(sids_raw) >= max_items:
+                    sids_raw = sids_raw[:max_items]
+                    break
+            n = len(sids_raw)
             prefix_counts: Dict[Tuple[int, int, int], int] = defaultdict(int)
             mat = np.zeros((n, 4), dtype=np.int32)
             for i, sid in enumerate(sids_raw):
@@ -148,7 +176,8 @@ def load_real_sid_table(
 
 
 class ANNSearchPlugin(ToolPlugin):
-    """Required ToolNode: Real BM25 lexical search + metadata filter AND FAISS dense ANN."""
+    """Required ToolNode: Real BM25 lexical search + metadata filter AND FAISS dense ANN
+    supporting 100K-1M production-scale candidate catalogs."""
 
     tool_name = "ann_search"
     required = True
@@ -156,19 +185,20 @@ class ANNSearchPlugin(ToolPlugin):
     def __init__(
         self,
         config: ToolNodeConfig,
-        cluster_cfg: Dict[str, Any],
-        catalog_size: int = 50000,
+        pids: List[int],
+        texts: List[str],
+        cats: List[int],
+        catalog_source: str,
         embed_dim: int = 128,
         seed: int = 42,
     ) -> None:
         super().__init__(config)
-        self.cluster_cfg = cluster_cfg
-        self.catalog_size = catalog_size
+        self.pids = pids
+        self.texts = texts
+        self.cats = np.asarray(cats, dtype=np.int32)
+        self.catalog_source = catalog_source
         self.embed_dim = embed_dim
         self.seed = seed
-        self.catalog_source = ""
-        self.pids: List[int] = []
-        self.cats: np.ndarray = np.empty(0, dtype=np.int32)
         self.postings: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
         self.doc_lens: np.ndarray = np.empty(0, dtype=np.float32)
         self.avg_dl: float = 1.0
@@ -180,26 +210,33 @@ class ANNSearchPlugin(ToolPlugin):
     def setup(self) -> None:
         import faiss
 
-        pids, texts, cats, src = load_real_item_catalog(self.cluster_cfg, max_items=self.catalog_size)
-        self.pids = pids
-        self.cats = np.asarray(cats, dtype=np.int32)
-        self.catalog_source = src
-        n_docs = len(texts)
+        n_docs = len(self.texts)
+        print(f"[ANN] Building real BM25 + FAISS-IVF indexes over {n_docs:,} real items ({self.catalog_source})...", flush=True)
+        t_build = time.perf_counter()
 
-        # 1) Build real Okapi BM25 inverted index (τ-Rec style lexical search)
+        # 1) Build real Okapi BM25 inverted index + dense hashed-projection vectors in a single pass
+        rng = np.random.default_rng(self.seed)
+        n_buckets = 4096
+        proj = rng.standard_normal((n_buckets, self.embed_dim)).astype(np.float32)
+        vecs = np.zeros((n_docs, self.embed_dim), dtype=np.float32)
+
         doc_lens = np.zeros(n_docs, dtype=np.float32)
         df: Dict[str, int] = defaultdict(int)
-        for doc_idx, text in enumerate(texts):
+        for doc_idx, text in enumerate(self.texts):
             toks = tokenize_text(text)
             doc_lens[doc_idx] = max(len(toks), 1)
+            if toks:
+                # Project up to 12 tokens into 128-d dense item embedding
+                buckets = [hash(t) % n_buckets for t in toks[:12]]
+                vecs[doc_idx] = proj[buckets].mean(axis=0)
             tf: Dict[str, int] = defaultdict(int)
-            for t in toks:
+            for t in toks[:24]:
                 tf[t] += 1
             for t, cnt in tf.items():
                 self.postings[t].append((doc_idx, cnt))
                 df[t] += 1
-            if doc_idx < 2000 and len(toks) >= 2:
-                self.sample_queries.append(toks[: min(5, len(toks))])
+            if len(self.sample_queries) < 4000 and len(toks) >= 3:
+                self.sample_queries.append(toks[: min(6, len(toks))])
 
         self.doc_lens = doc_lens
         self.avg_dl = float(np.mean(doc_lens))
@@ -208,26 +245,36 @@ class ANNSearchPlugin(ToolPlugin):
             for t, freq in df.items()
         }
 
-        # 2) Build real FAISS IVF-Flat dense ANN index over hashed-token projected vectors
-        rng = np.random.default_rng(self.seed)
-        proj = rng.standard_normal((2048, self.embed_dim)).astype(np.float32)
-        vecs = np.zeros((n_docs, self.embed_dim), dtype=np.float32)
-        for doc_idx, text in enumerate(texts):
-            toks = tokenize_text(text)[:16]
-            if toks:
-                buckets = [hash(t) % 2048 for t in toks]
-                vecs[doc_idx] = proj[buckets].mean(axis=0)
+        # 2) Build real FAISS IVF-Flat dense ANN index (nlist scales with catalog size)
         faiss.normalize_L2(vecs)
-
-        nlist = min(256, max(16, int(math.sqrt(n_docs))))
+        nlist = 1024 if n_docs >= 500000 else (512 if n_docs >= 200000 else 256)
         quantizer = faiss.IndexFlatIP(self.embed_dim)
         index = faiss.IndexIVFFlat(quantizer, self.embed_dim, nlist, faiss.METRIC_INNER_PRODUCT)
-        index.train(vecs)
-        index.add(vecs)
-        index.nprobe = 16
+        train_n = min(n_docs, max(40000, nlist * 64))
+        index.train(vecs[:train_n])
+        # Add in chunks to keep memory smooth at 1M scale
+        chunk = 100000
+        for start in range(0, n_docs, chunk):
+            index.add(vecs[start : start + chunk])
+        index.nprobe = 32
         self.faiss_index = index
-        self.query_vecs = vecs[: min(2000, n_docs)].copy()
+        self.query_vecs = vecs[: min(4000, n_docs)].copy()
+        del vecs
+        gc.collect()
+        print(
+            f"[ANN] Built {n_docs:,}-item BM25 (vocab={len(self.idf):,}) + "
+            f"FAISS IVF{nlist} (nprobe={index.nprobe}) in {time.perf_counter() - t_build:.1f}s",
+            flush=True,
+        )
         self._is_ready = True
+
+    def teardown(self) -> None:
+        self.postings.clear()
+        self.idf.clear()
+        self.faiss_index = None
+        self.query_vecs = np.empty((0, self.embed_dim), dtype=np.float32)
+        super().teardown()
+        gc.collect()
 
     def execute(self, request: ToolRequest) -> Dict[str, Any]:
         mode = str(request.payload.get("mode", "bm25"))
@@ -239,13 +286,14 @@ class ANNSearchPlugin(ToolPlugin):
             q_terms = self.sample_queries[q_idx % len(self.sample_queries)]
             scores: Dict[int, float] = defaultdict(float)
             k1, b = 1.5, 0.75
+            # Realistic WAND posting depth proportional to scale (up to 25K postings/term)
+            posting_cap = min(25000, max(5000, len(self.pids) // 20))
             for term in q_terms:
                 idf = self.idf.get(term)
                 if idf is None:
                     continue
                 plist = self.postings.get(term, [])
-                # Cap extremely common stopword posting scan to realistic inverted-index wand depth
-                for doc_idx, tf in plist[:4000]:
+                for doc_idx, tf in plist[:posting_cap]:
                     if cat_filter is not None and int(self.cats[doc_idx]) != int(cat_filter):
                         continue
                     denom = tf + k1 * (1.0 - b + b * float(self.doc_lens[doc_idx]) / self.avg_dl)
@@ -256,7 +304,6 @@ class ANNSearchPlugin(ToolPlugin):
                 "metadata": {"mode": "bm25", "matched": len(scores)},
             }
 
-        # FAISS dense ANN mode
         qvec = self.query_vecs[q_idx % len(self.query_vecs) : (q_idx % len(self.query_vecs)) + 1]
         dists, idxs = self.faiss_index.search(qvec, top_k)
         valid = [self.pids[int(i)] for i in idxs[0] if i >= 0]
@@ -303,11 +350,10 @@ class DLRMModel(nn.Module):
         )
 
     def forward(self, dense_x: torch.Tensor, sparse_x: torch.Tensor) -> torch.Tensor:
-        # dense_x: [N, dense_dim], sparse_x: [N, num_sparse_features]
         d_emb = self.bottom_mlp(dense_x).unsqueeze(1)
         s_embs = [emb(sparse_x[:, idx]).unsqueeze(1) for idx, emb in enumerate(self.embeddings)]
-        feats = torch.cat([d_emb] + s_embs, dim=1)  # [N, F, D]
-        dot = torch.bmm(feats, feats.transpose(1, 2))  # [N, F, F]
+        feats = torch.cat([d_emb] + s_embs, dim=1)
+        dot = torch.bmm(feats, feats.transpose(1, 2))
         inter = dot[:, self.triu_i, self.triu_j]
         top_in = torch.cat([d_emb.squeeze(1), inter], dim=1)
         return self.top_mlp(top_in).squeeze(-1)
@@ -319,7 +365,7 @@ class DLRMRankerPlugin(ToolPlugin):
     tool_name = "dlrm_ranker"
     required = True
 
-    def __init__(self, config: ToolNodeConfig, dtype_name: str = "float16", device: str = "cuda:0") -> None:
+    def __init__(self, config: ToolNodeConfig, dtype_name: str = "bfloat16", device: str = "cuda:0") -> None:
         super().__init__(config)
         self.dtype_name = dtype_name
         self.device = device
@@ -348,7 +394,7 @@ class DLRMRankerPlugin(ToolPlugin):
             dense_dev = dense_cpu.to(self.device, non_blocking=True)
             sparse_dev = sparse_cpu.to(self.device, non_blocking=True)
             scores = self.model(dense_dev, sparse_dev).view(batch_reqs, k_cands)
-            topk_vals, topk_idx = torch.topk(scores, k=min(20, k_cands), dim=-1)
+            _, topk_idx = torch.topk(scores, k=min(20, k_cands), dim=-1)
             out_idx = topk_idx.cpu().tolist()
             if self.device.startswith("cuda"):
                 torch.cuda.synchronize()
@@ -431,7 +477,7 @@ class GROneRecSIDPlugin(ToolPlugin):
         self.sid_token_offset = min(1000, max(10, self.vocab_size - 2048))
         self.trie = SIDPrefixTrie(sid_mat, sid_token_offset=self.sid_token_offset)
         print(
-            f"[GR-SID] Built 4-layer Prefix Trie with {self.trie.num_items} real SIDs from {sid_src}",
+            f"[GR-SID] Built 4-layer Prefix Trie with {self.trie.num_items:,} real SIDs from {sid_src}",
             flush=True,
         )
         self._is_ready = True
@@ -451,38 +497,30 @@ class GROneRecSIDPlugin(ToolPlugin):
         gpu_ms = 0.0
 
         with torch.inference_mode():
-            # Step 0: Prefill user history context on GPU
             t_g0 = time.perf_counter()
             out = self.model(input_ids=input_ids, use_cache=True)
-            logits = out.logits[:, -1, :]  # [B, V]
-            pkv = out.past_key_values
+            logits = out.logits[:, -1, :]
             if self.device.startswith("cuda"):
                 torch.cuda.synchronize()
             gpu_ms += (time.perf_counter() - t_g0) * 1000.0
 
-            # Layer 0 Trie constraint in Python (captures real GIL & Python dict lookup cost)
             t_p0 = time.perf_counter()
             allowed_l0 = self.trie.allowed_next_tokens([])
             mask = torch.full_like(logits, float("-inf"))
             mask[:, allowed_l0] = 0.0
             log_probs = torch.log_softmax(logits + mask, dim=-1)
             k0 = min(beam_width, len(allowed_l0))
-            top_scores, top_toks = torch.topk(log_probs, k=k0, dim=-1)  # [B, k0]
-            # Active beams: list per batch item of (prefix_tuple, score)
+            top_scores, top_toks = torch.topk(log_probs, k=k0, dim=-1)
             beam_prefixes = [[(int(tok),) for tok in top_toks[b].tolist()] for b in range(batch_size)]
-            beam_scores = top_scores  # [B, k0]
+            beam_scores = top_scores
             trie_py_ms += (time.perf_counter() - t_p0) * 1000.0
 
-            # Expand KV cache from [B, ...] to [B * k0, ...] for real beam decoding
-            # For clean cross-version compatibility across transformers v4/v5, run explicit
-            # beam-expanded decode steps on GPU over prefix+generated SID tokens.
             cur_tokens = input_ids.unsqueeze(1).expand(batch_size, k0, prompt_len).reshape(batch_size * k0, prompt_len)
             gen_tok_tensor = top_toks.reshape(batch_size * k0, 1)
             cur_seq = torch.cat([cur_tokens, gen_tok_tensor], dim=1)
-            del out, pkv
+            del out
 
-            # Layers 1, 2, 3 (remaining 3 SID tokens -> total 4-layer SID)
-            for layer_step in range(1, 4):
+            for _layer_step in range(1, 4):
                 t_g = time.perf_counter()
                 out = self.model(input_ids=cur_seq, use_cache=False)
                 step_logits = out.logits[:, -1, :].view(batch_size, k0, -1)
@@ -490,7 +528,6 @@ class GROneRecSIDPlugin(ToolPlugin):
                     torch.cuda.synchronize()
                 gpu_ms += (time.perf_counter() - t_g) * 1000.0
 
-                # Python Trie prefix lookup + beam pruning (exact place where Python GIL bites!)
                 t_p = time.perf_counter()
                 next_prefixes_all: List[List[Tuple[int, ...]]] = []
                 next_tok_ids: List[int] = []
@@ -568,13 +605,18 @@ def run_concurrent_benchmark(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Profile Pluggable RecTools (ANN, DLRM, optional GR-SID).")
+    p = argparse.ArgumentParser(description="Profile Pluggable RecTools (100K-1M ANN, DLRM, optional GR-SID).")
     p.add_argument("--topology", type=str, default="configs/topology_dual_mode.yaml")
     p.add_argument("--cluster-config", type=str, default="configs/slurm_cluster.yaml")
     p.add_argument("--disable-gr", action="store_true", help="Override topology to disable GR-OneRec plugin")
     p.add_argument("--gr-model", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
     p.add_argument("--dtype", type=str, choices=["auto", "float16", "bfloat16"], default="auto")
-    p.add_argument("--ann-catalog-size", type=int, default=50000)
+    p.add_argument(
+        "--ann-scales",
+        type=str,
+        default="100000,500000,1000000",
+        help="Comma-separated real candidate catalog sizes (100K-1M scale).",
+    )
     p.add_argument("--ann-concurrencies", type=str, default="1,4,8,16,32,64")
     p.add_argument("--dlrm-batches", type=str, default="1,4,8,16,32,64,128")
     p.add_argument("--dlrm-k-candidates", type=int, default=100)
@@ -601,11 +643,70 @@ def main() -> None:
     if args.disable_gr and "gr_onerec" in topology.tool_nodes:
         topology.tool_nodes["gr_onerec"].enabled = False
 
+    ann_scales = sorted([int(x.strip()) for x in args.ann_scales.split(",") if x.strip()])
+    max_ann_scale = max(ann_scales)
+
+    out_dir = Path(args.output_dir)
+    ts = utc_now_iso()
+
+    # 1) Profile ANN / Search across 100K-1M candidate scales
+    if topology.tool_nodes["ann_search"].enabled:
+        all_pids, all_texts, all_cats, src_name = load_real_item_catalog(cluster_cfg, max_items=max_ann_scale)
+        print(f"[INFO] Streamed {len(all_pids):,} real items from {src_name} for scales={ann_scales}", flush=True)
+        ann_rows: List[Dict[str, Any]] = []
+        concs = [int(x) for x in args.ann_concurrencies.split(",") if x.strip()]
+
+        for scale in ann_scales:
+            eff_n = min(scale, len(all_pids))
+            ann_plugin = ANNSearchPlugin(
+                config=topology.tool_nodes["ann_search"],
+                pids=all_pids[:eff_n],
+                texts=all_texts[:eff_n],
+                cats=all_cats[:eff_n],
+                catalog_source=src_name,
+            )
+            ann_plugin.setup()
+            for mode in ("bm25", "faiss_ivf"):
+                for i in range(8):
+                    ann_plugin.invoke(ToolRequest("w", 0, {"mode": mode, "query_idx": i, "top_k": 100}))
+                for c in concs:
+                    n_req = max(args.requests_per_point, c * 4)
+                    lats, qps, _ = run_concurrent_benchmark(
+                        ann_plugin,
+                        concurrency=c,
+                        n_requests=n_req,
+                        payload_fn=lambda i, m=mode: {"mode": m, "query_idx": i, "top_k": 100},
+                    )
+                    s = summarize_latencies_ms(lats)
+                    ann_rows.append(
+                        {
+                            "timestamp_utc": ts,
+                            "slurm_job_id": gpu_info["slurm_job_id"],
+                            "host": gpu_info["host"],
+                            "gpu_name": gpu_info["gpu_name"],
+                            "tool_name": "ann_search",
+                            "backend": mode,
+                            "catalog_source": src_name,
+                            "catalog_size": eff_n,
+                            "concurrency": c,
+                            "achieved_qps": round(qps, 2),
+                            **s,
+                        }
+                    )
+                    print(
+                        f"  [ANN:{mode:9s} N={eff_n:7,d}] conc={c:3d} -> p50={s['p50_ms']:6.2f}ms "
+                        f"p90={s['p90_ms']:6.2f}ms p99={s['p99_ms']:6.2f}ms qps={qps:7.1f}",
+                        flush=True,
+                    )
+            ann_plugin.teardown()
+
+        del all_pids, all_texts, all_cats
+        gc.collect()
+        write_rows_csv(out_dir / "tool_ann_search.csv", ann_rows)
+        print(f"[DONE] Wrote {len(ann_rows)} rows -> {out_dir / 'tool_ann_search.csv'}", flush=True)
+
+    # Register GPU plugins via RecToolRegistry
     registry = RecToolRegistry()
-    registry.register_factory(
-        "ann_search",
-        lambda cfg: ANNSearchPlugin(cfg, cluster_cfg=cluster_cfg, catalog_size=args.ann_catalog_size),
-    )
     registry.register_factory(
         "dlrm_ranker",
         lambda cfg: DLRMRankerPlugin(cfg, dtype_name=dtype_name, device=device),
@@ -621,51 +722,7 @@ def main() -> None:
         ),
     )
     registry.build_from_topology(topology, only_enabled=False)
-    print(f"[INFO] Active Tool Registry: {registry.list_tools()}", flush=True)
-
-    out_dir = Path(args.output_dir)
-    ts = utc_now_iso()
-
-    # 1) Profile ANN / Search (BM25 + FAISS IVF)
-    if registry.is_enabled("ann_search"):
-        ann_plugin: ANNSearchPlugin = registry.get("ann_search")  # type: ignore[assignment]
-        ann_plugin.setup()
-        ann_rows: List[Dict[str, Any]] = []
-        concs = [int(x) for x in args.ann_concurrencies.split(",") if x.strip()]
-        for mode in ("bm25", "faiss_ivf"):
-            # Warmup
-            for i in range(8):
-                ann_plugin.invoke(ToolRequest("w", 0, {"mode": mode, "query_idx": i, "top_k": 100}))
-            for c in concs:
-                n_req = max(args.requests_per_point, c * 4)
-                lats, qps, _ = run_concurrent_benchmark(
-                    ann_plugin,
-                    concurrency=c,
-                    n_requests=n_req,
-                    payload_fn=lambda i, m=mode: {"mode": m, "query_idx": i, "top_k": 100},
-                )
-                s = summarize_latencies_ms(lats)
-                ann_rows.append(
-                    {
-                        "timestamp_utc": ts,
-                        "slurm_job_id": gpu_info["slurm_job_id"],
-                        "host": gpu_info["host"],
-                        "tool_name": "ann_search",
-                        "backend": mode,
-                        "catalog_source": Path(ann_plugin.catalog_source).name,
-                        "catalog_size": len(ann_plugin.pids),
-                        "concurrency": c,
-                        "achieved_qps": round(qps, 2),
-                        **s,
-                    }
-                )
-                print(
-                    f"  [ANN:{mode:9s}] conc={c:3d} -> p50={s['p50_ms']:6.2f}ms "
-                    f"p90={s['p90_ms']:6.2f}ms p99={s['p99_ms']:6.2f}ms qps={qps:7.1f}",
-                    flush=True,
-                )
-        write_rows_csv(out_dir / "tool_ann_search.csv", ann_rows)
-        print(f"[DONE] Wrote {len(ann_rows)} rows -> {out_dir / 'tool_ann_search.csv'}", flush=True)
+    print(f"[INFO] GPU Tool Registry: {registry.list_tools()}", flush=True)
 
     # 2) Profile DLRM Ranker on GPU
     if registry.is_enabled("dlrm_ranker"):
@@ -717,7 +774,6 @@ def main() -> None:
         beams = [int(x) for x in args.gr_beams.split(",") if x.strip()]
         concs = [int(x) for x in args.gr_concurrencies.split(",") if x.strip()]
 
-        # Warmup
         for _ in range(2):
             gr_plugin.invoke(ToolRequest("w", 0, {"beam_width": 4, "prompt_len": 128, "batch_size": 1}))
 

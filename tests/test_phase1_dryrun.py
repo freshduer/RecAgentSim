@@ -1,8 +1,6 @@
-"""CPU-only dry-run validation for Phase 1 configs, registry, and guardrails.
+"""CPU-only dry-run validation for Phase 1 configs, registry, strict vLLM mode, and sbatch hygiene.
 
-Uses standard-library `unittest` so it runs cleanly under both `python -m unittest`
-and `pytest` without requiring extra test dependencies. Does NOT load any GPU
-model, touch CUDA, or fabricate any profile CSV data.
+Does NOT load any GPU model, touch CUDA, or fabricate any profile CSV data.
 """
 
 from __future__ import annotations
@@ -37,11 +35,18 @@ class Phase1DryRunTests(unittest.TestCase):
         self.assertEqual(cfg["cluster"]["scheduler"], "slurm")
         self.assertTrue(cfg["storage"]["scratch_cache_root"].startswith("/tmp/"))
         self.assertFalse(cfg["storage"]["hf_home"].startswith(cfg["storage"]["home_dir"]))
-        self.assertEqual(cfg["python_environment"]["recommended_env"], "onerec-infer")
+        self.assertEqual(cfg["storage"]["min_tmp_free_gb"], 50)
+        self.assertTrue(cfg["python_environment"]["recagentsim_venv"].endswith("/.venv"))
+        # Unified L40S across all 3 jobs
+        defs = cfg["recommended_phase1_defaults"]
+        self.assertEqual(defs["llm_profile_gres"], "gpu:l40s:1")
+        self.assertEqual(defs["tool_profile_gres"], "gpu:l40s:1")
+        self.assertEqual(defs["trace_record_gres"], "gpu:l40s:1")
 
     def test_topology_config_and_gr_toggle(self) -> None:
         topo = load_topology_config("configs/topology_dual_mode.yaml")
         self.assertEqual(topo.small_llm_pool.tp_size, 1)
+        self.assertEqual(topo.small_llm_pool.gpu_type, "L40S-46GB")
         self.assertIn("ann_search", topo.tool_nodes)
         self.assertIn("dlrm_ranker", topo.tool_nodes)
         self.assertIn("gr_onerec", topo.tool_nodes)
@@ -54,7 +59,6 @@ class Phase1DryRunTests(unittest.TestCase):
         resp = registry.get("gr_onerec").invoke(ToolRequest("s1", 0))
         self.assertEqual(resp.items, [1, 2, 3])
 
-        # Toggle off cleanly
         registry.set_enabled("gr_onerec", False)
         self.assertFalse(registry.is_enabled("gr_onerec"))
         with self.assertRaises(RuntimeError):
@@ -62,7 +66,7 @@ class Phase1DryRunTests(unittest.TestCase):
 
     def test_tp_gt_1_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "TP=1"):
-            SmallLLMPoolConfig(model_name="Qwen2.5-7B-Instruct", gpu_type="L40S", tp_size=2)
+            SmallLLMPoolConfig(model_name="Qwen2.5-7B-Instruct", gpu_type="L40S-46GB", tp_size=2)
 
     def test_workload_config_open_loop(self) -> None:
         wl = load_workload_config("configs/workload_poisson.yaml")
@@ -76,16 +80,34 @@ class Phase1DryRunTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "SLURM_JOB_ID"):
                 ensure_slurm_or_explicit_override(allow_non_slurm=False, require_gpu=True)
 
-    def test_sbatch_scripts_exist(self) -> None:
+    def test_strict_vllm_no_hf_fallback(self) -> None:
+        llm_src = Path("profiler/llm_microbench.py").read_text(encoding="utf-8")
+        trace_src = Path("profiler/trace_tree_recorder.py").read_text(encoding="utf-8")
+        self.assertIn('choices=["vllm"]', llm_src)
+        self.assertIn('choices=["vllm"]', trace_src)
+        self.assertNotIn("AutoModelForCausalLM", llm_src)
+        self.assertNotIn("AutoModelForCausalLM", trace_src)
+
+    def test_sbatch_unified_l40s_venv_and_tmp_guard(self) -> None:
         for script in (
             "slurm/01_profile_small_llm.sbatch",
             "slurm/02_profile_tools.sbatch",
             "slurm/03_record_traces.sbatch",
         ):
             text = Path(script).read_text(encoding="utf-8")
-            self.assertIn("#SBATCH --gres=gpu:", text)
+            self.assertIn("#SBATCH --partition=short", text)
+            self.assertIn("#SBATCH --gres=gpu:l40s:1", text)
+            self.assertIn(".venv/bin/activate", text)
+            self.assertIn("AVAIL_TMP_GB", text)
+            self.assertIn("-lt 50", text)
             self.assertIn("HF_HOME=", text)
-            self.assertIn("conda activate onerec-infer", text)
+
+        s1 = Path("slurm/01_profile_small_llm.sbatch").read_text(encoding="utf-8")
+        s2 = Path("slurm/02_profile_tools.sbatch").read_text(encoding="utf-8")
+        s3 = Path("slurm/03_record_traces.sbatch").read_text(encoding="utf-8")
+        self.assertIn("--backend vllm", s1)
+        self.assertIn("--backend vllm", s3)
+        self.assertIn("1000000", s2)
 
 
 if __name__ == "__main__":
