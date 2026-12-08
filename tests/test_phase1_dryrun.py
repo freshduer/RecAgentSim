@@ -37,16 +37,16 @@ class Phase1DryRunTests(unittest.TestCase):
         self.assertFalse(cfg["storage"]["hf_home"].startswith(cfg["storage"]["home_dir"]))
         self.assertEqual(cfg["storage"]["min_tmp_free_gb"], 50)
         self.assertTrue(cfg["python_environment"]["recagentsim_venv"].endswith("/.venv"))
-        # Unified L40S across all 3 jobs
+        # Unified homogeneous GPU across all 3 jobs
         defs = cfg["recommended_phase1_defaults"]
-        self.assertEqual(defs["llm_profile_gres"], "gpu:l40s:1")
-        self.assertEqual(defs["tool_profile_gres"], "gpu:l40s:1")
-        self.assertEqual(defs["trace_record_gres"], "gpu:l40s:1")
+        self.assertEqual(defs["llm_profile_gres"], defs["tool_profile_gres"])
+        self.assertEqual(defs["llm_profile_gres"], defs["trace_record_gres"])
+        self.assertEqual(defs["llm_profile_gres"], "gpu:v100s:1")
 
     def test_topology_config_and_gr_toggle(self) -> None:
         topo = load_topology_config("configs/topology_dual_mode.yaml")
         self.assertEqual(topo.small_llm_pool.tp_size, 1)
-        self.assertEqual(topo.small_llm_pool.gpu_type, "L40S-46GB")
+        self.assertEqual(topo.small_llm_pool.gpu_type, "V100S-32GB")
         self.assertIn("ann_search", topo.tool_nodes)
         self.assertIn("dlrm_ranker", topo.tool_nodes)
         self.assertIn("gr_onerec", topo.tool_nodes)
@@ -95,8 +95,8 @@ class Phase1DryRunTests(unittest.TestCase):
             "slurm/03_record_traces.sbatch",
         ):
             text = Path(script).read_text(encoding="utf-8")
-            self.assertIn("#SBATCH --partition=short", text)
-            self.assertIn("#SBATCH --gres=gpu:l40s:1", text)
+            self.assertIn("#SBATCH --partition=long", text)
+            self.assertIn("#SBATCH --gres=gpu:v100s:1", text)
             self.assertIn(".venv/bin/activate", text)
             self.assertIn("AVAIL_TMP_GB", text)
             self.assertIn("-lt 50", text)

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import os
 from pathlib import Path
 import re
 import sys
@@ -507,9 +508,18 @@ def main() -> None:
         raise RuntimeError("CUDA GPU is required for llm_microbench.py; refusing to run on CPU.")
 
     dtype_name = select_torch_dtype_name(gpu_info, args.dtype)
+    if not gpu_info.get("supports_bf16", False):
+        # Volta (e.g., V100S sm_70) requires vLLM V0 + XFormers backend with FP16 PagedAttention
+        os.environ.setdefault("VLLM_USE_V1", "0")
+        os.environ.setdefault("VLLM_ATTENTION_BACKEND", "XFORMERS")
     print(f"[INFO] GPU: {gpu_info}", flush=True)
     print(f"[INFO] Scratch caches: {caches}", flush=True)
-    print(f"[INFO] Strict backend: {args.backend} | dtype: {dtype_name}", flush=True)
+    print(
+        f"[INFO] Strict backend: {args.backend} | dtype: {dtype_name} | "
+        f"VLLM_USE_V1={os.environ.get('VLLM_USE_V1', 'default')} | "
+        f"VLLM_ATTENTION_BACKEND={os.environ.get('VLLM_ATTENTION_BACKEND', 'default')}",
+        flush=True,
+    )
 
     prefill_lengths = parse_int_list(args.prefill_lengths)
     prefill_batches = parse_int_list(args.prefill_batches)

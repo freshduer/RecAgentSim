@@ -144,14 +144,14 @@ local_assets:
     onerec_tokenizer: "/home/comp/cswjyu/models/OneRec-tokenizer/model.pt"
 
 recommended_phase1_defaults:
-  # Unified homogeneous L40S-46GB across all 3 Phase 1 jobs (BF16 + FlashAttention-2).
-  # Confirmed via `sinfo`: gpu20 & gpu21 each provide 2x L40S (46GB) + 128 CPUs + 2TB RAM
-  # on a single node, aligning directly with Phase 2 single-node 2-GPU end-to-end calibration.
-  unified_gpu_model: "L40S-46GB"
-  phase2_multi_gpu_nodes: "gpu20,gpu21 (gpu:l40s:2 per node)"
-  llm_profile_partition: "short"
-  llm_profile_gres: "gpu:l40s:1"
-  tool_profile_partition: "short"
-  tool_profile_gres: "gpu:l40s:1"
-  trace_record_partition: "short"
-  trace_record_gres: "gpu:l40s:1"
+  # Unified homogeneous V100S-32GB across all 3 Phase 1 jobs (3 idle GPUs immediately available on gpu23).
+  # Confirmed via `sinfo`: gpu23 & gpu24 each provide 4x V100S (32GB) + 48 CPUs + 1TB RAM
+  # on a single node, aligning directly with Phase 2 single-node 2-3 GPU end-to-end calibration.
+  unified_gpu_model: "V100S-32GB"
+  phase2_multi_gpu_nodes: "gpu23,gpu24 (gpu:v100s:4 per node)"
+  llm_profile_partition: "long"
+  llm_profile_gres: "gpu:v100s:1"
+  tool_profile_partition: "long"
+  tool_profile_gres: "gpu:v100s:1"
+  trace_record_partition: "long"
+  trace_record_gres: "gpu:v100s:1"

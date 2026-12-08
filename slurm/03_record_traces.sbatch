@@ -1,12 +1,12 @@
 #!/bin/bash
 # Phase 1 Job 03: Strict vLLM Offline Multi-Turn Branching Trajectory Tree Recording (>=500 sessions)
-# Unified Homogeneous GPU: 1x L40S (46GB, BF16, FlashAttention-2) on `short` (aligns with gpu20/gpu21 2x L40S Phase 2 nodes)
+# Unified Homogeneous GPU: 1x V100S (32GB, FP16 vLLM V0+XFormers) on `long` (aligns with gpu23/gpu24 4x V100S Phase 2 nodes)
 
 #SBATCH --job-name=rec_p1_traces
-#SBATCH --partition=short
+#SBATCH --partition=long
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:l40s:1
-#SBATCH --cpus-per-task=16
+#SBATCH --gres=gpu:v100s:1
+#SBATCH --cpus-per-task=12
 #SBATCH --mem=128G
 #SBATCH --time=01:30:00
 #SBATCH --output=logs/%x_%j.out

@@ -26,6 +26,7 @@ import csv
 import gc
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -487,6 +488,9 @@ def main() -> None:
     configure_scratch_caches(args.cache_root)
     gpu_info = detect_gpu_info()
     dtype_name = select_torch_dtype_name(gpu_info, args.dtype)
+    if not gpu_info.get("supports_bf16", False):
+        os.environ.setdefault("VLLM_USE_V1", "0")
+        os.environ.setdefault("VLLM_ATTENTION_BACKEND", "XFORMERS")
 
     cluster_cfg = load_cluster_config(args.cluster_config)
     ml1m_dir = Path(cluster_cfg["local_assets"]["local_datasets"]["ml1m_dir"])
