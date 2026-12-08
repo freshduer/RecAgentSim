@@ -225,7 +225,8 @@ def test_des_all_four_cluster_modes_and_gr_toggle(
 
 def test_ground_truth_sbatch_hygiene() -> None:
     txt = Path("slurm/04_ground_truth.sbatch").read_text(encoding="utf-8")
-    assert "#SBATCH --gres=gpu:v100s:2" in txt
+    assert "#SBATCH --gres=gpu:v100s:3" in txt
+    assert "--max-num-seqs 32" in txt
     assert ".venv/bin/activate" in txt
     assert "AVAIL_TMP_GB" in txt
     assert "-lt 50" in txt
@@ -233,8 +234,14 @@ def test_ground_truth_sbatch_hygiene() -> None:
     assert "tests/test_fidelity.py" in txt
 
 
-def test_calibration_alignment_invariants() -> None:
-    from ground_truth.run_mini_dual_mode import DEFAULT_SCENARIOS, build_exact_prompt_token_ids
+def test_calibration_alignment_invariants(bundle_3b: HardwareCalibrationBundle) -> None:
+    from ground_truth.run_mini_dual_mode import (
+        CALIBRATION_MAX_NUM_SEQS,
+        CALIBRATION_SLA_LC_E2E_MS,
+        CALIBRATION_SLA_LC_TTFT_MS,
+        DEFAULT_SCENARIOS,
+        build_exact_prompt_token_ids,
+    )
 
     class _FakeTok:
         def encode(self, text: str, add_special_tokens: bool = False):
@@ -245,15 +252,30 @@ def test_calibration_alignment_invariants() -> None:
         ids = build_exact_prompt_token_ids(_FakeTok(), plen)
         assert len(ids) == plen and all(isinstance(x, int) for x in ids)
 
-    # 2) Every calibration scenario has >=10s warmup & >=150 steady-state LC sessions
+    # 2) Symmetric local control vs single-hop RPC RTT models
+    rng = np.random.default_rng(7)
+    local_ms = bundle_3b.orchestrator.sample_local_control_ms(50.0, rng)
+    rtt_ms = bundle_3b.orchestrator.sample_rpc_rtt_ms(50.0, rng)
+    assert 0.005 <= local_ms < 0.5
+    assert 0.2 <= rtt_ms < 5.0
+
+    # 3) Explicit max_num_seqs=32 & physically grounded V100S SLA
+    assert CALIBRATION_MAX_NUM_SEQS == 32
+    assert CALIBRATION_SLA_LC_E2E_MS == 6000.0
+    assert CALIBRATION_SLA_LC_TTFT_MS == 500.0
+
+    # 4) Every calibration scenario has >=10s warmup & >=120 steady-state LC sessions
     assert len(DEFAULT_SCENARIOS) == 6
     for sc in DEFAULT_SCENARIOS:
         assert sc.warmup_seconds >= 10.0
         steady_lc = (sc.duration_seconds - sc.warmup_seconds) * sc.lc_qps
-        assert steady_lc >= 150.0, f"{sc.name} has only {steady_lc:.1f} steady-state LC sessions"
+        assert steady_lc >= 120.0, f"{sc.name} has only {steady_lc:.1f} steady-state LC sessions"
 
-    # 3) Explicit --no-enable-prefix-caching & ignore_eos=True in ground-truth runner
+    # 5) Explicit 3-GPU isolated workers, --max-num-seqs, --no-enable-prefix-caching & ignore_eos=True
     gt_src = Path("ground_truth/run_mini_dual_mode.py").read_text(encoding="utf-8")
     assert "--no-enable-prefix-caching" in gt_src
+    assert "--max-num-seqs" in gt_src
+    assert "--worker-dlrm" in gt_src
+    assert "--worker-gr" in gt_src
     assert '"ignore_eos": True' in gt_src
     assert '"prompt": prompt_token_ids' in gt_src

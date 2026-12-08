@@ -28,6 +28,7 @@ class SmallLLMPoolConfig:
     tp_size: int = 1
     num_replicas: int = 1
     chunked_prefill_size: int = 512
+    max_num_seqs: int = 32
     kv_retention_policy: str = "cdf_lease"
     dram_offload_gb_per_replica: float = 64.0
 
@@ -79,6 +80,7 @@ def load_topology_config(path: str | Path = "configs/topology_dual_mode.yaml") -
         tp_size=int(llm_raw.get("tp_size", 1)),
         num_replicas=int(llm_raw.get("num_replicas", 1)),
         chunked_prefill_size=int(llm_raw.get("chunked_prefill_size", 512)),
+        max_num_seqs=int(llm_raw.get("max_num_seqs", 32)),
         kv_retention_policy=str(llm_raw.get("kv_retention_policy", "cdf_lease")),
         dram_offload_gb_per_replica=float(llm_raw.get("dram_offload_gb_per_replica", 64.0)),
     )

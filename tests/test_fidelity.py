@@ -1,10 +1,11 @@
-"""Phase 2 Simulator Fidelity Assertions (<10% Relative Error vs 2x V100S Ground Truth).
+"""Phase 2 Simulator Fidelity Assertions (<10% Relative Error vs 3x V100S Ground Truth).
 
 Replays the EXACT SAME deterministic Open-Loop Poisson Arrival Trace JSONL files
 (`data/ground_truth/trace_<scenario>.jsonl`) captured during `slurm/04_ground_truth.sbatch`
-through `WholeSessionSimulator` (zero magic scaling factors!), prints a full stage-by-stage
-attribution diff table, and asserts <10% relative error on LC E2E p50, E2E p99, and Goodput
-across both GR-disabled (`gr_off_*`) and GR-enabled (`gr_on_*`) topologies.
+through `WholeSessionSimulator` (zero magic scaling factors!), prints a full end-to-end
+and stage-by-stage attribution diff table, and asserts <10% relative error on LC E2E p50,
+LC E2E p99, and Goodput across both GR-disabled (`gr_off_*`) and GR-enabled (`gr_on_*`)
+isolated 3x V100S topologies.
 """
 
 from __future__ import annotations
@@ -27,11 +28,16 @@ def _rel_err(sim_val: float, gt_val: float) -> float:
     return abs(sim_val - gt_val) / max(abs(gt_val), 1e-6)
 
 
-def _build_2gpu_calibration_topology(gr_enabled: bool, beam_width: int = 16) -> TopologyConfig:
-    """Exact topology matching `ground_truth/run_mini_dual_mode.py`:
-    GPU 0: 1x vLLM HTTP server (FCFS continuous batching -> naive_colocate, no prefix caching on V100S);
-    GPU 1: separate-stream DLRM + optional GR-SID gRPC server;
-    Host CPU: 1M FAISS IVF (16 worker threads) + identical warm Feed Cache.
+def _build_3gpu_calibration_topology(
+    gr_enabled: bool,
+    beam_width: int = 16,
+    max_num_seqs: int = 32,
+) -> TopologyConfig:
+    """Exact isolated 3-GPU topology matching `ground_truth/run_mini_dual_mode.py`:
+    GPU 0: 1x vLLM HTTP server (FCFS continuous batching -> naive_colocate, max_num_seqs=32, no APC);
+    GPU 1: dedicated isolated DLRM gRPC server;
+    GPU 2: dedicated isolated GR-SID gRPC server (toggleable);
+    Host CPU: 1M FAISS IVF (16 worker threads) + bit-identical warm Feed Cache.
     """
     return TopologyConfig(
         cluster_mode="naive_colocate",
@@ -42,6 +48,7 @@ def _build_2gpu_calibration_topology(gr_enabled: bool, beam_width: int = 16) -> 
             tp_size=1,
             num_replicas=1,
             chunked_prefill_size=512,
+            max_num_seqs=max_num_seqs,
             kv_retention_policy="lru_recompute",
             dram_offload_gb_per_replica=64.0,
         ),
@@ -89,18 +96,24 @@ def test_simulator_fidelity_under_10pct_error() -> None:
     )
 
     failures: List[str] = []
-    print("\n================ Phase 2 Simulator vs 2x V100S Ground-Truth Fidelity Report ================")
+    print("\n================ Phase 2 Simulator vs 3x V100S Isolated Ground-Truth Fidelity Report ================")
     for gt in gt_summaries:
         name = gt["scenario"]
         gr_enabled = bool(gt["gr_enabled"])
+        max_num_seqs = int(gt.get("max_num_seqs", 32))
         events = load_arrival_trace(gt["trace_path"])
-        topo = _build_2gpu_calibration_topology(gr_enabled=gr_enabled, beam_width=16)
+        topo = _build_3gpu_calibration_topology(
+            gr_enabled=gr_enabled, beam_width=16, max_num_seqs=max_num_seqs
+        )
         sim = WholeSessionSimulator(
             topology=topo,
             calibration=bundle,
             trace_table=trace_table,
-            warm_cache_fraction=float(gt.get("warm_cache_fraction", 0.70)),
+            sla_lc_e2e_p99_ms=float(gt.get("sla_lc_e2e_ms", 6000.0)),
+            sla_lc_ttft_p99_ms=float(gt.get("sla_lc_ttft_ms", 500.0)),
+            warm_cache_fraction=float(gt.get("warm_cache_fraction", 0.85)),
             enable_prefix_caching=bool(gt.get("enable_prefix_caching", False)),
+            enable_chunked_prefill=bool(gt.get("enable_chunked_prefill", False)),
             dlrm_max_batch_size=1,  # Matches synchronous bs=1 gRPC DLRM calls on GPU 1
             seed=42,
         )
@@ -110,6 +123,7 @@ def test_simulator_fidelity_under_10pct_error() -> None:
 
         err_p50 = _rel_err(s["lc_e2e_p50_ms"], gt["lc_e2e_p50_ms"])
         err_p99 = _rel_err(s["lc_e2e_p99_ms"], gt["lc_e2e_p99_ms"])
+        err_ttft50 = _rel_err(s["lc_ttft_p50_ms"], gt["lc_ttft_p50_ms"])
         err_gp = _rel_err(s["lc_goodput_qps"], gt["lc_goodput_qps"])
 
         sim_llm_mean = (
@@ -119,13 +133,18 @@ def test_simulator_fidelity_under_10pct_error() -> None:
             + s["stage_mean_ms"]["kv_recompute"]
         )
         print(
-            f"\n[{name:12s}] (gr={gr_enabled}, lc={gt['lc_qps']} QPS, feed={gt['feed_qps']} QPS)\n"
+            f"\n[{name:12s}] (gr={gr_enabled}, lc={gt['lc_qps']} QPS, feed={gt['feed_qps']} QPS, max_seqs={max_num_seqs})\n"
             f"  LC E2E p50 : sim={s['lc_e2e_p50_ms']:7.1f}ms vs gt={gt['lc_e2e_p50_ms']:7.1f}ms (err={err_p50*100:5.2f}%)\n"
             f"  LC E2E p99 : sim={s['lc_e2e_p99_ms']:7.1f}ms vs gt={gt['lc_e2e_p99_ms']:7.1f}ms (err={err_p99*100:5.2f}%)\n"
+            f"  LC TTFT p50: sim={s['lc_ttft_p50_ms']:7.1f}ms vs gt={gt['lc_ttft_p50_ms']:7.1f}ms (err={err_ttft50*100:5.2f}%)\n"
+            f"  LC TTFT p99: sim={s['lc_ttft_p99_ms']:7.1f}ms vs gt={gt['lc_ttft_p99_ms']:7.1f}ms\n"
+            f"  Feed p50/99: sim={s['feed_e2e_p50_ms']:5.2f}/{s['feed_e2e_p99_ms']:5.2f}ms vs gt={gt['feed_e2e_p50_ms']:5.2f}/{gt['feed_e2e_p99_ms']:5.2f}ms "
+            f"(hit sim={s['feed_cache_hit_rate']:.4f} vs gt={gt['feed_cache_hit_rate']:.4f})\n"
             f"  Goodput QPS: sim={s['lc_goodput_qps']:7.3f}   vs gt={gt['lc_goodput_qps']:7.3f}   (err={err_gp*100:5.2f}%)\n"
             f"  Stage Mean Attribution (ms):\n"
             f"    Orchestrator: sim={s['stage_mean_ms']['orchestrator']:6.2f} vs gt={gt['stage_mean_ms']['orchestrator']:6.2f}\n"
-            f"    LLM Total   : sim={sim_llm_mean:6.2f} vs gt={gt['stage_mean_ms']['llm_total']:6.2f}\n"
+            f"    LLM Total   : sim={sim_llm_mean:6.2f} (q={s['stage_mean_ms']['llm_queue']:.1f}, pf={s['stage_mean_ms']['llm_prefill']:.1f}, dec={s['stage_mean_ms']['llm_decode']:.1f}) "
+            f"vs gt={gt['stage_mean_ms']['llm_total']:6.2f}\n"
             f"    ANN (1M)    : sim={s['stage_mean_ms']['tool_ann']:6.2f} vs gt={gt['stage_mean_ms']['tool_ann']:6.2f}\n"
             f"    GR-SID      : sim={s['stage_mean_ms']['tool_gr']:6.2f} vs gt={gt['stage_mean_ms']['tool_gr']:6.2f}\n"
             f"    DLRM        : sim={s['stage_mean_ms']['tool_dlrm']:6.2f} vs gt={gt['stage_mean_ms']['tool_dlrm']:6.2f}"

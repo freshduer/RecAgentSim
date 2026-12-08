@@ -484,6 +484,52 @@ class OrchestratorLatencyModel:
         # Capture upper-tail event loop spikes (e.g., http_json @ 500 QPS p99=50.85ms)
         return float(rng.uniform(p90, max(p99, p90 + 0.1)))
 
+    def predict_local_control_stats_ms(self, current_qps: float) -> Tuple[float, float]:
+        """Predict local JSON parse + prompt assembly latency (p50, p99) strictly excluding RPC RTT."""
+        q = float(max(current_qps, 1.0))
+        xs = self.slice["target_qps"].to_numpy(dtype=np.float64)
+        p50s = (
+            self.slice["json_parse_p50_ms"].to_numpy(dtype=np.float64)
+            + self.slice["prompt_build_p50_ms"].to_numpy(dtype=np.float64)
+        )
+        p99s = (
+            self.slice["json_parse_p99_ms"].to_numpy(dtype=np.float64)
+            + self.slice["prompt_build_p99_ms"].to_numpy(dtype=np.float64)
+        )
+        if q <= xs[-1]:
+            return float(np.interp(q, xs, p50s)), float(np.interp(q, xs, p99s))
+        overload = q / xs[-1]
+        return float(p50s[-1] * overload), float(p99s[-1] * overload)
+
+    def sample_local_control_ms(self, current_qps: float, rng: np.random.Generator) -> float:
+        """Sample local JSON encode/decode + prompt assembly time (symmetric with live orchestrator)."""
+        p50, p99 = self.predict_local_control_stats_ms(current_qps)
+        ratio = max(p99 / max(p50, 1e-6), 1.05)
+        sigma = float(np.clip(np.log(ratio) / 2.326347874, 0.02, 0.8))
+        val = float(p50 * np.exp(rng.normal(0.0, sigma)))
+        return float(np.clip(val, 0.005, max(p99 * 1.5, p50 * 2.0)))
+
+    def predict_rpc_rtt_stats_ms(self, current_qps: float) -> Tuple[float, float]:
+        """Predict single-hop RPC round-trip overhead (p50, p99) for remote tool servers."""
+        q = float(max(current_qps, 1.0))
+        xs = self.slice["target_qps"].to_numpy(dtype=np.float64)
+        p50s = self.slice["rpc_roundtrip_p50_ms"].to_numpy(dtype=np.float64)
+        p99s = self.slice["rpc_roundtrip_p99_ms"].to_numpy(dtype=np.float64)
+        if q <= xs[-1]:
+            return float(np.interp(q, xs, p50s)), float(np.interp(q, xs, p99s))
+        overload = q / xs[-1]
+        return float(p50s[-1] * overload), float(p99s[-1] * (overload**1.5))
+
+    def sample_rpc_rtt_ms(self, current_qps: float, rng: np.random.Generator) -> float:
+        """Sample client-observed single-hop RPC RTT (attributed symmetrically to remote tool latency)."""
+        p50, p99 = self.predict_rpc_rtt_stats_ms(current_qps)
+        u = float(rng.random())
+        if u < 0.95:
+            ratio = max(p99 / max(p50, 1e-6), 1.05)
+            sigma = float(np.clip(np.log(ratio) / 2.326347874, 0.02, 0.7))
+            return float(np.clip(p50 * np.exp(rng.normal(0.0, sigma)), 0.15, max(p99 * 1.2, p50 * 2.0)))
+        return float(rng.uniform(p50, max(p99, p50 + 0.2)))
+
 
 class HardwareCalibrationBundle:
     """Convenience container bundling all Phase 1 calibrated predictors + CV report export."""

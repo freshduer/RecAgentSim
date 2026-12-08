@@ -1,14 +1,15 @@
 #!/bin/bash
-# Phase 2 Job 04: Mini End-to-End 2x V100S-32GB Ground-Truth Calibration Deployment
-# Single-node 2-GPU homogeneous deployment matching Phase 1 V100S-32GB profiles:
-#   - GPU 0: Shared Small-LLM vLLM server (Qwen2.5-3B-Instruct, TP=1, float16, V0+XFormers)
-#   - GPU 1: gRPC GPU Tools worker (PyTorch DLRM + toggleable 4-layer OneRec GR-SID Beam=16)
+# Phase 2 Job 04: Mini End-to-End 3x V100S-32GB Isolated Ground-Truth Calibration Deployment
+# Single-node 3-GPU homogeneous isolated deployment matching Phase 1 V100S-32GB profiles:
+#   - GPU 0: Shared Small-LLM vLLM server (Qwen2.5-3B-Instruct, TP=1, float16, --max-num-seqs 32)
+#   - GPU 1: Dedicated isolated gRPC DLRM worker (PyTorch DLRM, zero GR-SID GIL interference)
+#   - GPU 2: Dedicated isolated gRPC GR-SID worker (4-layer OneRec Prefix-Trie Beam=16)
 #   - Host CPU: Async gRPC orchestrator + real 1,000,000-item FAISS IVF-Flat + Feed Cache
 
 #SBATCH --job-name=rec_p2_gt_cal
 #SBATCH --partition=long
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:v100s:2
+#SBATCH --gres=gpu:v100s:3
 #SBATCH --cpus-per-task=24
 #SBATCH --mem=192G
 #SBATCH --time=01:30:00
@@ -53,7 +54,7 @@ export TOKENIZERS_PARALLELISM=false
 export HF_HUB_DOWNLOAD_TIMEOUT=120
 export HF_HUB_ETAG_TIMEOUT=60
 
-echo "====== Phase 2: 2x V100S Mini Ground-Truth Calibration ($(date)) ======"
+echo "====== Phase 2: 3x V100S Isolated Ground-Truth Calibration ($(date)) ======"
 echo "Job ID: ${SLURM_JOB_ID} | Host: $(hostname) | Python: $(which python)"
 echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
 nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader
@@ -66,6 +67,7 @@ python ground_truth/run_mini_dual_mode.py \
   --gr-model "Qwen/Qwen2.5-0.5B-Instruct" \
   --ann-catalog-size 1000000 \
   --beam-width 16 \
+  --max-num-seqs 32 \
   --output-dir data/ground_truth \
   --cache-root "${RECAGENTSIM_CACHE_ROOT}"
 

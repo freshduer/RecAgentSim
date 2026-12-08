@@ -14,10 +14,13 @@ dist/
 .venv/
 venv/
 
-# Slurm job logs (keep logs/.gitkeep)
+# Slurm job logs & transient ground-truth runtime logs/traces
 logs/*.out
 logs/*.err
 logs/*.log
+data/ground_truth/*.log
+data/ground_truth/trace_*.jsonl
+data/ground_truth/gt_*.parquet
 
 # Large local caches / model weights / binary FAISS & BM25 indexes
 *.tmp

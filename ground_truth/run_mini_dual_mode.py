@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Phase 2 Mini End-to-End Ground-Truth Calibration Deployment (2x Tesla V100S-32GB).
+"""Phase 2 Mini End-to-End Ground-Truth Calibration Deployment (3x Tesla V100S-32GB).
 
-Deploys a REAL dual-mode agentic recommendation serving mini-cluster on 1 Slurm node
-(2x V100S-32GB, strictly using `.venv` with vLLM 0.8.5.post1 float16 TP=1):
-  - GPU 0 (`CUDA_VISIBLE_DEVICES=0`): Live vLLM OpenAI-compatible HTTP server
-    serving `Qwen/Qwen2.5-3B-Instruct` (shared LC + BE pool).
-  - GPU 1 (`CUDA_VISIBLE_DEVICES=1`): Dedicated gRPC GPU Tools worker serving
-    real PyTorch `DLRMModel` (K=100) + toggleable real 4-layer OneRec `GR-SID`
-    Prefix-Trie Beam Search (`Qwen/Qwen2.5-0.5B-Instruct`, 100K real SIDs, beam=16).
+Deploys a REAL isolated dual-mode agentic recommendation serving mini-cluster on 1 Slurm node
+(3x V100S-32GB, strictly using `.venv` with vLLM 0.8.5.post1 float16 TP=1):
+  - GPU 0 (`CUDA_VISIBLE_DEVICES=<id0>`): Live vLLM OpenAI-compatible HTTP server
+    serving `Qwen/Qwen2.5-3B-Instruct` (`--max-num-seqs 32`, `--no-enable-prefix-caching`,
+    shared LC + BE FCFS pool matching simulator `max_num_seqs=32`).
+  - GPU 1 (`CUDA_VISIBLE_DEVICES=<id1>`): Dedicated isolated Python gRPC process serving
+    ONLY real PyTorch `DLRMModel` (K=100), eliminating GR-SID GIL interference on Feed fallback.
+  - GPU 2 (`CUDA_VISIBLE_DEVICES=<id2>`): Dedicated isolated Python gRPC process serving
+    ONLY real 4-layer OneRec `GR-SID` Prefix-Trie Beam Search (`Qwen/Qwen2.5-0.5B-Instruct`,
+    100K real SIDs, beam=16).
   - Host CPU: Async `asyncio` + `grpcio` orchestrator, real **1,000,000-item FAISS IVF-Flat**
     index built from local `amazon-reviews`, and real in-memory `FeedCacheManager`
     with forced `FAISS + DLRM` fallback on cache miss.
 
 Replays deterministic Open-Loop Poisson Arrival Trace files (`trace_<scenario>.jsonl`)
-across 2 topologies (`gr_enabled=False`, `gr_enabled=True`) x 3 load levels
-(low / medium / near-saturation) and logs exact per-stage timestamps for every request
-into `data/ground_truth/gt_<scenario>_*.parquet` and `gt_summary.json`.
+across 2 topologies (`gr_enabled=False`, `gr_enabled=True`) x 3 healthy-to-near-saturation
+load levels (low / medium / near-saturation) with strictly symmetric metric attribution
+and logs exact per-stage timestamps into `data/ground_truth/gt_<scenario>_*.parquet`
+and `gt_summary.json`.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -67,6 +72,12 @@ from rec_sim.core.workload_generator import (
 )
 from rec_sim.tool_registry import ToolRequest
 
+# Physically grounded V100S-32GB (Qwen2.5-3B-Instruct FP16) SLA & batching alignment constants:
+# Single-session bs=1 3-turn physical floor is ~2.4-2.6s on V100S -> E2E SLA = 6.0s, TTFT SLA = 0.5s.
+CALIBRATION_MAX_NUM_SEQS = 32
+CALIBRATION_SLA_LC_E2E_MS = 6000.0
+CALIBRATION_SLA_LC_TTFT_MS = 500.0
+
 
 @dataclass
 class CalibrationScenario:
@@ -78,19 +89,41 @@ class CalibrationScenario:
     warmup_seconds: float = 10.0
     adaptive_gr_fraction: float = 0.50
     beam_width: int = 16
-    warm_cache_fraction: float = 0.70
+    warm_cache_fraction: float = 0.85
     seed: int = 42
 
 
-# Every scenario runs a 10s warmup + >=150 steady-state LC sessions for stable p99 estimation
-# (total live replay across all 6 scenarios = 520s ≈ 8.7 min -> total job ~14-18 min).
+# Simulator-verified 3-regime load tiers covering:
+#   - low  : Goodput attainment > 90% (healthy continuous batching, TTFT p99 < 200ms)
+#   - med  : Goodput attainment ~50-65% (clear batching slowdown, moderate queueing)
+#   - high : Near-saturation Goodput ~15-30% (real queueing without runaway collapse)
+# Every scenario runs a 10s warmup + >=120-155 steady-state LC sessions for stable p99 estimation
+# (total live replay across all 6 scenarios = 800s ≈ 13.3 min -> total job ~20-24 min).
 DEFAULT_SCENARIOS: List[CalibrationScenario] = [
-    CalibrationScenario("gr_off_low", False, lc_qps=1.6, feed_qps=20.0, duration_seconds=115.0, warmup_seconds=10.0, seed=101),
-    CalibrationScenario("gr_off_med", False, lc_qps=2.4, feed_qps=35.0, duration_seconds=80.0, warmup_seconds=10.0, seed=102),
-    CalibrationScenario("gr_off_high", False, lc_qps=3.2, feed_qps=50.0, duration_seconds=65.0, warmup_seconds=10.0, seed=103),
-    CalibrationScenario("gr_on_low", True, lc_qps=1.6, feed_qps=20.0, duration_seconds=115.0, warmup_seconds=10.0, seed=201),
-    CalibrationScenario("gr_on_med", True, lc_qps=2.4, feed_qps=35.0, duration_seconds=80.0, warmup_seconds=10.0, seed=202),
-    CalibrationScenario("gr_on_high", True, lc_qps=3.2, feed_qps=50.0, duration_seconds=65.0, warmup_seconds=10.0, seed=203),
+    CalibrationScenario(
+        "gr_off_low", False, lc_qps=0.85, feed_qps=5.0, duration_seconds=175.0,
+        warmup_seconds=10.0, warm_cache_fraction=0.88, seed=101,
+    ),
+    CalibrationScenario(
+        "gr_off_med", False, lc_qps=1.30, feed_qps=11.0, duration_seconds=125.0,
+        warmup_seconds=10.0, warm_cache_fraction=0.80, seed=102,
+    ),
+    CalibrationScenario(
+        "gr_off_high", False, lc_qps=1.70, feed_qps=16.0, duration_seconds=100.0,
+        warmup_seconds=10.0, warm_cache_fraction=0.75, seed=103,
+    ),
+    CalibrationScenario(
+        "gr_on_low", True, lc_qps=0.85, feed_qps=5.0, duration_seconds=175.0,
+        warmup_seconds=10.0, warm_cache_fraction=0.88, seed=201,
+    ),
+    CalibrationScenario(
+        "gr_on_med", True, lc_qps=1.30, feed_qps=11.0, duration_seconds=125.0,
+        warmup_seconds=10.0, warm_cache_fraction=0.80, seed=202,
+    ),
+    CalibrationScenario(
+        "gr_on_high", True, lc_qps=1.70, feed_qps=16.0, duration_seconds=100.0,
+        warmup_seconds=10.0, warm_cache_fraction=0.75, seed=203,
+    ),
 ]
 
 
@@ -100,17 +133,10 @@ def find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def run_gpu1_tools_grpc_server(
-    port: int,
-    cluster_config_path: str,
-    gr_model_dir: str,
-    dtype_name: str,
-    beam_width: int,
-) -> None:
-    """Dedicated GPU-1 worker process serving real PyTorch DLRM & OneRec 4-layer GR-SID over gRPC."""
+def run_gpu1_dlrm_grpc_server(port: int, dtype_name: str) -> None:
+    """Dedicated isolated GPU-1 process serving ONLY real PyTorch DLRM over gRPC (zero GR GIL interference)."""
     os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
     os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
-    cluster_cfg = load_cluster_config(cluster_config_path)
 
     dlrm = DLRMRankerPlugin(
         ToolNodeConfig(name="dlrm_ranker", enabled=True, num_replicas=1),
@@ -118,6 +144,60 @@ def run_gpu1_tools_grpc_server(
         device="cuda:0",
     )
     dlrm.setup()
+    for _ in range(5):
+        dlrm.invoke(ToolRequest("w", 0, {"batch_requests": 1, "k_candidates": 100}))
+
+    dlrm_lock = threading.Lock()
+    server = grpc.server(ThreadPoolExecutor(max_workers=16))
+
+    def _handle_dlrm(req_bytes: bytes, context: grpc.ServicerContext) -> bytes:
+        body = json.loads(req_bytes.decode("utf-8"))
+        t0 = time.perf_counter()
+        with dlrm_lock:
+            resp = dlrm.invoke(
+                ToolRequest(
+                    session_id=str(body.get("session_id", "s")),
+                    turn_idx=int(body.get("turn_idx", 0)),
+                    payload={"batch_requests": 1, "k_candidates": int(body.get("k_candidates", 100))},
+                )
+            )
+        t1 = time.perf_counter()
+        return json.dumps(
+            {"ok": True, "gpu_ms": resp.latency_ms, "total_srv_ms": (t1 - t0) * 1000.0, "n": len(resp.items)}
+        ).encode("utf-8")
+
+    def _handle_health(req_bytes: bytes, context: grpc.ServicerContext) -> bytes:
+        return b'{"status":"ready"}'
+
+    generic_handler = grpc.method_handlers_generic_handler(
+        "recagentsim.DLRMService",
+        {
+            "DLRMRank": grpc.unary_unary_rpc_method_handler(
+                _handle_dlrm, request_deserializer=lambda b: b, response_serializer=lambda b: b
+            ),
+            "Health": grpc.unary_unary_rpc_method_handler(
+                _handle_health, request_deserializer=lambda b: b, response_serializer=lambda b: b
+            ),
+        },
+    )
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_insecure_port(f"127.0.0.1:{port}")
+    server.start()
+    print(f"[GPU1-DLRM] Dedicated gRPC server listening on 127.0.0.1:{port}", flush=True)
+    server.wait_for_termination()
+
+
+def run_gpu2_gr_grpc_server(
+    port: int,
+    cluster_config_path: str,
+    gr_model_dir: str,
+    dtype_name: str,
+    beam_width: int,
+) -> None:
+    """Dedicated isolated GPU-2 process serving ONLY real OneRec 4-layer GR-SID over gRPC."""
+    os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+    os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    cluster_cfg = load_cluster_config(cluster_config_path)
 
     gr = GROneRecSIDPlugin(
         ToolNodeConfig(name="gr_onerec", enabled=True, num_replicas=1, extra={"beam_width": beam_width}),
@@ -127,57 +207,27 @@ def run_gpu1_tools_grpc_server(
         device="cuda:0",
     )
     gr.setup()
-
-    # Warmup both real GPU tools
     for _ in range(3):
-        dlrm.invoke(ToolRequest("w", 0, {"batch_requests": 1, "k_candidates": 100}))
-    for _ in range(2):
         gr.invoke(ToolRequest("w", 0, {"beam_width": beam_width, "prompt_len": 128, "batch_size": 1}))
 
-    import threading
-    import torch
-
-    # Separate locks & CUDA streams for DLRM vs GR-SID so lightweight DLRM (1ms) never
-    # artificially stalls behind GR-SID's Python Prefix-Trie GIL/beam loop (162ms).
-    dlrm_lock = threading.Lock()
     gr_lock = threading.Lock()
-    dlrm_stream = torch.cuda.Stream()
-    gr_stream = torch.cuda.Stream()
     server = grpc.server(ThreadPoolExecutor(max_workers=16))
-
-    def _handle_dlrm(req_bytes: bytes, context: grpc.ServicerContext) -> bytes:
-        body = json.loads(req_bytes.decode("utf-8"))
-        t0 = time.perf_counter()
-        with dlrm_lock:
-            with torch.cuda.stream(dlrm_stream):
-                resp = dlrm.invoke(
-                    ToolRequest(
-                        session_id=str(body.get("session_id", "s")),
-                        turn_idx=int(body.get("turn_idx", 0)),
-                        payload={"batch_requests": 1, "k_candidates": int(body.get("k_candidates", 100))},
-                    )
-                )
-        t1 = time.perf_counter()
-        return json.dumps(
-            {"ok": True, "gpu_ms": resp.latency_ms, "total_srv_ms": (t1 - t0) * 1000.0, "n": len(resp.items)}
-        ).encode("utf-8")
 
     def _handle_gr(req_bytes: bytes, context: grpc.ServicerContext) -> bytes:
         body = json.loads(req_bytes.decode("utf-8"))
         t0 = time.perf_counter()
         with gr_lock:
-            with torch.cuda.stream(gr_stream):
-                resp = gr.invoke(
-                    ToolRequest(
-                        session_id=str(body.get("session_id", "s")),
-                        turn_idx=int(body.get("turn_idx", 0)),
-                        payload={
-                            "beam_width": int(body.get("beam_width", beam_width)),
-                            "prompt_len": int(body.get("prompt_len", 128)),
-                            "batch_size": 1,
-                        },
-                    )
+            resp = gr.invoke(
+                ToolRequest(
+                    session_id=str(body.get("session_id", "s")),
+                    turn_idx=int(body.get("turn_idx", 0)),
+                    payload={
+                        "beam_width": int(body.get("beam_width", beam_width)),
+                        "prompt_len": int(body.get("prompt_len", 128)),
+                        "batch_size": 1,
+                    },
                 )
+            )
         t1 = time.perf_counter()
         return json.dumps(
             {
@@ -193,11 +243,8 @@ def run_gpu1_tools_grpc_server(
         return b'{"status":"ready"}'
 
     generic_handler = grpc.method_handlers_generic_handler(
-        "recagentsim.GPUTools",
+        "recagentsim.GRService",
         {
-            "DLRMRank": grpc.unary_unary_rpc_method_handler(
-                _handle_dlrm, request_deserializer=lambda b: b, response_serializer=lambda b: b
-            ),
             "GRRetrieve": grpc.unary_unary_rpc_method_handler(
                 _handle_gr, request_deserializer=lambda b: b, response_serializer=lambda b: b
             ),
@@ -209,7 +256,7 @@ def run_gpu1_tools_grpc_server(
     server.add_generic_rpc_handlers((generic_handler,))
     server.add_insecure_port(f"127.0.0.1:{port}")
     server.start()
-    print(f"[GPU1-Tools] gRPC server listening on 127.0.0.1:{port}", flush=True)
+    print(f"[GPU2-GR] Dedicated gRPC server listening on 127.0.0.1:{port}", flush=True)
     server.wait_for_termination()
 
 
@@ -220,9 +267,10 @@ def start_vllm_server_gpu0(
     dtype_name: str,
     gpu_id: str,
     supports_bf16: bool,
+    max_num_seqs: int,
     log_path: Path,
 ) -> subprocess.Popen[Any]:
-    """Launch real vLLM OpenAI-compatible HTTP server on GPU 0."""
+    """Launch real vLLM OpenAI-compatible HTTP server on GPU 0 with explicit `--max-num-seqs`."""
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = gpu_id
     env["no_proxy"] = "localhost,127.0.0.1,::1"
@@ -249,6 +297,8 @@ def start_vllm_server_gpu0(
         dtype_name,
         "--max-model-len",
         "4096",
+        "--max-num-seqs",
+        str(int(max_num_seqs)),
         "--gpu-memory-utilization",
         "0.80",
         "--trust-remote-code",
@@ -265,7 +315,30 @@ def start_vllm_server_gpu0(
     return proc
 
 
-def start_gpu1_tools_process(
+def start_gpu1_dlrm_process(
+    port: int,
+    dtype_name: str,
+    gpu_id: str,
+    log_path: Path,
+) -> subprocess.Popen[Any]:
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = gpu_id
+    env["no_proxy"] = "localhost,127.0.0.1,::1"
+    env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--worker-dlrm",
+        "--worker-port",
+        str(port),
+        "--dtype",
+        dtype_name,
+    ]
+    log_file = log_path.open("w", encoding="utf-8")
+    return subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
+
+
+def start_gpu2_gr_process(
     port: int,
     cluster_config_path: str,
     gr_model_dir: str,
@@ -281,8 +354,8 @@ def start_gpu1_tools_process(
     cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
-        "--worker-gpu1",
-        "--gpu1-port",
+        "--worker-gr",
+        "--worker-port",
         str(port),
         "--cluster-config",
         cluster_config_path,
@@ -312,12 +385,12 @@ async def wait_for_vllm_ready(port: int, timeout_s: float = 240.0) -> None:
     raise TimeoutError(f"vLLM server on port {port} did not become healthy within {timeout_s}s")
 
 
-async def wait_for_grpc_ready(port: int, timeout_s: float = 240.0) -> None:
+async def wait_for_grpc_ready(port: int, service_name: str, timeout_s: float = 240.0) -> None:
     channel = grpc.aio.insecure_channel(
         f"127.0.0.1:{port}", options=[("grpc.enable_http_proxy", 0)]
     )
     stub = channel.unary_unary(
-        "/recagentsim.GPUTools/Health",
+        f"/{service_name}/Health",
         request_serializer=lambda b: b,
         response_deserializer=lambda b: b,
     )
@@ -333,7 +406,7 @@ async def wait_for_grpc_ready(port: int, timeout_s: float = 240.0) -> None:
             await asyncio.sleep(1.5)
     finally:
         await channel.close()
-    raise TimeoutError(f"GPU-1 gRPC tool server on port {port} did not become ready within {timeout_s}s")
+    raise TimeoutError(f"gRPC server {service_name} on port {port} did not become ready within {timeout_s}s")
 
 
 def build_exact_prompt_token_ids(tokenizer: Any, target_tokens: int) -> List[int]:
@@ -391,25 +464,29 @@ async def replay_scenario_live(
     scenario: CalibrationScenario,
     events: Sequence[ArrivalEvent],
     vllm_port: int,
-    gpu1_port: int,
+    dlrm_port: int,
+    gr_port: int,
     served_llm_name: str,
     tokenizer: Any,
     ann_plugin: ANNSearchPlugin,
     ann_executor: ThreadPoolExecutor,
     trace_table: TrajectoryLookupTable,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
-    """Replay an exact Open-Loop Poisson ArrivalEvent trace against live GPU-0 vLLM + GPU-1 DLRM/GR + 1M FAISS."""
+    """Replay an exact Open-Loop Poisson ArrivalEvent trace against isolated 3x V100S servers."""
     vllm_url = f"http://127.0.0.1:{vllm_port}/v1/completions"
-    channel = grpc.aio.insecure_channel(
-        f"127.0.0.1:{gpu1_port}", options=[("grpc.enable_http_proxy", 0)]
+    dlrm_channel = grpc.aio.insecure_channel(
+        f"127.0.0.1:{dlrm_port}", options=[("grpc.enable_http_proxy", 0)]
     )
-    dlrm_stub = channel.unary_unary(
-        "/recagentsim.GPUTools/DLRMRank",
+    gr_channel = grpc.aio.insecure_channel(
+        f"127.0.0.1:{gr_port}", options=[("grpc.enable_http_proxy", 0)]
+    )
+    dlrm_stub = dlrm_channel.unary_unary(
+        "/recagentsim.DLRMService/DLRMRank",
         request_serializer=lambda b: b,
         response_deserializer=lambda b: b,
     )
-    gr_stub = channel.unary_unary(
-        "/recagentsim.GPUTools/GRRetrieve",
+    gr_stub = gr_channel.unary_unary(
+        "/recagentsim.GRService/GRRetrieve",
         request_serializer=lambda b: b,
         response_deserializer=lambda b: b,
     )
@@ -465,12 +542,14 @@ async def replay_scenario_live(
             return (time.perf_counter() - ta0) * 1000.0
 
         async def _call_dlrm(sess_id: str, turn_idx: int) -> float:
+            # Client-observed gRPC RTT + isolated GPU-1 DLRM kernel time (symmetric with simulator)
             td0 = time.perf_counter()
             req_b = json.dumps({"session_id": sess_id, "turn_idx": turn_idx, "k_candidates": 100}).encode("utf-8")
             await dlrm_stub(req_b)
             return (time.perf_counter() - td0) * 1000.0
 
         async def _call_gr(sess_id: str, turn_idx: int) -> float:
+            # Client-observed gRPC RTT + isolated GPU-2 GR-SID execution time (symmetric with simulator)
             tg0 = time.perf_counter()
             req_b = json.dumps(
                 {"session_id": sess_id, "turn_idx": turn_idx, "beam_width": scenario.beam_width, "prompt_len": 128}
@@ -480,19 +559,22 @@ async def replay_scenario_live(
 
         async def _run_be_refresh(ev: ArrivalEvent) -> None:
             # BE refresh slices Turn-1 & Turn-2 (skips Turn-3 explanation synthesis)
-            p_toks = ev.turn_prompt_tokens[:2]
-            d_toks = ev.turn_decode_tokens[:2]
-            for t_idx, (plen, dlen) in enumerate(zip(p_toks, d_toks)):
-                await call_vllm_streaming_turn(http_sess, vllm_url, served_llm_name, prompt_cache[plen], dlen)
-                if t_idx == 0:
-                    if "gr_onerec" in ev.tool_sequence and scenario.gr_enabled:
-                        await _call_gr(ev.session_id, 0)
-                    else:
-                        await _call_ann(ev.user_id)
-                elif t_idx == 1 and "dlrm_ranker" in ev.tool_sequence:
-                    await _call_dlrm(ev.session_id, 1)
-            now_ms = (time.perf_counter() - t0_wall) * 1000.0
-            feed_cache.complete_be_refresh(ev.user_id, now_ms, ev.ndcg_at_10, ev.hit_at_10, ev.branch_path)
+            try:
+                p_toks = ev.turn_prompt_tokens[:2]
+                d_toks = ev.turn_decode_tokens[:2]
+                for t_idx, (plen, dlen) in enumerate(zip(p_toks, d_toks)):
+                    await call_vllm_streaming_turn(http_sess, vllm_url, served_llm_name, prompt_cache[plen], dlen)
+                    if t_idx == 0:
+                        if "gr_onerec" in ev.tool_sequence and scenario.gr_enabled:
+                            await _call_gr(ev.session_id, 0)
+                        else:
+                            await _call_ann(ev.user_id)
+                    elif t_idx == 1 and "dlrm_ranker" in ev.tool_sequence:
+                        await _call_dlrm(ev.session_id, 1)
+                now_ms = (time.perf_counter() - t0_wall) * 1000.0
+                feed_cache.complete_be_refresh(ev.user_id, now_ms, ev.ndcg_at_10, ev.hit_at_10, ev.branch_path)
+            except asyncio.CancelledError:
+                return
 
         async def _handle_lc(ev: ArrivalEvent) -> None:
             sched_t = t0_wall + ev.arrival_time_ms / 1000.0
@@ -500,9 +582,9 @@ async def replay_scenario_live(
             if sched_t > now:
                 await asyncio.sleep(sched_t - now)
             t_arrive = time.perf_counter()
-            lag_ms = max(0.0, (t_arrive - sched_t) * 1000.0)
 
-            orch_ms = lag_ms
+            # Strictly local JSON parse + prompt assembly only (symmetric with simulator `sample_local_control_ms`)
+            orch_ms = 0.0
             llm_total_ms = 0.0
             llm_ttft_first: Optional[float] = None
             llm_decode_ms = 0.0
@@ -513,14 +595,16 @@ async def replay_scenario_live(
 
             async with lc_sem:
                 for t_idx, (plen, dlen) in enumerate(zip(ev.turn_prompt_tokens, ev.turn_decode_tokens)):
-                    # Orchestrator prompt/JSON envelope overhead
                     to0 = time.perf_counter()
-                    _env = json.loads(json.dumps({"sid": ev.req_id, "turn": t_idx, "path": ev.branch_path}))
-                    prompt_str = prompt_cache[plen]
+                    _env = json.loads(
+                        json.dumps({"sid": ev.req_id, "user_id": ev.user_id, "turn": t_idx, "path": ev.branch_path})
+                    )
+                    _prompt_meta = f"u={_env['user_id']}|t={t_idx}|p={_env['path']}|len={plen}"
+                    prompt_ids = prompt_cache[plen]
                     orch_ms += (time.perf_counter() - to0) * 1000.0
 
                     ttft_turn, tot_turn, gen_n = await call_vllm_streaming_turn(
-                        http_sess, vllm_url, served_llm_name, prompt_str, dlen
+                        http_sess, vllm_url, served_llm_name, prompt_ids, dlen
                     )
                     if llm_ttft_first is None:
                         llm_ttft_first = (time.perf_counter() - t_arrive) * 1000.0 - max(0.0, tot_turn - ttft_turn)
@@ -574,17 +658,21 @@ async def replay_scenario_live(
                 await asyncio.sleep(sched_t - now)
             t_arrive = time.perf_counter()
             now_rel_ms = (t_arrive - t0_wall) * 1000.0
-            orch_ms = max(0.0, (t_arrive - sched_t) * 1000.0)
 
+            # Local in-memory Feed cache lookup (~0.01-0.03ms, symmetric with simulator)
             lookup = feed_cache.query(
                 user_id=ev.user_id,
                 now_ms=now_rel_ms,
                 fallback_ndcg10=ev.fallback_ndcg_at_10,
                 fallback_hit10=ev.fallback_hit_at_10,
             )
+            orch_ms = (time.perf_counter() - t_arrive) * 1000.0
             tool_ann_ms = 0.0
             tool_dlrm_ms = 0.0
             if not lookup.hit:
+                to0 = time.perf_counter()
+                _fb_env = json.loads(json.dumps({"req_id": ev.req_id, "user_id": ev.user_id, "mode": "fallback"}))
+                orch_ms += (time.perf_counter() - to0) * 1000.0
                 tool_ann_ms = await _call_ann(ev.user_id)
                 tool_dlrm_ms = await _call_dlrm(ev.req_id, 0)
 
@@ -613,18 +701,32 @@ async def replay_scenario_live(
             for ev in events
         ]
         await asyncio.gather(*fg_tasks)
-        # Allow in-flight BE refresh tasks up to 5s to drain cleanly, then cancel leftovers
+        # Drain in-flight BE refresh tasks cleanly so zero residual load leaks into the next scenario
         if be_tasks:
-            _, pending = await asyncio.wait(be_tasks, timeout=5.0)
+            _, pending = await asyncio.wait(be_tasks, timeout=45.0)
             for t in pending:
                 t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
-    await channel.close()
+    await dlrm_channel.close()
+    await gr_channel.close()
+    await asyncio.sleep(1.5)
 
     warmup_ms = scenario.warmup_seconds * 1000.0
     lc_df = pd.DataFrame([r for r in lc_records if r["arrival_ms"] >= warmup_ms])
     feed_df = pd.DataFrame([r for r in feed_records if r["arrival_ms"] >= warmup_ms])
-    eff_span_s = max(scenario.duration_seconds - scenario.warmup_seconds, 1.0)
+    eff_span_s = max((max((e.arrival_time_ms for e in events), default=1000.0) - warmup_ms) / 1000.0, 1e-3)
+
+    if not lc_df.empty:
+        meets_slo = (lc_df["e2e_ms"] <= CALIBRATION_SLA_LC_E2E_MS) & (
+            lc_df["ttft_ms"] <= CALIBRATION_SLA_LC_TTFT_MS
+        )
+        lc_goodput = round(float(meets_slo.sum()) / eff_span_s, 3)
+        lc_slo_att = round(float(meets_slo.mean()), 4)
+    else:
+        lc_goodput = 0.0
+        lc_slo_att = 0.0
 
     summary = {
         "scenario": scenario.name,
@@ -634,8 +736,13 @@ async def replay_scenario_live(
         "duration_seconds": scenario.duration_seconds,
         "warmup_seconds": scenario.warmup_seconds,
         "warm_cache_fraction": scenario.warm_cache_fraction,
+        "max_num_seqs": CALIBRATION_MAX_NUM_SEQS,
         "enable_prefix_caching": False,
+        "enable_chunked_prefill": False,
         "ignore_eos": True,
+        "sla_lc_e2e_ms": CALIBRATION_SLA_LC_E2E_MS,
+        "sla_lc_ttft_ms": CALIBRATION_SLA_LC_TTFT_MS,
+        "num_gpus": 3,
         "lc_completed": int(len(lc_df)),
         "feed_completed": int(len(feed_df)),
         "lc_avg_tokens_generated": round(float(lc_df["tokens_generated"].mean()), 2) if not lc_df.empty else 0.0,
@@ -644,7 +751,8 @@ async def replay_scenario_live(
         "lc_e2e_p50_ms": round(float(np.percentile(lc_df["e2e_ms"], 50)), 2) if not lc_df.empty else 0.0,
         "lc_e2e_p90_ms": round(float(np.percentile(lc_df["e2e_ms"], 90)), 2) if not lc_df.empty else 0.0,
         "lc_e2e_p99_ms": round(float(np.percentile(lc_df["e2e_ms"], 99)), 2) if not lc_df.empty else 0.0,
-        "lc_goodput_qps": round(float((lc_df["e2e_ms"] <= 2500.0).sum()) / eff_span_s, 3) if not lc_df.empty else 0.0,
+        "lc_goodput_qps": lc_goodput,
+        "lc_slo_attainment": lc_slo_att,
         "feed_e2e_p50_ms": round(float(np.percentile(feed_df["e2e_ms"], 50)), 2) if not feed_df.empty else 0.0,
         "feed_e2e_p99_ms": round(float(np.percentile(feed_df["e2e_ms"], 99)), 2) if not feed_df.empty else 0.0,
         "feed_cache_hit_rate": round(feed_cache.hit_rate, 4),
@@ -660,20 +768,22 @@ async def replay_scenario_live(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Run 2x V100S Mini Dual-Mode Ground-Truth Calibration.")
+    p = argparse.ArgumentParser(description="Run 3x V100S Isolated Mini Dual-Mode Ground-Truth Calibration.")
     p.add_argument("--cluster-config", type=str, default="configs/slurm_cluster.yaml")
     p.add_argument("--trace-parquet", type=str, default="data/traces/offline_trajectories.parquet")
     p.add_argument("--llm-model", type=str, default="Qwen/Qwen2.5-3B-Instruct")
     p.add_argument("--gr-model", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
     p.add_argument("--ann-catalog-size", type=int, default=1000000)
     p.add_argument("--beam-width", type=int, default=16)
+    p.add_argument("--max-num-seqs", type=int, default=CALIBRATION_MAX_NUM_SEQS)
     p.add_argument("--output-dir", type=str, default="data/ground_truth")
     p.add_argument("--cache-root", type=str, default="/tmp/cswjyu_recagentsim_cache")
     p.add_argument("--dtype", type=str, choices=["auto", "float16", "bfloat16"], default="auto")
     p.add_argument("--allow-non-slurm", action="store_true")
-    # Internal flag for GPU-1 child worker process
-    p.add_argument("--worker-gpu1", action="store_true")
-    p.add_argument("--gpu1-port", type=int, default=0)
+    # Internal flags for isolated GPU-1 (DLRM) and GPU-2 (GR-SID) child worker processes
+    p.add_argument("--worker-dlrm", action="store_true")
+    p.add_argument("--worker-gr", action="store_true")
+    p.add_argument("--worker-port", type=int, default=0)
     p.add_argument("--gr-model-dir", type=str, default="")
     return p.parse_args()
 
@@ -684,10 +794,10 @@ async def main_async(args: argparse.Namespace) -> None:
     gpu_info = detect_gpu_info()
     dtype_name = select_torch_dtype_name(gpu_info, args.dtype)
 
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
-    if len(visible) < 2:
-        raise RuntimeError(f"2-GPU ground-truth requires >=2 visible GPUs; got CUDA_VISIBLE_DEVICES={visible}")
-    gpu0_id, gpu1_id = visible[0].strip(), visible[1].strip()
+    visible = [v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2").split(",") if v.strip()]
+    if len(visible) < 3:
+        raise RuntimeError(f"3-GPU isolated ground-truth requires >=3 visible GPUs; got CUDA_VISIBLE_DEVICES={visible}")
+    gpu0_id, gpu1_id, gpu2_id = visible[0], visible[1], visible[2]
 
     cluster_cfg = load_cluster_config(args.cluster_config)
     out_dir = Path(args.output_dir)
@@ -714,10 +824,15 @@ async def main_async(args: argparse.Namespace) -> None:
     ann_plugin.setup()
     ann_executor = ThreadPoolExecutor(max_workers=16)
 
-    # 3) Spawn GPU-0 vLLM server & GPU-1 gRPC DLRM+GR server
+    # 3) Spawn 3 isolated GPU servers: GPU-0 vLLM, GPU-1 DLRM gRPC, GPU-2 GR-SID gRPC
     vllm_port = find_free_port()
-    gpu1_port = find_free_port()
-    print(f"[GT] Starting GPU-0 vLLM ({args.llm_model}) on port {vllm_port} & GPU-1 Tools on port {gpu1_port}...", flush=True)
+    dlrm_port = find_free_port()
+    gr_port = find_free_port()
+    print(
+        f"[GT] Starting 3x isolated GPU servers: GPU-{gpu0_id} vLLM (port {vllm_port}, max_num_seqs={args.max_num_seqs}), "
+        f"GPU-{gpu1_id} DLRM (port {dlrm_port}), GPU-{gpu2_id} GR-SID (port {gr_port})...",
+        flush=True,
+    )
 
     vllm_proc = start_vllm_server_gpu0(
         model_dir=llm_local_dir,
@@ -726,28 +841,40 @@ async def main_async(args: argparse.Namespace) -> None:
         dtype_name=dtype_name,
         gpu_id=gpu0_id,
         supports_bf16=bool(gpu_info.get("supports_bf16", False)),
+        max_num_seqs=int(args.max_num_seqs),
         log_path=out_dir / "vllm_gpu0.log",
     )
-    gpu1_proc = start_gpu1_tools_process(
-        port=gpu1_port,
+    dlrm_proc = start_gpu1_dlrm_process(
+        port=dlrm_port,
+        dtype_name=dtype_name,
+        gpu_id=gpu1_id,
+        log_path=out_dir / "dlrm_gpu1.log",
+    )
+    gr_proc = start_gpu2_gr_process(
+        port=gr_port,
         cluster_config_path=args.cluster_config,
         gr_model_dir=gr_local_dir,
         dtype_name=dtype_name,
         beam_width=args.beam_width,
-        gpu_id=gpu1_id,
-        log_path=out_dir / "tools_gpu1.log",
+        gpu_id=gpu2_id,
+        log_path=out_dir / "gr_gpu2.log",
     )
 
     try:
-        await asyncio.gather(wait_for_vllm_ready(vllm_port), wait_for_grpc_ready(gpu1_port))
-        print("[GT] Both GPU-0 (vLLM) and GPU-1 (DLRM + GR-SID) are READY!", flush=True)
+        await asyncio.gather(
+            wait_for_vllm_ready(vllm_port),
+            wait_for_grpc_ready(dlrm_port, "recagentsim.DLRMService"),
+            wait_for_grpc_ready(gr_port, "recagentsim.GRService"),
+        )
+        print("[GT] All 3 isolated GPU servers (GPU-0 vLLM, GPU-1 DLRM, GPU-2 GR-SID) are READY!", flush=True)
 
         trace_table = TrajectoryLookupTable(args.trace_parquet)
         all_summaries: List[Dict[str, Any]] = []
 
         for sc in DEFAULT_SCENARIOS:
             print(
-                f"\n[GT] === Running Scenario {sc.name} (gr={sc.gr_enabled}, lc={sc.lc_qps} QPS, feed={sc.feed_qps} QPS) ===",
+                f"\n[GT] === Running Scenario {sc.name} (gr={sc.gr_enabled}, lc={sc.lc_qps} QPS, "
+                f"feed={sc.feed_qps} QPS, warm={sc.warm_cache_fraction}, dur={sc.duration_seconds}s) ===",
                 flush=True,
             )
             events = generate_open_loop_trace(
@@ -766,7 +893,8 @@ async def main_async(args: argparse.Namespace) -> None:
                 scenario=sc,
                 events=events,
                 vllm_port=vllm_port,
-                gpu1_port=gpu1_port,
+                dlrm_port=dlrm_port,
+                gr_port=gr_port,
                 served_llm_name=args.llm_model,
                 tokenizer=tokenizer,
                 ann_plugin=ann_plugin,
@@ -791,10 +919,10 @@ async def main_async(args: argparse.Namespace) -> None:
 
         summary_path = out_dir / "gt_summary.json"
         summary_path.write_text(json.dumps(all_summaries, indent=2), encoding="utf-8")
-        print(f"\n[DONE] Saved all 6 real 2-GPU ground-truth calibration summaries -> {summary_path}", flush=True)
+        print(f"\n[DONE] Saved all 6 real 3-GPU isolated ground-truth summaries -> {summary_path}", flush=True)
     finally:
         ann_executor.shutdown(wait=False)
-        for proc in (vllm_proc, gpu1_proc):
+        for proc in (vllm_proc, dlrm_proc, gr_proc):
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
                 try:
@@ -805,9 +933,12 @@ async def main_async(args: argparse.Namespace) -> None:
 
 def main() -> None:
     args = parse_args()
-    if args.worker_gpu1:
-        run_gpu1_tools_grpc_server(
-            port=args.gpu1_port,
+    if args.worker_dlrm:
+        run_gpu1_dlrm_grpc_server(port=args.worker_port, dtype_name=args.dtype)
+        return
+    if args.worker_gr:
+        run_gpu2_gr_grpc_server(
+            port=args.worker_port,
             cluster_config_path=args.cluster_config,
             gr_model_dir=args.gr_model_dir,
             dtype_name=args.dtype,

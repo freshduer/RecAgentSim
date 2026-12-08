@@ -166,6 +166,7 @@ class WholeSessionSimulator:
         sla_feed_fallback_ms: float = 100.0,
         warm_cache_fraction: float = 0.70,
         enable_prefix_caching: bool = False,
+        enable_chunked_prefill: bool = False,
         dlrm_max_batch_size: int = 32,
         seed: int = 42,
     ) -> None:
@@ -181,6 +182,7 @@ class WholeSessionSimulator:
         self.sla_feed_fallback_ms = float(sla_feed_fallback_ms)
         self.warm_cache_fraction = float(warm_cache_fraction)
         self.enable_prefix_caching = bool(enable_prefix_caching)
+        self.enable_chunked_prefill = bool(enable_chunked_prefill)
         self.dlrm_max_batch_size = max(1, int(dlrm_max_batch_size))
         self.rng = np.random.default_rng(seed)
 
@@ -200,7 +202,14 @@ class WholeSessionSimulator:
                 tool_model=calibration.tools,
                 dram_offload_gb=topology.small_llm_pool.dram_offload_gb_per_replica,
             )
-            self.replicas.append(_SmallLLMReplicaState(replica_id=r_idx, role=role, kv_manager=kv_mgr))
+            self.replicas.append(
+                _SmallLLMReplicaState(
+                    replica_id=r_idx,
+                    role=role,
+                    kv_manager=kv_mgr,
+                    max_num_seqs=int(topology.small_llm_pool.max_num_seqs),
+                )
+            )
 
         # Build Pluggable Tool Pools
         ann_cfg = topology.tool_nodes["ann_search"]
@@ -404,8 +413,15 @@ class WholeSessionSimulator:
         # For exactness + fast CPU runtime, when NO prefills are in this iteration, advance
         # `step_chunk = min(min_remaining, 8)` decode tokens in one DES event (re-checking waiting queues!).
         if admitted_prefills:
-            step_chunk = 1
-            step_ms = self.cal.llm.predict_iteration_ms(pf_token_counts, dc_contexts) + extra_kv_ms
+            if self.enable_chunked_prefill:
+                # Mixed chunked-prefill + decode step (Ampere+ sm_80+)
+                step_chunk = 1
+                step_ms = self.cal.llm.predict_iteration_ms(pf_token_counts, dc_contexts) + extra_kv_ms
+            else:
+                # Pure-prefill step (vLLM V0 non-chunked mode on Volta sm_70):
+                # active_decode sequences pause for `pf_ms` without advancing a token.
+                step_chunk = 0
+                step_ms = self.cal.llm.predict_iteration_ms(pf_token_counts, []) + extra_kv_ms
         else:
             min_rem = min(s.cur_decode_remaining for s in rep.active_decode)
             step_chunk = min(min_rem, 4)
@@ -445,20 +461,21 @@ class WholeSessionSimulator:
             else:
                 rep.active_decode.append(s)
 
-        # 2) Existing active decode requests advanced by `step_chunk` tokens
+        # 2) Existing active decode requests advanced by `step_chunk` tokens (or paused if pure-prefill step)
         still_decoding: List[SessionState] = []
         admitted_ids = {id(s) for s in admitted_prefills}
         for s in rep.active_decode:
             if id(s) in admitted_ids:
                 still_decoding.append(s)
                 continue
-            adv = min(step_chunk, s.cur_decode_remaining)
             s.llm_decode_ms += step_ms
-            s.tokens_generated += adv
-            if s.priority == "be":
-                self.total_be_tokens += adv
-            s.cur_decode_remaining -= adv
-            s.cur_context_tokens += adv
+            if step_chunk > 0:
+                adv = min(step_chunk, s.cur_decode_remaining)
+                s.tokens_generated += adv
+                if s.priority == "be":
+                    self.total_be_tokens += adv
+                s.cur_decode_remaining -= adv
+                s.cur_context_tokens += adv
             if s.cur_decode_remaining <= 0:
                 finished_turn.append(s)
             else:
@@ -504,15 +521,15 @@ class WholeSessionSimulator:
 
         # If Turn-2 early exit finishes Turn 1 (0-indexed) and needs DLRM ranker, it executes DLRM and finishes right after!
         if not next_tools:
-            # Advance to next LLM turn directly after orchestrator prompt assembly
-            orch_ms = self.cal.orchestrator.sample_overhead_ms(self._current_system_qps(now_ms), self.rng)
+            # Advance to next LLM turn directly after local JSON/prompt assembly
+            orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
             sess.orchestrator_ms += orch_ms
             sess.cur_turn += 1
             self._schedule(now_ms + orch_ms, "RESUME_LLM_TURN", sess)
             return
 
-        # Tool dispatch: add orchestrator JSON parse + RPC overhead, then pause KV & enqueue tool(s)
-        orch_ms = self.cal.orchestrator.sample_overhead_ms(self._current_system_qps(now_ms), self.rng)
+        # Tool dispatch: local JSON parse + prompt/envelope assembly (remote RPC RTT is attributed to tool_*_ms)
+        orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
         sess.orchestrator_ms += orch_ms
         primary_tool = "gr_onerec" if "gr_onerec" in next_tools else next_tools[0]
         offload_ms = rep.kv.on_tool_wait_start(
@@ -540,7 +557,11 @@ class WholeSessionSimulator:
         payload: Any,
     ) -> None:
         pool = self.tool_pools[tool_name]
-        prio_rank = 0 if priority in ("feed_fallback", "lc") else 1
+        if self.topology.cluster_mode == "naive_colocate":
+            # Strictly FCFS across LC, Feed Fallback, and BE (matches unprioritized gRPC servers)
+            prio_rank = 0
+        else:
+            prio_rank = 0 if priority in ("feed_fallback", "lc") else 1
         pool.enqueue(prio_rank, enqueue_ms, payload)
         self._try_start_tool(pool, enqueue_ms)
 
@@ -592,48 +613,63 @@ class WholeSessionSimulator:
         pool = self.tool_pools[tool_name]
         pool.in_flight = max(0, pool.in_flight - 1)
         now_ms = self.now_ms
-
-        for payload, enq_ms in zip(batch_items, enq_times):
-            total_tool_ms = max(0.0, now_ms - enq_ms)
-            kind, obj = payload
-
-            if kind == "feed_fallback_ann":
-                # Stage 1 of Feed Fallback complete -> immediately dispatch DLRM
-                obj["tool_ann_ms"] = total_tool_ms
-                self._dispatch_tool_call("dlrm_ranker", "feed_fallback", now_ms, ("feed_fallback_dlrm", obj))
-            elif kind == "feed_fallback_dlrm":
-                # Stage 2 of Feed Fallback complete -> finish Feed request!
-                obj["tool_dlrm_ms"] = total_tool_ms
-                self.feed_records.append(
-                    FeedRecord(
-                        req_id=obj["req_id"],
-                        user_id=obj["user_id"],
-                        arrival_ms=obj["arrival_ms"],
-                        finish_ms=now_ms,
-                        e2e_ms=now_ms - obj["arrival_ms"],
-                        cache_hit=False,
-                        is_fallback=True,
-                        orchestrator_ms=obj["orchestrator_ms"],
-                        tool_ann_ms=obj["tool_ann_ms"],
-                        tool_dlrm_ms=obj["tool_dlrm_ms"],
-                        ndcg_at_10=obj["ndcg_at_10"],
-                        hit_at_10=obj["hit_at_10"],
-                        source_path="traditional_fallback",
-                    )
-                )
-            elif kind == "session_single":
-                sess: SessionState = obj
-                self._record_session_tool_ms(sess, tool_name, total_tool_ms)
-                self._resume_session_after_tool(sess, now_ms)
-            elif kind == "session_barrier":
-                barrier: Dict[str, Any] = obj
-                sess = barrier["sess"]
-                self._record_session_tool_ms(sess, tool_name, total_tool_ms)
-                barrier["remaining"] -= 1
-                if barrier["remaining"] <= 0:
-                    self._resume_session_after_tool(sess, now_ms)
-
+        # Free GPU/CPU tool slot immediately before client RPC delivery so server throughput = pure service_ms
         self._try_start_tool(pool, now_ms)
+
+        is_remote_rpc = tool_name in ("dlrm_ranker", "gr_onerec")
+        qps = self._current_system_qps(now_ms)
+        for payload, enq_ms in zip(batch_items, enq_times):
+            if is_remote_rpc:
+                rpc_rtt_ms = self.cal.orchestrator.sample_rpc_rtt_ms(qps, self.rng)
+                self._schedule(now_ms + rpc_rtt_ms, "TOOL_CLIENT_RECV", (tool_name, payload, enq_ms))
+            else:
+                self._deliver_tool_result(tool_name, payload, enq_ms, now_ms)
+
+    def _deliver_tool_result(
+        self,
+        tool_name: str,
+        payload: Any,
+        enq_ms: float,
+        now_ms: float,
+    ) -> None:
+        total_tool_ms = max(0.0, now_ms - enq_ms)
+        kind, obj = payload
+
+        if kind == "feed_fallback_ann":
+            # Stage 1 of Feed Fallback complete -> immediately dispatch DLRM
+            obj["tool_ann_ms"] = total_tool_ms
+            self._dispatch_tool_call("dlrm_ranker", "feed_fallback", now_ms, ("feed_fallback_dlrm", obj))
+        elif kind == "feed_fallback_dlrm":
+            # Stage 2 of Feed Fallback complete -> finish Feed request!
+            obj["tool_dlrm_ms"] = total_tool_ms
+            self.feed_records.append(
+                FeedRecord(
+                    req_id=obj["req_id"],
+                    user_id=obj["user_id"],
+                    arrival_ms=obj["arrival_ms"],
+                    finish_ms=now_ms,
+                    e2e_ms=now_ms - obj["arrival_ms"],
+                    cache_hit=False,
+                    is_fallback=True,
+                    orchestrator_ms=obj["orchestrator_ms"],
+                    tool_ann_ms=obj["tool_ann_ms"],
+                    tool_dlrm_ms=obj["tool_dlrm_ms"],
+                    ndcg_at_10=obj["ndcg_at_10"],
+                    hit_at_10=obj["hit_at_10"],
+                    source_path="traditional_fallback",
+                )
+            )
+        elif kind == "session_single":
+            sess: SessionState = obj
+            self._record_session_tool_ms(sess, tool_name, total_tool_ms)
+            self._resume_session_after_tool(sess, now_ms)
+        elif kind == "session_barrier":
+            barrier: Dict[str, Any] = obj
+            sess = barrier["sess"]
+            self._record_session_tool_ms(sess, tool_name, total_tool_ms)
+            barrier["remaining"] -= 1
+            if barrier["remaining"] <= 0:
+                self._resume_session_after_tool(sess, now_ms)
 
     @staticmethod
     def _record_session_tool_ms(sess: SessionState, tool_name: str, ms: float) -> None:
@@ -661,8 +697,8 @@ class WholeSessionSimulator:
                 )
             return
 
-        # Re-assemble prompt for next turn in orchestrator, then enqueue on sticky Small-LLM replica
-        orch_ms = self.cal.orchestrator.sample_overhead_ms(self._current_system_qps(now_ms), self.rng)
+        # Re-assemble prompt for next turn in orchestrator (local JSON + prompt build only), then enqueue on sticky Small-LLM replica
+        orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
         sess.orchestrator_ms += orch_ms
         sess.cur_turn += 1
         self._schedule(now_ms + orch_ms, "RESUME_LLM_TURN", sess)
@@ -673,7 +709,7 @@ class WholeSessionSimulator:
 
         p_toks, d_toks, tools, ndcg, hit, early_exited, ee_turn = self._slice_trajectory_for_early_exit(ev, "lc")
         rep = self._pick_replica("lc")
-        orch_ms = self.cal.orchestrator.sample_overhead_ms(self._current_system_qps(now_ms), self.rng)
+        orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
 
         sess = SessionState(
             req_id=ev.req_id,
@@ -698,7 +734,6 @@ class WholeSessionSimulator:
     def _handle_feed_arrival(self, ev: ArrivalEvent) -> None:
         now_ms = self.now_ms
         self._recent_arrivals_ms.append(now_ms)
-        orch_ms = self.cal.orchestrator.sample_overhead_ms(self._current_system_qps(now_ms), self.rng)
 
         lookup = self.feed_cache.query(
             user_id=ev.user_id,
@@ -708,19 +743,20 @@ class WholeSessionSimulator:
         )
 
         if lookup.hit:
-            # Fast in-memory Feed cache hit (<50ms SLA, ~0.4ms lookup + orchestrator RPC)
-            cache_lookup_ms = 0.4
-            finish = now_ms + orch_ms + cache_lookup_ms
+            # Fast local in-memory Feed cache hit (~0.01-0.04ms dict lookup, zero RPC hop)
+            cache_lookup_ms = float(self.rng.uniform(0.01, 0.04))
+            finish = now_ms + cache_lookup_ms
+            orch_ms = cache_lookup_ms
             self.feed_records.append(
                 FeedRecord(
                     req_id=ev.req_id,
                     user_id=ev.user_id,
                     arrival_ms=now_ms,
                     finish_ms=finish,
-                    e2e_ms=finish - now_ms,
+                    e2e_ms=cache_lookup_ms,
                     cache_hit=True,
                     is_fallback=False,
-                    orchestrator_ms=orch_ms,
+                    orchestrator_ms=cache_lookup_ms,
                     tool_ann_ms=0.0,
                     tool_dlrm_ms=0.0,
                     ndcg_at_10=lookup.quality_ndcg10,
@@ -729,7 +765,8 @@ class WholeSessionSimulator:
                 )
             )
         else:
-            # Forced Traditional Fallback: ANN -> DLRM (never waits on LLM or GR!)
+            # Forced Traditional Fallback: local dispatch -> ANN (in-process) -> DLRM (gRPC)
+            orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
             fb_ctx = {
                 "req_id": ev.req_id,
                 "user_id": ev.user_id,
@@ -814,6 +851,9 @@ class WholeSessionSimulator:
             elif kind == "TOOL_BATCH_DONE":
                 tname, batch_items, enq_times, s_ms, svc_ms = payload
                 self._handle_tool_batch_done(tname, batch_items, enq_times, s_ms, svc_ms)
+            elif kind == "TOOL_CLIENT_RECV":
+                tname, item_payload, enq_ms = payload
+                self._deliver_tool_result(tname, item_payload, enq_ms, t_ms)
 
         return self._build_result(events, warmup_ms=warmup_ms)
 
