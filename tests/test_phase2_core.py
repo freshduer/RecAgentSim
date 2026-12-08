@@ -225,8 +225,10 @@ def test_des_all_four_cluster_modes_and_gr_toggle(
 
 def test_ground_truth_sbatch_hygiene() -> None:
     txt = Path("slurm/04_ground_truth.sbatch").read_text(encoding="utf-8")
-    assert "#SBATCH --gres=gpu:v100s:3" in txt
+    assert "gpu:v100s:" in txt
     assert "--max-num-seqs 32" in txt
+    assert "--worker-dlrm" in txt
+    assert "--worker-gr" in txt
     assert ".venv/bin/activate" in txt
     assert "AVAIL_TMP_GB" in txt
     assert "-lt 50" in txt

@@ -133,8 +133,8 @@ def find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def run_gpu1_dlrm_grpc_server(port: int, dtype_name: str) -> None:
-    """Dedicated isolated GPU-1 process serving ONLY real PyTorch DLRM over gRPC (zero GR GIL interference)."""
+def run_gpu1_dlrm_grpc_server(port: int, dtype_name: str, bind_host: str = "127.0.0.1") -> None:
+    """Dedicated isolated GPU process serving ONLY real PyTorch DLRM over gRPC (zero GR GIL interference)."""
     os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
     os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
 
@@ -181,9 +181,9 @@ def run_gpu1_dlrm_grpc_server(port: int, dtype_name: str) -> None:
         },
     )
     server.add_generic_rpc_handlers((generic_handler,))
-    server.add_insecure_port(f"127.0.0.1:{port}")
+    server.add_insecure_port(f"{bind_host}:{port}")
     server.start()
-    print(f"[GPU1-DLRM] Dedicated gRPC server listening on 127.0.0.1:{port}", flush=True)
+    print(f"[GPU-DLRM] Dedicated gRPC server listening on {bind_host}:{port}", flush=True)
     server.wait_for_termination()
 
 
@@ -193,16 +193,23 @@ def run_gpu2_gr_grpc_server(
     gr_model_dir: str,
     dtype_name: str,
     beam_width: int,
+    bind_host: str = "127.0.0.1",
+    cache_root: str = "/tmp/cswjyu_recagentsim_cache",
 ) -> None:
-    """Dedicated isolated GPU-2 process serving ONLY real OneRec 4-layer GR-SID over gRPC."""
+    """Dedicated isolated GPU process serving ONLY real OneRec 4-layer GR-SID over gRPC."""
     os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
     os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    configure_scratch_caches(cache_root)
     cluster_cfg = load_cluster_config(cluster_config_path)
+
+    resolved_model_dir = gr_model_dir
+    if not Path(resolved_model_dir).exists():
+        resolved_model_dir = prefetch_hf_model_with_retry(resolved_model_dir, max_retries=6, max_workers=2)
 
     gr = GROneRecSIDPlugin(
         ToolNodeConfig(name="gr_onerec", enabled=True, num_replicas=1, extra={"beam_width": beam_width}),
         cluster_cfg=cluster_cfg,
-        model_name=gr_model_dir,
+        model_name=resolved_model_dir,
         dtype_name=dtype_name,
         device="cuda:0",
     )
@@ -254,9 +261,9 @@ def run_gpu2_gr_grpc_server(
         },
     )
     server.add_generic_rpc_handlers((generic_handler,))
-    server.add_insecure_port(f"127.0.0.1:{port}")
+    server.add_insecure_port(f"{bind_host}:{port}")
     server.start()
-    print(f"[GPU2-GR] Dedicated gRPC server listening on 127.0.0.1:{port}", flush=True)
+    print(f"[GPU-GR] Dedicated gRPC server listening on {bind_host}:{port}", flush=True)
     server.wait_for_termination()
 
 
@@ -385,9 +392,9 @@ async def wait_for_vllm_ready(port: int, timeout_s: float = 240.0) -> None:
     raise TimeoutError(f"vLLM server on port {port} did not become healthy within {timeout_s}s")
 
 
-async def wait_for_grpc_ready(port: int, service_name: str, timeout_s: float = 240.0) -> None:
+async def wait_for_grpc_ready(endpoint: str, service_name: str, timeout_s: float = 300.0) -> None:
     channel = grpc.aio.insecure_channel(
-        f"127.0.0.1:{port}", options=[("grpc.enable_http_proxy", 0)]
+        endpoint, options=[("grpc.enable_http_proxy", 0)]
     )
     stub = channel.unary_unary(
         f"/{service_name}/Health",
@@ -406,7 +413,7 @@ async def wait_for_grpc_ready(port: int, service_name: str, timeout_s: float = 2
             await asyncio.sleep(1.5)
     finally:
         await channel.close()
-    raise TimeoutError(f"gRPC server {service_name} on port {port} did not become ready within {timeout_s}s")
+    raise TimeoutError(f"gRPC server {service_name} on {endpoint} did not become ready within {timeout_s}s")
 
 
 def build_exact_prompt_token_ids(tokenizer: Any, target_tokens: int) -> List[int]:
@@ -464,21 +471,21 @@ async def replay_scenario_live(
     scenario: CalibrationScenario,
     events: Sequence[ArrivalEvent],
     vllm_port: int,
-    dlrm_port: int,
-    gr_port: int,
+    dlrm_endpoint: str,
+    gr_endpoint: str,
     served_llm_name: str,
     tokenizer: Any,
     ann_plugin: ANNSearchPlugin,
     ann_executor: ThreadPoolExecutor,
     trace_table: TrajectoryLookupTable,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
-    """Replay an exact Open-Loop Poisson ArrivalEvent trace against isolated 3x V100S servers."""
+    """Replay an exact Open-Loop Poisson ArrivalEvent trace against isolated V100S servers."""
     vllm_url = f"http://127.0.0.1:{vllm_port}/v1/completions"
     dlrm_channel = grpc.aio.insecure_channel(
-        f"127.0.0.1:{dlrm_port}", options=[("grpc.enable_http_proxy", 0)]
+        dlrm_endpoint, options=[("grpc.enable_http_proxy", 0)]
     )
     gr_channel = grpc.aio.insecure_channel(
-        f"127.0.0.1:{gr_port}", options=[("grpc.enable_http_proxy", 0)]
+        gr_endpoint, options=[("grpc.enable_http_proxy", 0)]
     )
     dlrm_stub = dlrm_channel.unary_unary(
         "/recagentsim.DLRMService/DLRMRank",
@@ -780,10 +787,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cache-root", type=str, default="/tmp/cswjyu_recagentsim_cache")
     p.add_argument("--dtype", type=str, choices=["auto", "float16", "bfloat16"], default="auto")
     p.add_argument("--allow-non-slurm", action="store_true")
-    # Internal flags for isolated GPU-1 (DLRM) and GPU-2 (GR-SID) child worker processes
+    # Optional remote gRPC endpoints (for multi-node idle V100S deployments e.g. gpu23 + gpu24)
+    p.add_argument("--dlrm-endpoint", type=str, default="")
+    p.add_argument("--gr-endpoint", type=str, default="")
+    # Internal flags for isolated DLRM and GR-SID child/remote worker processes
     p.add_argument("--worker-dlrm", action="store_true")
     p.add_argument("--worker-gr", action="store_true")
     p.add_argument("--worker-port", type=int, default=0)
+    p.add_argument("--bind-host", type=str, default="127.0.0.1")
     p.add_argument("--gr-model-dir", type=str, default="")
     return p.parse_args()
 
@@ -794,18 +805,24 @@ async def main_async(args: argparse.Namespace) -> None:
     gpu_info = detect_gpu_info()
     dtype_name = select_torch_dtype_name(gpu_info, args.dtype)
 
-    visible = [v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2").split(",") if v.strip()]
-    if len(visible) < 3:
-        raise RuntimeError(f"3-GPU isolated ground-truth requires >=3 visible GPUs; got CUDA_VISIBLE_DEVICES={visible}")
-    gpu0_id, gpu1_id, gpu2_id = visible[0], visible[1], visible[2]
+    visible = [v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",") if v.strip()]
+    use_external_tools = bool(args.dlrm_endpoint and args.gr_endpoint)
+    if not use_external_tools and len(visible) < 2:
+        raise RuntimeError(
+            f"Local ground-truth requires >=2 visible GPUs (or pass --dlrm-endpoint & --gr-endpoint); "
+            f"got CUDA_VISIBLE_DEVICES={visible}"
+        )
+    gpu0_id = visible[0]
 
     cluster_cfg = load_cluster_config(args.cluster_config)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1) Ensure both models are cached locally in /tmp before spawning GPU servers
+    # 1) Ensure LLM (and GR if running locally) models are cached locally in /tmp
     llm_local_dir = prefetch_hf_model_with_retry(args.llm_model, max_retries=6, max_workers=2)
-    gr_local_dir = prefetch_hf_model_with_retry(args.gr_model, max_retries=6, max_workers=2)
+    gr_local_dir = (
+        "" if use_external_tools else prefetch_hf_model_with_retry(args.gr_model, max_retries=6, max_workers=2)
+    )
 
     from transformers import AutoTokenizer
 
@@ -824,15 +841,9 @@ async def main_async(args: argparse.Namespace) -> None:
     ann_plugin.setup()
     ann_executor = ThreadPoolExecutor(max_workers=16)
 
-    # 3) Spawn 3 isolated GPU servers: GPU-0 vLLM, GPU-1 DLRM gRPC, GPU-2 GR-SID gRPC
+    # 3) Spawn GPU-0 vLLM server (+ local isolated DLRM/GR workers unless external endpoints given)
     vllm_port = find_free_port()
-    dlrm_port = find_free_port()
-    gr_port = find_free_port()
-    print(
-        f"[GT] Starting 3x isolated GPU servers: GPU-{gpu0_id} vLLM (port {vllm_port}, max_num_seqs={args.max_num_seqs}), "
-        f"GPU-{gpu1_id} DLRM (port {dlrm_port}), GPU-{gpu2_id} GR-SID (port {gr_port})...",
-        flush=True,
-    )
+    procs_to_clean: List[subprocess.Popen[Any]] = []
 
     vllm_proc = start_vllm_server_gpu0(
         model_dir=llm_local_dir,
@@ -844,29 +855,55 @@ async def main_async(args: argparse.Namespace) -> None:
         max_num_seqs=int(args.max_num_seqs),
         log_path=out_dir / "vllm_gpu0.log",
     )
-    dlrm_proc = start_gpu1_dlrm_process(
-        port=dlrm_port,
-        dtype_name=dtype_name,
-        gpu_id=gpu1_id,
-        log_path=out_dir / "dlrm_gpu1.log",
-    )
-    gr_proc = start_gpu2_gr_process(
-        port=gr_port,
-        cluster_config_path=args.cluster_config,
-        gr_model_dir=gr_local_dir,
-        dtype_name=dtype_name,
-        beam_width=args.beam_width,
-        gpu_id=gpu2_id,
-        log_path=out_dir / "gr_gpu2.log",
-    )
+    procs_to_clean.append(vllm_proc)
+
+    if use_external_tools:
+        dlrm_endpoint = args.dlrm_endpoint
+        gr_endpoint = args.gr_endpoint
+        print(
+            f"[GT] Starting GPU-{gpu0_id} vLLM (port {vllm_port}, max_num_seqs={args.max_num_seqs}) "
+            f"with external isolated gRPC workers DLRM={dlrm_endpoint}, GR-SID={gr_endpoint}...",
+            flush=True,
+        )
+    else:
+        gpu1_id = visible[1]
+        gpu2_id = visible[2] if len(visible) >= 3 else visible[1]
+        dlrm_port = find_free_port()
+        gr_port = find_free_port()
+        dlrm_endpoint = f"127.0.0.1:{dlrm_port}"
+        gr_endpoint = f"127.0.0.1:{gr_port}"
+        print(
+            f"[GT] Starting local isolated GPU servers: GPU-{gpu0_id} vLLM (port {vllm_port}, max_num_seqs={args.max_num_seqs}), "
+            f"GPU-{gpu1_id} DLRM (port {dlrm_port}), GPU-{gpu2_id} GR-SID (port {gr_port})...",
+            flush=True,
+        )
+        procs_to_clean.append(
+            start_gpu1_dlrm_process(
+                port=dlrm_port,
+                dtype_name=dtype_name,
+                gpu_id=gpu1_id,
+                log_path=out_dir / "dlrm_gpu1.log",
+            )
+        )
+        procs_to_clean.append(
+            start_gpu2_gr_process(
+                port=gr_port,
+                cluster_config_path=args.cluster_config,
+                gr_model_dir=gr_local_dir,
+                dtype_name=dtype_name,
+                beam_width=args.beam_width,
+                gpu_id=gpu2_id,
+                log_path=out_dir / "gr_gpu2.log",
+            )
+        )
 
     try:
         await asyncio.gather(
             wait_for_vllm_ready(vllm_port),
-            wait_for_grpc_ready(dlrm_port, "recagentsim.DLRMService"),
-            wait_for_grpc_ready(gr_port, "recagentsim.GRService"),
+            wait_for_grpc_ready(dlrm_endpoint, "recagentsim.DLRMService"),
+            wait_for_grpc_ready(gr_endpoint, "recagentsim.GRService"),
         )
-        print("[GT] All 3 isolated GPU servers (GPU-0 vLLM, GPU-1 DLRM, GPU-2 GR-SID) are READY!", flush=True)
+        print("[GT] All isolated GPU servers (vLLM, DLRM, GR-SID) are READY!", flush=True)
 
         trace_table = TrajectoryLookupTable(args.trace_parquet)
         all_summaries: List[Dict[str, Any]] = []
@@ -893,8 +930,8 @@ async def main_async(args: argparse.Namespace) -> None:
                 scenario=sc,
                 events=events,
                 vllm_port=vllm_port,
-                dlrm_port=dlrm_port,
-                gr_port=gr_port,
+                dlrm_endpoint=dlrm_endpoint,
+                gr_endpoint=gr_endpoint,
                 served_llm_name=args.llm_model,
                 tokenizer=tokenizer,
                 ann_plugin=ann_plugin,
@@ -919,10 +956,10 @@ async def main_async(args: argparse.Namespace) -> None:
 
         summary_path = out_dir / "gt_summary.json"
         summary_path.write_text(json.dumps(all_summaries, indent=2), encoding="utf-8")
-        print(f"\n[DONE] Saved all 6 real 3-GPU isolated ground-truth summaries -> {summary_path}", flush=True)
+        print(f"\n[DONE] Saved all 6 real isolated ground-truth summaries -> {summary_path}", flush=True)
     finally:
         ann_executor.shutdown(wait=False)
-        for proc in (vllm_proc, dlrm_proc, gr_proc):
+        for proc in procs_to_clean:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
                 try:
@@ -934,15 +971,17 @@ async def main_async(args: argparse.Namespace) -> None:
 def main() -> None:
     args = parse_args()
     if args.worker_dlrm:
-        run_gpu1_dlrm_grpc_server(port=args.worker_port, dtype_name=args.dtype)
+        run_gpu1_dlrm_grpc_server(port=args.worker_port, dtype_name=args.dtype, bind_host=args.bind_host)
         return
     if args.worker_gr:
         run_gpu2_gr_grpc_server(
             port=args.worker_port,
             cluster_config_path=args.cluster_config,
-            gr_model_dir=args.gr_model_dir,
+            gr_model_dir=args.gr_model_dir or args.gr_model,
             dtype_name=args.dtype,
             beam_width=args.beam_width,
+            bind_host=args.bind_host,
+            cache_root=args.cache_root,
         )
         return
     asyncio.run(main_async(args))
