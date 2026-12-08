@@ -19,9 +19,17 @@ logs/*.out
 logs/*.err
 logs/*.log
 
-# Large local caches / temporary files
+# Large local caches / model weights / binary FAISS & BM25 indexes
 *.tmp
 *.pt
+*.pth
 *.bin
 *.safetensors
+*.gguf
+*.onnx
+*.faiss
+*.index
+*.pkl
+*.npy
+*.npz
 .DS_Store
