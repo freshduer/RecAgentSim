@@ -49,7 +49,7 @@ def test_presets_and_simulate_real_engine() -> None:
     pr = client.get("/api/presets")
     assert pr.status_code == 200
     presets = pr.json()["presets"]
-    assert len(presets) == 4
+    assert len(presets) >= 6
 
     # Simulate Preset 0 (16-GPU Optimal GR + Turn-2 EE) with a fast interactive window
     p0 = presets[0]

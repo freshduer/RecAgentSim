@@ -3,15 +3,120 @@ export type LLMModelId = 'Qwen2.5-3B-Instruct' | 'Qwen2.5-7B-Instruct';
 export type RoutingPolicy = 'ann_only' | 'gr_only' | 'adaptive';
 export type KVPolicy = 'lru_recompute' | 'cdf_lease' | 'semantic_hint' | 'dram_offload';
 export type ProtocolType = 'grpc' | 'http_json';
+export type InterconnectType = 'pcie_gen3' | 'pcie_gen4' | 'nvlink';
+export type DLRMPlacement = 'gpu_hbm' | 'host_dram' | 'remote_ps';
+export type EdgeKind = 'lc_main' | 'feed_hot' | 'feed_fallback' | 'be_refresh';
+export type NodeGroup = 'gpu_pool' | 'cpu_pool';
+
 export type NodeKind =
   | 'control_plane'
   | 'small_llm_pool'
   | 'ann_search'
   | 'gr_onerec'
   | 'dlrm_ranker'
-  | 'feed_cache';
+  | 'feed_cache'
+  | 'feature_store'
+  | 'coarse_ranker'
+  | 'second_stage_reranker'
+  | 'custom_stage';
 
 export type HealthStatus = 'healthy' | 'warning' | 'critical' | 'disabled';
+
+export interface ClusterHardwareConfig {
+  gpus_per_node: number;
+  gpu_hbm_gb: number;
+  gpu_node_cpu_cores: number;
+  gpu_node_host_dram_gb: number;
+  pcie_agg_bw_gbps: number;
+  intra_node_interconnect: InterconnectType;
+  gpu_node_nic_gbps: number;
+  num_cpu_nodes: number;
+  cpu_node_cores: number;
+  cpu_node_ram_gb: number;
+  cpu_node_nic_gbps: number;
+}
+
+export interface DLRMV2Config {
+  dp_replicas: number | null;
+  mp_shards: number;
+  emb_table_gb: number;
+  emb_dim: 32 | 64 | 128;
+  num_sparse_fields: 26 | 64 | 128;
+  mlp_size: 'small' | 'med' | 'large';
+  k_candidates: number;
+  emb_placement: DLRMPlacement;
+  cpu_cores_per_replica: number;
+  node_group: NodeGroup;
+}
+
+export interface ANNV2Config {
+  index_shards: number;
+  replica_groups: number | null;
+  cpu_cores_per_shard: number;
+  ram_gb_per_replica_group: number;
+  catalog_million: number;
+  node_group: NodeGroup;
+}
+
+export interface FeatureStoreConfig {
+  enabled: boolean;
+  cpu_cores: number;
+  ram_gb: number;
+  bytes_per_item: number;
+  k_candidates: number;
+  node_group: NodeGroup;
+}
+
+export interface CoarseRankerConfig {
+  enabled: boolean;
+  device: 'cpu' | 'gpu';
+  cpu_cores: number;
+  gpu_replicas: number;
+  ram_gb: number;
+  k_in: number;
+  k_out: number;
+  emb_dim: 32 | 64;
+  node_group: NodeGroup;
+}
+
+export interface SecondStageRerankerConfig {
+  enabled: boolean;
+  device: 'gpu' | 'cpu';
+  gpu_replicas: number;
+  cpu_cores: number;
+  ram_gb: number;
+  k_in: number;
+  mlp_size: 'small' | 'med' | 'large';
+  node_group: NodeGroup;
+}
+
+export interface CustomStageConfig {
+  stage_id: string;
+  label: string;
+  p50_ms: number;
+  p99_ms: number;
+  cpu_cores: number;
+  ram_gb: number;
+  payload_kb: number;
+  node_group: NodeGroup;
+}
+
+export interface DAGNodeConfig {
+  id: string;
+  kind: NodeKind;
+  label: string;
+  enabled: boolean;
+  node_group: string;
+  x: number;
+  y: number;
+}
+
+export interface DAGEdgeConfig {
+  id: string;
+  source: string;
+  target: string;
+  edge_kind: EdgeKind;
+}
 
 export interface BlueprintConfig {
   name: string;
@@ -42,6 +147,17 @@ export interface BlueprintConfig {
   min_prompt_tokens: number;
   decode_token_scale: number;
   shared_system_prefix_tokens: number;
+  orch_cpu_cores: number;
+  feed_cache_ram_gb: number;
+  hardware: ClusterHardwareConfig;
+  dlrm_v2: DLRMV2Config;
+  ann_v2: ANNV2Config;
+  feature_store: FeatureStoreConfig;
+  coarse_ranker: CoarseRankerConfig;
+  second_stage_reranker: SecondStageRerankerConfig;
+  custom_stages: CustomStageConfig[];
+  dag_nodes?: DAGNodeConfig[] | null;
+  dag_edges?: DAGEdgeConfig[] | null;
 }
 
 export interface WorkloadConfig {
@@ -88,11 +204,28 @@ export interface CatalogResponse {
     calibration_error_e2e_p99_pct: number;
   }>;
   cpu_node_hourly_usd: number;
+  detected_cluster_nic_gbps: number;
+  interconnects: Array<{ id: InterconnectType; label: string }>;
+  nic_tiers_gbps: number[];
   llm_models: CatalogLLMModel[];
   tools: {
-    ann_search: { id: string; label: string; required: boolean; catalog_size: number; p50_c1_ms: number };
-    dlrm_ranker: { id: string; label: string; required: boolean; p50_b1_ms: number };
+    ann_search: { id: string; label: string; required: boolean; catalog_size: number; p50_c1_ms: number; shard_options: number[]; cpu_knee_cores: number };
+    dlrm_ranker: {
+      id: string;
+      label: string;
+      required: boolean;
+      p50_b1_ms: number;
+      emb_dims: number[];
+      sparse_fields: number[];
+      k_options: number[];
+      mlp_sizes: string[];
+      placements: Array<{ id: DLRMPlacement; label: string }>;
+    };
     gr_onerec: { id: string; label: string; required: boolean; beams: CatalogGRBeam[] };
+    feature_store?: { id: string; label: string; required: boolean };
+    coarse_ranker?: { id: string; label: string; required: boolean };
+    second_stage_reranker?: { id: string; label: string; required: boolean };
+    custom_stage?: { id: string; label: string; required: boolean };
   };
   protocols: Array<{
     id: ProtocolType;
@@ -125,12 +258,14 @@ export interface NodeTelemetryItem {
   metric_primary: string;
   metric_secondary: string;
   gpus: number;
+  cpu_cores?: number;
+  dram_gb?: number;
   enabled: boolean;
 }
 
 export interface DiagnosticAlert {
   severity: 'critical' | 'warning' | 'info' | 'healthy';
-  node: NodeKind;
+  node: string;
   title: string;
   detail: string;
   action: string;
@@ -164,6 +299,16 @@ export interface SimulationKPIs {
   kv_hbm_capacity_mb: number;
   llm_gpu_utilization: number;
   total_gpus: number;
+  total_cpu_cores: number;
+  total_host_dram_gb: number;
+  num_gpu_nodes: number;
+  num_cpu_nodes: number;
+  total_nodes: number;
+  nic_utilization_pct: number;
+  gpu_host_dram_pct: number;
+  cpu_host_dram_pct: number;
+  cpu_node_cpu_oversub_ratio: number;
+  pcie_contention_factor: number;
   hourly_cost_usd: number;
   cost_per_1k_lc_usd: number;
   cost_per_1k_total_usd: number;
@@ -183,7 +328,66 @@ export interface BreakdownMs {
   tool_ann: number;
   tool_gr: number;
   tool_dlrm: number;
+  tool_feature_store: number;
+  tool_coarse_ranker: number;
+  tool_reranker: number;
+  tool_custom: number;
+  alltoall_comm: number;
+  scatter_gather_tail: number;
+  inter_node_nic: number;
+  emb_dram_lookup: number;
+  tool_queueing: number;
   feed_fallback_mean: number;
+}
+
+export interface Resources4DSummary {
+  cluster_footprint: {
+    num_gpu_nodes: number;
+    num_cpu_nodes: number;
+    total_nodes: number;
+    total_gpus: number;
+    gpu_node_total_cpus: number;
+    cpu_node_total_cpus: number;
+    total_cpu_cores: number;
+    gpu_node_total_dram_gb: number;
+    cpu_node_total_dram_gb: number;
+    total_host_dram_gb: number;
+    gpu_pool_hourly_usd: number;
+    cpu_pool_hourly_usd: number;
+    total_hourly_usd: number;
+  };
+  gpu_allocation: Record<string, number>;
+  dlrm_hbm_oom: boolean;
+  dlrm_effective_placement: DLRMPlacement;
+  gpu_node_dram_used_gb: number;
+  gpu_node_dram_capacity_gb: number;
+  gpu_host_dram_oom: boolean;
+  gpu_node_dram_breakdown_gb: Record<string, number>;
+  cpu_node_dram_used_gb: number;
+  cpu_node_dram_capacity_gb: number;
+  cpu_host_dram_oom: boolean;
+  cpu_node_dram_breakdown_gb: Record<string, number>;
+  gpu_node_cpu_allocated: number;
+  gpu_node_cpu_capacity: number;
+  gpu_node_cpu_oversub_ratio: number;
+  cpu_node_cpu_allocated: number;
+  cpu_node_cpu_capacity: number;
+  cpu_node_cpu_oversub_ratio: number;
+  nic_utilization_pct: number;
+  nic_gbps: number;
+  pcie_contention_factor: number;
+  effective_kv_offload_gb_per_replica: number;
+  kv_offload_degraded_to_recompute: boolean;
+  effective_feed_cache_users: number;
+  feed_cache_ram_truncated: boolean;
+}
+
+export interface DAGValidationInfo {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  lc_tool_stages: string[][];
+  fallback_stages: string[][];
 }
 
 export interface SimulationResponse {
@@ -191,7 +395,9 @@ export interface SimulationResponse {
   workload: WorkloadConfig;
   kpis: SimulationKPIs;
   breakdown_ms: BreakdownMs;
-  node_telemetry: Record<NodeKind, NodeTelemetryItem>;
+  resources_4d: Resources4DSummary;
+  dag_validation: DAGValidationInfo;
+  node_telemetry: Record<string, NodeTelemetryItem>;
   diagnostics: DiagnosticAlert[];
   topology_yaml: string;
 }

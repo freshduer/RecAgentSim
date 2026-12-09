@@ -28,6 +28,7 @@ import pandas as pd
 from rec_sim.config import TopologyConfig
 from rec_sim.core.feed_cache_fallback import FeedCacheManager
 from rec_sim.core.kv_eviction_policy import ReplicaKVManager
+from rec_sim.core.v2_resources import V2SimulationContext
 from rec_sim.core.vidur_adapter import HardwareCalibrationBundle
 from rec_sim.core.workload_generator import ArrivalEvent, TrajectoryLookupTable
 
@@ -74,6 +75,16 @@ class SessionState:
     tool_ann_ms: float = 0.0
     tool_gr_ms: float = 0.0
     tool_dlrm_ms: float = 0.0
+    tool_fs_ms: float = 0.0
+    tool_coarse_ms: float = 0.0
+    tool_rerank_ms: float = 0.0
+    tool_custom_ms: float = 0.0
+    alltoall_comm_ms: float = 0.0
+    scatter_gather_tail_ms: float = 0.0
+    inter_node_nic_ms: float = 0.0
+    emb_dram_lookup_ms: float = 0.0
+    tool_queue_ms: float = 0.0
+    effective_k: int = 100
     tokens_generated: int = 0
     last_llm_enqueue_ms: float = 0.0
 
@@ -173,6 +184,7 @@ class WholeSessionSimulator:
         enable_staleness_expiry: bool = False,
         shared_system_prefix_tokens: int = 0,
         dlrm_max_batch_size: int = 32,
+        v2_context: Optional[V2SimulationContext] = None,
         seed: int = 42,
     ) -> None:
         self.topology = topology
@@ -191,12 +203,18 @@ class WholeSessionSimulator:
         self.enable_staleness_expiry = bool(enable_staleness_expiry)
         self.shared_system_prefix_tokens = max(0, int(shared_system_prefix_tokens))
         self.dlrm_max_batch_size = max(1, int(dlrm_max_batch_size))
+        self.v2 = v2_context
         self.rng = np.random.default_rng(seed)
 
         # Build TP=1 Small-LLM Replicas
         n_rep = max(1, int(topology.small_llm_pool.num_replicas))
         self.replicas: List[_SmallLLMReplicaState] = []
         n_lc_static = max(1, (n_rep + 1) // 2) if n_rep > 1 else 1
+        eff_dram_gb = (
+            self.v2.report.effective_kv_offload_gb_per_replica
+            if self.v2 is not None
+            else topology.small_llm_pool.dram_offload_gb_per_replica
+        )
         for r_idx in range(n_rep):
             if topology.cluster_mode == "static_split" and n_rep > 1:
                 role = "lc_only" if r_idx < n_lc_static else "be_only"
@@ -207,7 +225,7 @@ class WholeSessionSimulator:
                 policy=topology.small_llm_pool.kv_retention_policy,
                 llm_predictor=calibration.llm,
                 tool_model=calibration.tools,
-                dram_offload_gb=topology.small_llm_pool.dram_offload_gb_per_replica,
+                dram_offload_gb=eff_dram_gb,
             )
             self.replicas.append(
                 _SmallLLMReplicaState(
@@ -223,28 +241,67 @@ class WholeSessionSimulator:
         dlrm_cfg = topology.tool_nodes["dlrm_ranker"]
         gr_cfg = topology.tool_nodes.get("gr_onerec")
 
-        # CPU ANN (FAISS IVF) serves up to 16 concurrent worker threads per CPU replica (matches ThreadPoolExecutor(16));
-        # GPU DLRM/GR serialize per GPU replica via explicit DES queueing so queueing is NEVER double-counted.
-        ann_conc_per_rep = 16 if "faiss" in str(ann_cfg.extra.get("backend", "faiss")).lower() else 2
-        self.tool_pools: Dict[str, _ToolPoolState] = {
-            "ann_search": _ToolPoolState("ann_search", ann_cfg.num_replicas, concurrency_per_replica=ann_conc_per_rep),
-            "dlrm_ranker": _ToolPoolState("dlrm_ranker", dlrm_cfg.num_replicas, concurrency_per_replica=1),
-        }
-        if gr_cfg and gr_cfg.enabled:
-            self.tool_pools["gr_onerec"] = _ToolPoolState("gr_onerec", gr_cfg.num_replicas, concurrency_per_replica=1)
-            self._gr_beam_width: Optional[int] = int(gr_cfg.extra.get("beam_width", 16))
+        if self.v2 is None:
+            # v1.0 calibrated pool initialization (100% untouched for Phase 2/3 zero regression)
+            ann_conc_per_rep = 16 if "faiss" in str(ann_cfg.extra.get("backend", "faiss")).lower() else 2
+            self.tool_pools: Dict[str, _ToolPoolState] = {
+                "ann_search": _ToolPoolState("ann_search", ann_cfg.num_replicas, concurrency_per_replica=ann_conc_per_rep),
+                "dlrm_ranker": _ToolPoolState("dlrm_ranker", dlrm_cfg.num_replicas, concurrency_per_replica=1),
+            }
+            if gr_cfg and gr_cfg.enabled:
+                self.tool_pools["gr_onerec"] = _ToolPoolState("gr_onerec", gr_cfg.num_replicas, concurrency_per_replica=1)
+                self._gr_beam_width: Optional[int] = int(gr_cfg.extra.get("beam_width", 16))
+            else:
+                self._gr_beam_width = None
+            fc = topology.feed_cache
+            eff_fc_users = int(fc.get("capacity_users", 100000))
         else:
-            self._gr_beam_width = None
+            # v2.0 4D heterogeneous pool initialization (Sharding S vs Replication R + CPU core quotas)
+            cpu_ov = max(1.0, self.v2.report.cpu_node_cpu_oversub_ratio)
+            ann_workers = max(1, min(16, int(round(self.v2.ann.cpu_cores_per_shard / cpu_ov))))
+            self.tool_pools = {
+                "ann_search": _ToolPoolState("ann_search", self.v2.ann.replica_groups, concurrency_per_replica=ann_workers),
+                "dlrm_ranker": _ToolPoolState("dlrm_ranker", self.v2.dlrm.dp_replicas, concurrency_per_replica=1),
+            }
+            self.dlrm_max_batch_size = max(1, int(self.v2.dlrm.max_batch_size))
+            if gr_cfg and gr_cfg.enabled:
+                self.tool_pools["gr_onerec"] = _ToolPoolState("gr_onerec", gr_cfg.num_replicas, concurrency_per_replica=1)
+                self._gr_beam_width = int(gr_cfg.extra.get("beam_width", 16))
+            else:
+                self._gr_beam_width = None
+            if self.v2.fs.enabled:
+                fs_cap = max(1, min(32, int(round(self.v2.fs.cpu_cores * 2 / cpu_ov))))
+                self.tool_pools["feature_store"] = _ToolPoolState("feature_store", 1, concurrency_per_replica=fs_cap)
+            if self.v2.coarse.enabled:
+                if self.v2.coarse.device == "gpu":
+                    self.tool_pools["coarse_ranker"] = _ToolPoolState("coarse_ranker", self.v2.coarse.gpu_replicas, concurrency_per_replica=1)
+                else:
+                    c_cap = max(1, min(32, int(round(self.v2.coarse.cpu_cores / cpu_ov))))
+                    self.tool_pools["coarse_ranker"] = _ToolPoolState("coarse_ranker", 1, concurrency_per_replica=c_cap)
+            if self.v2.reranker.enabled:
+                if self.v2.reranker.device == "gpu":
+                    self.tool_pools["second_stage_reranker"] = _ToolPoolState("second_stage_reranker", self.v2.reranker.gpu_replicas, concurrency_per_replica=1)
+                else:
+                    r_cap = max(1, min(32, int(round(self.v2.reranker.cpu_cores / cpu_ov))))
+                    self.tool_pools["second_stage_reranker"] = _ToolPoolState("second_stage_reranker", 1, concurrency_per_replica=r_cap)
+            for cid, cspec in self.v2.custom_stages.items():
+                cu_cap = max(1, min(32, int(round(cspec.cpu_cores * 2 / cpu_ov))))
+                self.tool_pools[cid] = _ToolPoolState(cid, 1, concurrency_per_replica=cu_cap)
+            fc = topology.feed_cache
+            eff_fc_users = int(self.v2.report.effective_feed_cache_users)
 
         # Build Feed Candidate Cache
-        fc = topology.feed_cache
         self.feed_cache = FeedCacheManager(
             enabled=bool(fc.get("enabled", True)),
-            capacity_users=int(fc.get("capacity_users", 100000)),
+            capacity_users=eff_fc_users,
             low_watermark_screens=int(fc.get("low_watermark_screens", 2)),
             ttl_seconds=float(fc.get("ttl_seconds", 300.0)),
             forced_fallback_on_miss=bool(fc.get("forced_fallback_on_miss", True)),
         )
+
+        # Inter-node NIC contention tracker (v2.0)
+        self._nic_busy_until_ms: float = 0.0
+        self._nic_busy_time_ms: float = 0.0
 
         # Event queue & tracking
         self._ev_q: List[Tuple[float, int, str, Any]] = []
@@ -424,6 +481,8 @@ class WholeSessionSimulator:
                 new_total_tokens=p_len,
                 now_ms=now_ms,
             )
+            if self.v2 is not None and reload_ms > 0.0:
+                reload_ms *= self.v2.report.pcie_contention_factor
             s.kv_recompute_ms += recomp_ms
             s.kv_offload_reload_ms += reload_ms
             extra_kv_ms += recomp_ms + reload_ms
@@ -584,6 +643,8 @@ class WholeSessionSimulator:
 
         # Tool dispatch: local JSON parse + prompt/envelope assembly (remote RPC RTT is attributed to tool_*_ms)
         orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
+        if self.v2 is not None and self.v2.report.cpu_node_cpu_oversub_ratio > 1.0:
+            orch_ms *= self.v2.report.cpu_node_cpu_oversub_ratio ** 1.5
         sess.orchestrator_ms += orch_ms
         primary_tool = "gr_onerec" if "gr_onerec" in next_tools else next_tools[0]
         # Async D2H offload executes in parallel with downstream tool wait (overlapped; H2D reload is billed on resume)
@@ -594,7 +655,22 @@ class WholeSessionSimulator:
             is_last_turn=(sess.cur_turn + 1 >= len(sess.turn_prompt_tokens)),
         )
 
-        # Dispatch tool chain sequentially (or parallel ANN+GR for hybrid path)
+        # v2.0 Generalized DAG Pipeline Execution (parallel fan-out/fan-in + serial multi-stage)
+        if self.v2 is not None and self.v2.lc_tool_stages:
+            turn_stages = self._select_v2_turn_stages(sess, next_tools)
+            if not turn_stages:
+                self._resume_session_after_tool(sess, now_ms + orch_ms)
+                return
+            self._dispatch_v2_dag_stage(
+                sess=sess,
+                stages=turn_stages,
+                stage_idx=0,
+                prev_group="gpu_pool",
+                now_ms=now_ms + orch_ms,
+            )
+            return
+
+        # v1.0 Dispatch tool chain sequentially (or parallel ANN+GR for hybrid path)
         if len(next_tools) == 2 and set(next_tools) == {"ann_search", "gr_onerec"}:
             # Hybrid parallel recall: track join barrier of 2 calls
             barrier = {"remaining": 2, "sess": sess, "start_ms": now_ms + orch_ms}
@@ -602,6 +678,101 @@ class WholeSessionSimulator:
                 self._dispatch_tool_call(tname, sess.priority, now_ms + orch_ms, ("session_barrier", barrier))
         else:
             self._dispatch_tool_call(next_tools[0], sess.priority, now_ms + orch_ms, ("session_single", sess))
+
+    def _select_v2_turn_stages(self, sess: SessionState, next_tools: List[str]) -> List[List[str]]:
+        """Partition compiled v2 DAG stages cleanly across agentic turns."""
+        assert self.v2 is not None
+        all_stages = self.v2.lc_tool_stages
+        # Filter recall stage according to session's routed recall path (gr_only / ann_only / adaptive)
+        filtered: List[List[str]] = []
+        for st in all_stages:
+            kept = [t for t in st if t in self.tool_pools]
+            # Respect per-session recall routing when both ann_search and gr_onerec are in the same stage
+            if "ann_search" in kept and "gr_onerec" in kept:
+                if sess.branch_path == "gr_dlrm":
+                    kept = [t for t in kept if t != "ann_search"]
+                elif sess.branch_path == "ann_dlrm":
+                    kept = [t for t in kept if t != "gr_onerec"]
+            if kept:
+                filtered.append(kept)
+        if not filtered:
+            return []
+
+        # Single-turn early exit executes only the first recall/pre-rank stage(s) before dlrm_ranker
+        if len(sess.turn_prompt_tokens) == 1:
+            pre = []
+            for st in filtered:
+                if "dlrm_ranker" in st:
+                    break
+                pre.append(st)
+            return pre or filtered[:1]
+
+        # Multi-turn: Turn 0 executes recall + pre-ranking stages before dlrm_ranker;
+        # Turn 1 executes dlrm_ranker + second_stage_reranker + post-ranking custom stages.
+        dlrm_idx = next((i for i, st in enumerate(filtered) if "dlrm_ranker" in st), len(filtered))
+        if sess.cur_turn == 0:
+            return filtered[: max(1, dlrm_idx)]
+        if sess.cur_turn == 1:
+            return filtered[dlrm_idx:] if dlrm_idx < len(filtered) else []
+        return []
+
+    def _dispatch_v2_dag_stage(
+        self,
+        sess: SessionState,
+        stages: List[List[str]],
+        stage_idx: int,
+        prev_group: str,
+        now_ms: float,
+    ) -> None:
+        stage_nodes = stages[stage_idx]
+        barrier = {
+            "remaining": len(stage_nodes),
+            "sess": sess,
+            "stages": stages,
+            "stage_idx": stage_idx,
+            "prev_group": prev_group,
+            "stage_start_ms": now_ms,
+        }
+        for tname in stage_nodes:
+            self._dispatch_tool_call(tname, sess.priority, now_ms, ("v2_dag_stage", barrier))
+
+    def _bill_v2_nic_hop_ms(self, prev_group: str, cur_group: str, payload_kb: float, now_ms: float) -> float:
+        """Model inter-node NIC queueing + wire transfer when crossing physical node groups."""
+        assert self.v2 is not None
+        same_node = prev_group == cur_group
+        nic_gbps = self.v2.hw.effective_inter_node_nic_gbps()
+        xfer_ms = self.v2.models.predict_nic_transfer_ms(
+            payload_kb=payload_kb,
+            concurrency=1,
+            nic_gbps=nic_gbps,
+            same_node=same_node,
+        )
+        if same_node:
+            return xfer_ms
+        # Explicit shared inter-node NIC serialization queue across cluster link capacity
+        n_links = max(1, min(int(self.v2.report.cluster_footprint["num_gpu_nodes"]), int(self.v2.hw.num_cpu_nodes)))
+        wire_service = xfer_ms / float(n_links)
+        start = max(now_ms, self._nic_busy_until_ms)
+        wait = max(0.0, start - now_ms)
+        self._nic_busy_until_ms = start + wire_service
+        self._nic_busy_time_ms += wire_service
+        return wait + xfer_ms
+
+    def _estimate_v2_tool_payload_kb(self, tool_name: str, k_eff: int) -> float:
+        assert self.v2 is not None
+        if tool_name == "ann_search":
+            return max(4.0, k_eff * 0.032)  # query + top-K IDs/scores
+        if tool_name == "feature_store":
+            return max(8.0, (k_eff * self.v2.fs.bytes_per_item) / 1024.0)
+        if tool_name == "coarse_ranker":
+            return max(8.0, (k_eff * self.v2.coarse.emb_dim * 2.0) / 1024.0)
+        if tool_name == "dlrm_ranker":
+            return max(16.0, (k_eff * self.v2.dlrm.num_sparse_fields * 8.0) / 1024.0)
+        if tool_name == "second_stage_reranker":
+            return max(8.0, (self.v2.reranker.k_in * 512.0) / 1024.0)
+        if tool_name in self.v2.custom_stages:
+            return max(4.0, float(self.v2.custom_stages[tool_name].payload_kb))
+        return 8.0
 
     def _dispatch_tool_call(
         self,
@@ -632,7 +803,7 @@ class WholeSessionSimulator:
                 be_sess: Optional[SessionState] = None
                 if kind == "session_single" and isinstance(obj, SessionState) and obj.priority == "be":
                     be_sess = obj
-                elif kind == "session_barrier" and isinstance(obj, dict):
+                elif kind in ("session_barrier", "v2_dag_stage") and isinstance(obj, dict):
                     s_cand = obj.get("sess")
                     if isinstance(s_cand, SessionState) and s_cand.priority == "be":
                         be_sess = s_cand
@@ -649,9 +820,12 @@ class WholeSessionSimulator:
             pool.in_flight += 1
             pool.total_calls += 1
 
-            # Sample hardware-calibrated tool service latency (strictly no double-queueing:
-            # ANN clamps active thread-contention lookup to per-replica worker pool size <=16;
-            # DLRM uses synchronous single-batch GPU kernel time; GR uses conc=1 service time).
+            # ── v2.0 4D Hardware + Sharding + Communication Path ──
+            if self.v2 is not None:
+                self._start_v2_tool_service(pool, payload, enq_ms, now_ms)
+                continue
+
+            # ── v1.0 Calibrated Tool Path (zero regression) ──
             if pool.tool_name == "ann_search":
                 service_ms = self.cal.tools.sample_ann_ms(min(pool.in_flight, 16), self.rng)
             elif pool.tool_name == "dlrm_ranker":
@@ -680,6 +854,158 @@ class WholeSessionSimulator:
                 (pool.tool_name, [payload], [enq_ms], now_ms, service_ms),
             )
 
+    def _start_v2_tool_service(
+        self,
+        pool: _ToolPoolState,
+        payload: Any,
+        enq_ms: float,
+        now_ms: float,
+    ) -> None:
+        assert self.v2 is not None
+        tname = pool.tool_name
+        cpu_ov = max(1.0, self.v2.report.cpu_node_cpu_oversub_ratio)
+        gpu_cpu_ov = max(1.0, self.v2.report.gpu_node_cpu_oversub_ratio)
+        nic_gbps = self.v2.hw.effective_inter_node_nic_gbps()
+
+        def _extract_k(pl: Any) -> int:
+            k_kind, k_obj = pl
+            if k_kind == "v2_dag_stage" and isinstance(k_obj, dict):
+                s = k_obj.get("sess")
+                if isinstance(s, SessionState):
+                    return s.effective_k
+            if k_kind == "feed_dag_stage" and isinstance(k_obj, dict):
+                return int(k_obj.get("effective_k", self.v2.dlrm.k_candidates))
+            return self.v2.dlrm.k_candidates
+
+        batch_items = [payload]
+        enq_times = [enq_ms]
+        meta_extras: Dict[str, float] = {
+            "alltoall_ms": 0.0,
+            "scatter_tail_ms": 0.0,
+            "emb_dram_ms": 0.0,
+            "extra_nic_ms": 0.0,
+        }
+
+        if tname == "ann_search":
+            eff_cores = max(1, int(round(self.v2.ann.cpu_cores_per_shard / cpu_ov)))
+            base_ms, tail_ms, merge_ms = self.v2.models.sample_ann_scatter_gather_ms(
+                index_shards=self.v2.ann.index_shards,
+                concurrency=min(pool.in_flight, 32),
+                cpu_cores_per_shard=eff_cores,
+                catalog_million=self.v2.ann.catalog_million,
+                rng=self.rng,
+            )
+            service_ms = base_ms + tail_ms + merge_ms
+            meta_extras["scatter_tail_ms"] = tail_ms + merge_ms
+        elif tname == "dlrm_ranker":
+            while pool.queue and len(batch_items) < self.dlrm_max_batch_size:
+                _, e2, _, p2 = heapq.heappop(pool.queue)
+                batch_items.append(p2)
+                enq_times.append(e2)
+            k_eff = _extract_k(payload)
+            cpu_sf = self.v2.models.cpu_core_speed_factor(self.v2.dlrm.cpu_cores_per_replica / gpu_cpu_ov)
+            parts = self.v2.models.predict_dlrm_v2_components_ms(
+                spec=self.v2.dlrm,
+                batch_requests=len(batch_items),
+                effective_placement=self.v2.report.dlrm_effective_placement,
+                k_override=k_eff,
+                nic_gbps=nic_gbps,
+                pcie_contention_factor=self.v2.report.pcie_contention_factor,
+                cpu_speed_factor=cpu_sf,
+            )
+            # Embedding All-to-All communication when mp_shards > 1
+            a2a_ms = 0.0
+            if self.v2.dlrm.mp_shards > 1:
+                # Per-rank outgoing activation volume: batch * K * (fields/S) * emb_dim * 2B (fp16)
+                payload_mb = (
+                    len(batch_items)
+                    * k_eff
+                    * self.v2.dlrm.num_sparse_fields
+                    * self.v2.dlrm.emb_dim
+                    * 2.0
+                ) / (1024.0 * 1024.0 * float(self.v2.dlrm.mp_shards))
+                a2a_ms = self.v2.models.predict_alltoall_ms(
+                    mp_shards=self.v2.dlrm.mp_shards,
+                    payload_mb_per_rank=payload_mb,
+                    intra_node_interconnect=self.v2.hw.intra_node_interconnect,
+                    gpus_per_node=self.v2.hw.gpus_per_node,
+                    nic_gbps=nic_gbps,
+                )
+            service_ms = (
+                parts["emb_lookup_ms"]
+                + parts["h2d_transfer_ms"]
+                + parts["nic_transfer_ms"]
+                + parts["mlp_compute_ms"]
+                + a2a_ms
+            )
+            meta_extras["alltoall_ms"] = a2a_ms
+            meta_extras["emb_dram_ms"] = (
+                parts["emb_lookup_ms"] + parts["h2d_transfer_ms"]
+                if self.v2.report.dlrm_effective_placement in ("host_dram", "remote_ps")
+                else 0.0
+            )
+            meta_extras["extra_nic_ms"] = parts["nic_transfer_ms"]
+        elif tname == "gr_onerec":
+            base_gr = self.cal.tools.sample_gr_service_ms(self.rng, beam_width=self._gr_beam_width)
+            # Python Trie worker CPU contention when GPU host CPUs are oversubscribed
+            service_ms = base_gr * (1.0 + 0.15 * max(0.0, gpu_cpu_ov - 1.0))
+        elif tname == "feature_store":
+            eff_cores = max(1, int(round(self.v2.fs.cpu_cores / cpu_ov)))
+            k_eff = _extract_k(payload)
+            service_ms = self.v2.models.sample_feature_store_ms(
+                k_candidates=k_eff,
+                bytes_per_item=self.v2.fs.bytes_per_item,
+                concurrency=min(pool.in_flight, 32),
+                cpu_cores=eff_cores,
+                rng=self.rng,
+            )
+        elif tname == "coarse_ranker":
+            eff_cores = max(1, int(round(self.v2.coarse.cpu_cores / cpu_ov)))
+            service_ms = self.v2.models.sample_coarse_ranker_ms(
+                device=self.v2.coarse.device,
+                k_in=self.v2.coarse.k_in,
+                emb_dim=self.v2.coarse.emb_dim,
+                concurrency=min(pool.in_flight, 32),
+                cpu_cores=eff_cores,
+                rng=self.rng,
+            )
+        elif tname == "second_stage_reranker":
+            # Heavy second-stage rerank on top K_in (default 50)
+            from rec_sim.core.v2_resources import DLRMV2Spec
+
+            rr_spec = DLRMV2Spec(
+                dp_replicas=self.v2.reranker.gpu_replicas,
+                mp_shards=1,
+                emb_dim=self.v2.dlrm.emb_dim,
+                num_sparse_fields=self.v2.dlrm.num_sparse_fields,
+                mlp_size=self.v2.reranker.mlp_size,
+                k_candidates=self.v2.reranker.k_in,
+                emb_placement="gpu_hbm",
+            )
+            parts = self.v2.models.predict_dlrm_v2_components_ms(
+                spec=rr_spec,
+                batch_requests=1,
+                effective_placement="gpu_hbm",
+                k_override=self.v2.reranker.k_in,
+            )
+            service_ms = parts["emb_lookup_ms"] + parts["mlp_compute_ms"]
+            if self.v2.reranker.device == "cpu":
+                service_ms *= 4.5 * cpu_ov
+        elif tname in self.v2.custom_stages:
+            cs = self.v2.custom_stages[tname]
+            p50 = max(0.1, float(cs.p50_ms)) * cpu_ov
+            p99 = max(p50 * 1.05, float(cs.p99_ms) * cpu_ov)
+            sigma = max(0.03, min(0.75, float(np.log(p99 / p50)) / 2.3263))
+            service_ms = float(self.rng.lognormal(np.log(p50), sigma))
+        else:
+            service_ms = 2.0
+
+        self._schedule(
+            now_ms + service_ms,
+            "TOOL_BATCH_DONE",
+            (tname, batch_items, enq_times, now_ms, service_ms, meta_extras),
+        )
+
     def _handle_tool_batch_done(
         self,
         tool_name: str,
@@ -687,6 +1013,7 @@ class WholeSessionSimulator:
         enq_times: List[float],
         start_ms: float,
         service_ms: float,
+        meta_extras: Optional[Dict[str, float]] = None,
     ) -> None:
         pool = self.tool_pools[tool_name]
         pool.in_flight = max(0, pool.in_flight - 1)
@@ -694,6 +1021,42 @@ class WholeSessionSimulator:
         now_ms = self.now_ms
         # Free GPU/CPU tool slot immediately before client RPC delivery so server throughput = pure service_ms
         self._try_start_tool(pool, now_ms)
+
+        if self.v2 is not None:
+            extras = meta_extras or {}
+            cur_group = self.v2.node_groups.get(tool_name, "gpu_pool" if tool_name in ("dlrm_ranker", "gr_onerec") else "cpu_pool")
+            for payload, enq_ms in zip(batch_items, enq_times):
+                q_wait = max(0.0, start_ms - enq_ms)
+                kind, obj = payload
+                prev_group = "cpu_pool"
+                k_eff = self.v2.dlrm.k_candidates
+                if kind == "v2_dag_stage" and isinstance(obj, dict):
+                    prev_group = str(obj.get("prev_group", "gpu_pool"))
+                    s_obj = obj.get("sess")
+                    if isinstance(s_obj, SessionState):
+                        k_eff = s_obj.effective_k
+                elif kind == "feed_dag_stage" and isinstance(obj, dict):
+                    prev_group = str(obj.get("prev_group", "cpu_pool"))
+                    k_eff = int(obj.get("effective_k", self.v2.dlrm.k_candidates))
+                payload_kb = self._estimate_v2_tool_payload_kb(tool_name, k_eff)
+                nic_hop_ms = self._bill_v2_nic_hop_ms(prev_group, cur_group, payload_kb, now_ms)
+                item_meta = {
+                    "queue_ms": q_wait,
+                    "alltoall_ms": float(extras.get("alltoall_ms", 0.0)),
+                    "scatter_tail_ms": float(extras.get("scatter_tail_ms", 0.0)),
+                    "emb_dram_ms": float(extras.get("emb_dram_ms", 0.0)),
+                    "nic_ms": (nic_hop_ms if prev_group != cur_group else 0.0) + float(extras.get("extra_nic_ms", 0.0)),
+                    "cur_group": cur_group,
+                }
+                if nic_hop_ms > 0.0:
+                    self._schedule(
+                        now_ms + nic_hop_ms,
+                        "TOOL_CLIENT_RECV",
+                        (tool_name, payload, enq_ms, item_meta),
+                    )
+                else:
+                    self._deliver_tool_result(tool_name, payload, enq_ms, now_ms, item_meta)
+            return
 
         is_remote_rpc = tool_name in ("dlrm_ranker", "gr_onerec")
         qps = self._current_system_qps(now_ms)
@@ -710,6 +1073,7 @@ class WholeSessionSimulator:
         payload: Any,
         enq_ms: float,
         now_ms: float,
+        item_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         total_tool_ms = max(0.0, now_ms - enq_ms)
         kind, obj = payload
@@ -738,26 +1102,107 @@ class WholeSessionSimulator:
                     source_path="traditional_fallback",
                 )
             )
+        elif kind == "feed_dag_stage":
+            # v2.0 generalized Feed miss fallback DAG stage
+            if tool_name == "ann_search":
+                obj["tool_ann_ms"] = obj.get("tool_ann_ms", 0.0) + total_tool_ms
+            elif tool_name == "dlrm_ranker":
+                obj["tool_dlrm_ms"] = obj.get("tool_dlrm_ms", 0.0) + total_tool_ms
+            elif tool_name == "coarse_ranker" and self.v2 is not None:
+                obj["effective_k"] = self.v2.coarse.k_out
+            obj["remaining"] -= 1
+            if item_meta and "cur_group" in item_meta:
+                obj["prev_group"] = item_meta["cur_group"]
+            if obj["remaining"] <= 0:
+                nxt_idx = int(obj["stage_idx"]) + 1
+                stages = obj["stages"]
+                if nxt_idx < len(stages):
+                    nxt_nodes = [t for t in stages[nxt_idx] if t in self.tool_pools]
+                    if nxt_nodes:
+                        obj["stage_idx"] = nxt_idx
+                        obj["remaining"] = len(nxt_nodes)
+                        for tn in nxt_nodes:
+                            self._dispatch_tool_call(tn, "feed_fallback", now_ms, ("feed_dag_stage", obj))
+                        return
+                self.feed_records.append(
+                    FeedRecord(
+                        req_id=obj["req_id"],
+                        user_id=obj["user_id"],
+                        arrival_ms=obj["arrival_ms"],
+                        finish_ms=now_ms,
+                        e2e_ms=now_ms - obj["arrival_ms"],
+                        cache_hit=False,
+                        is_fallback=True,
+                        orchestrator_ms=obj["orchestrator_ms"],
+                        tool_ann_ms=obj["tool_ann_ms"],
+                        tool_dlrm_ms=obj["tool_dlrm_ms"],
+                        ndcg_at_10=obj["ndcg_at_10"],
+                        hit_at_10=obj["hit_at_10"],
+                        source_path="traditional_fallback",
+                    )
+                )
+        elif kind == "v2_dag_stage":
+            barrier: Dict[str, Any] = obj
+            sess: SessionState = barrier["sess"]
+            self._record_session_tool_ms(sess, tool_name, total_tool_ms, item_meta)
+            if tool_name == "coarse_ranker" and self.v2 is not None:
+                sess.effective_k = self.v2.coarse.k_out
+            if item_meta and "cur_group" in item_meta:
+                barrier["next_prev_group"] = item_meta["cur_group"]
+            barrier["remaining"] -= 1
+            if barrier["remaining"] <= 0:
+                nxt_idx = int(barrier["stage_idx"]) + 1
+                stages = barrier["stages"]
+                if nxt_idx < len(stages):
+                    self._dispatch_v2_dag_stage(
+                        sess=sess,
+                        stages=stages,
+                        stage_idx=nxt_idx,
+                        prev_group=str(barrier.get("next_prev_group", barrier.get("prev_group", "gpu_pool"))),
+                        now_ms=now_ms,
+                    )
+                else:
+                    self._resume_session_after_tool(sess, now_ms)
         elif kind == "session_single":
-            sess: SessionState = obj
-            self._record_session_tool_ms(sess, tool_name, total_tool_ms)
+            sess = obj
+            self._record_session_tool_ms(sess, tool_name, total_tool_ms, item_meta)
             self._resume_session_after_tool(sess, now_ms)
         elif kind == "session_barrier":
-            barrier: Dict[str, Any] = obj
+            barrier = obj
             sess = barrier["sess"]
-            self._record_session_tool_ms(sess, tool_name, total_tool_ms)
+            self._record_session_tool_ms(sess, tool_name, total_tool_ms, item_meta)
             barrier["remaining"] -= 1
             if barrier["remaining"] <= 0:
                 self._resume_session_after_tool(sess, now_ms)
 
     @staticmethod
-    def _record_session_tool_ms(sess: SessionState, tool_name: str, ms: float) -> None:
+    def _record_session_tool_ms(
+        sess: SessionState,
+        tool_name: str,
+        ms: float,
+        item_meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
         if tool_name == "ann_search":
             sess.tool_ann_ms += ms
         elif tool_name == "gr_onerec":
             sess.tool_gr_ms += ms
         elif tool_name == "dlrm_ranker":
             sess.tool_dlrm_ms += ms
+        elif tool_name == "feature_store":
+            sess.tool_fs_ms += ms
+        elif tool_name == "coarse_ranker":
+            sess.tool_coarse_ms += ms
+        elif tool_name == "second_stage_reranker":
+            sess.tool_rerank_ms += ms
+        else:
+            sess.tool_custom_ms += ms
+
+        if item_meta:
+            sess.tool_queue_ms += float(item_meta.get("queue_ms", 0.0))
+            sess.alltoall_comm_ms += float(item_meta.get("alltoall_ms", 0.0))
+            sess.scatter_gather_tail_ms += float(item_meta.get("scatter_tail_ms", 0.0))
+            sess.inter_node_nic_ms += float(item_meta.get("nic_ms", 0.0))
+            sess.emb_dram_lookup_ms += float(item_meta.get("emb_dram_ms", 0.0))
 
     def _resume_session_after_tool(self, sess: SessionState, now_ms: float) -> None:
         rep = self.replicas[sess.replica_id]
@@ -806,7 +1251,14 @@ class WholeSessionSimulator:
         p_toks, d_toks, tools, ndcg, hit, early_exited, ee_turn = self._slice_trajectory_for_early_exit(ev, "lc")
         rep = self._pick_replica("lc")
         orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
+        if self.v2 is not None and self.v2.report.cpu_node_cpu_oversub_ratio > 1.0:
+            orch_ms *= self.v2.report.cpu_node_cpu_oversub_ratio ** 1.5
 
+        init_k = (
+            self.v2.coarse.k_in
+            if (self.v2 is not None and self.v2.coarse.enabled)
+            else (self.v2.dlrm.k_candidates if self.v2 is not None else 100)
+        )
         sess = SessionState(
             req_id=ev.req_id,
             priority="lc",
@@ -823,6 +1275,7 @@ class WholeSessionSimulator:
             ndcg_at_10=ndcg,
             hit_at_10=hit,
             orchestrator_ms=orch_ms,
+            effective_k=init_k,
         )
         self.lc_sessions.append(sess)
         self._schedule(now_ms + orch_ms, "RESUME_LLM_TURN", sess)
@@ -861,9 +1314,11 @@ class WholeSessionSimulator:
                 )
             )
         else:
-            # Forced Traditional Fallback: local dispatch -> ANN (in-process) -> DLRM (gRPC)
+            # Forced Traditional Fallback
             orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
-            fb_ctx = {
+            if self.v2 is not None and self.v2.report.cpu_node_cpu_oversub_ratio > 1.0:
+                orch_ms *= self.v2.report.cpu_node_cpu_oversub_ratio ** 1.5
+            fb_ctx: Dict[str, Any] = {
                 "req_id": ev.req_id,
                 "user_id": ev.user_id,
                 "arrival_ms": now_ms,
@@ -873,7 +1328,22 @@ class WholeSessionSimulator:
                 "ndcg_at_10": lookup.quality_ndcg10,
                 "hit_at_10": lookup.quality_hit10,
             }
-            self._dispatch_tool_call("ann_search", "feed_fallback", now_ms + orch_ms, ("feed_fallback_ann", fb_ctx))
+            if self.v2 is not None and self.v2.fallback_stages:
+                first_nodes = [t for t in self.v2.fallback_stages[0] if t in self.tool_pools]
+                if first_nodes:
+                    fb_ctx["stages"] = self.v2.fallback_stages
+                    fb_ctx["stage_idx"] = 0
+                    fb_ctx["remaining"] = len(first_nodes)
+                    fb_ctx["prev_group"] = "cpu_pool"
+                    fb_ctx["effective_k"] = (
+                        self.v2.coarse.k_in if self.v2.coarse.enabled else self.v2.dlrm.k_candidates
+                    )
+                    for tn in first_nodes:
+                        self._dispatch_tool_call(tn, "feed_fallback", now_ms + orch_ms, ("feed_dag_stage", fb_ctx))
+                else:
+                    self._dispatch_tool_call("ann_search", "feed_fallback", now_ms + orch_ms, ("feed_fallback_ann", fb_ctx))
+            else:
+                self._dispatch_tool_call("ann_search", "feed_fallback", now_ms + orch_ms, ("feed_fallback_ann", fb_ctx))
 
         # Async BE Refresh enqueue (subject to fallback backpressure & staleness admission gate in dual_mode_shared)
         if lookup.enqueue_be_refresh:
@@ -961,11 +1431,19 @@ class WholeSessionSimulator:
                 rep_id, admitted_pf, step_chunk, step_ms = payload
                 self._handle_llm_step_done(rep_id, admitted_pf, step_chunk, step_ms)
             elif kind == "TOOL_BATCH_DONE":
-                tname, batch_items, enq_times, s_ms, svc_ms = payload
-                self._handle_tool_batch_done(tname, batch_items, enq_times, s_ms, svc_ms)
+                if len(payload) == 6:
+                    tname, batch_items, enq_times, s_ms, svc_ms, m_ext = payload
+                    self._handle_tool_batch_done(tname, batch_items, enq_times, s_ms, svc_ms, m_ext)
+                else:
+                    tname, batch_items, enq_times, s_ms, svc_ms = payload
+                    self._handle_tool_batch_done(tname, batch_items, enq_times, s_ms, svc_ms)
             elif kind == "TOOL_CLIENT_RECV":
-                tname, item_payload, enq_ms = payload
-                self._deliver_tool_result(tname, item_payload, enq_ms, t_ms)
+                if len(payload) == 4:
+                    tname, item_payload, enq_ms, i_meta = payload
+                    self._deliver_tool_result(tname, item_payload, enq_ms, t_ms, i_meta)
+                else:
+                    tname, item_payload, enq_ms = payload
+                    self._deliver_tool_result(tname, item_payload, enq_ms, t_ms)
 
         return self._build_result(events, warmup_ms=warmup_ms)
 
@@ -999,6 +1477,15 @@ class WholeSessionSimulator:
                     "tool_ann_ms": s.tool_ann_ms,
                     "tool_gr_ms": s.tool_gr_ms,
                     "tool_dlrm_ms": s.tool_dlrm_ms,
+                    "tool_fs_ms": s.tool_fs_ms,
+                    "tool_coarse_ms": s.tool_coarse_ms,
+                    "tool_rerank_ms": s.tool_rerank_ms,
+                    "tool_custom_ms": s.tool_custom_ms,
+                    "alltoall_comm_ms": s.alltoall_comm_ms,
+                    "scatter_gather_tail_ms": s.scatter_gather_tail_ms,
+                    "inter_node_nic_ms": s.inter_node_nic_ms,
+                    "emb_dram_lookup_ms": s.emb_dram_lookup_ms,
+                    "tool_queue_ms": s.tool_queue_ms,
                     "tokens_generated": s.tokens_generated,
                     "ndcg_at_10": s.ndcg_at_10,
                     "hit_at_10": s.hit_at_10,
@@ -1088,6 +1575,10 @@ class WholeSessionSimulator:
                 for tname, pool in self.tool_pools.items()
             },
             "feed_cache_hit_rate": round(self.feed_cache.hit_rate, 4),
+            "nic_utilization": round(
+                min(1.0, self._nic_busy_time_ms / max(self.now_ms, 1.0)),
+                4,
+            ),
         }
 
         if not lc_df.empty:
@@ -1114,6 +1605,15 @@ class WholeSessionSimulator:
                         "tool_ann": round(float(lc_df["tool_ann_ms"].mean()), 2),
                         "tool_gr": round(float(lc_df["tool_gr_ms"].mean()), 2),
                         "tool_dlrm": round(float(lc_df["tool_dlrm_ms"].mean()), 2),
+                        "tool_feature_store": round(float(lc_df["tool_fs_ms"].mean()), 2),
+                        "tool_coarse_ranker": round(float(lc_df["tool_coarse_ms"].mean()), 2),
+                        "tool_reranker": round(float(lc_df["tool_rerank_ms"].mean()), 2),
+                        "tool_custom": round(float(lc_df["tool_custom_ms"].mean()), 2),
+                        "alltoall_comm": round(float(lc_df["alltoall_comm_ms"].mean()), 2),
+                        "scatter_gather_tail": round(float(lc_df["scatter_gather_tail_ms"].mean()), 2),
+                        "inter_node_nic": round(float(lc_df["inter_node_nic_ms"].mean()), 2),
+                        "emb_dram_lookup": round(float(lc_df["emb_dram_lookup_ms"].mean()), 2),
+                        "tool_queueing": round(float(lc_df["tool_queue_ms"].mean()), 2),
                     },
                 }
             )

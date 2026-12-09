@@ -1,12 +1,12 @@
-# Rec-Vidur (`RecAgentSim`)
+# Rec-Vidur (`RecAgentSim`) v2.0
 
-**Hardware-Calibrated Whole-Session Simulator, Multi-Core Auto-Planner & Visual Blueprint Studio for Small-LLM Orchestrated Agentic Recommender Systems**
+**Hardware-Calibrated Whole-Session Simulator, 4D Heterogeneous Resource Engine, Multi-Core Auto-Planner & Free-Form DAG Visual Studio for Agentic Recommender Systems**
 
-`RecAgentSim` extends the Vidur discrete-event simulation paradigm from single-turn LLM inference to **dual-mode, multi-turn agentic recommender systems** where a shared **TP=1 Small-LLM pool (`Qwen2.5-3B / 7B`)** concurrently serves:
+`RecAgentSim` extends the Vidur discrete-event simulation paradigm from single-turn LLM inference to **dual-mode, multi-turn, heterogeneous agentic recommender clusters** where a shared **TP=1 Small-LLM pool (`Qwen2.5-3B / 7B`)** and a customizable multi-stage RecSys DAG concurrently serve:
 - **Latency-Critical (LC) Interactive Chat** (multi-turn tool-calling sessions with KV-cache lifecycle across tool pauses), and
-- **Best-Effort (BE) Background Feed Refresh** feeding a precomputed candidate cache with **forced traditional fallback (`ANN + DLRM`)** on cache miss.
+- **Best-Effort (BE) Background Feed Refresh** feeding a precomputed candidate cache with **forced traditional fallback (`ANN -> [Feature Store / Coarse Ranker] -> DLRM -> [Reranker]`)** on cache miss.
 
-Every latency predictor, KV-eviction/offload cost, tool service distribution, and ranking utility curve is grounded in **zero-mock real hardware profiles** collected on `Tesla V100S-PCIE-32GB` (`vLLM 0.8.5.post1`, FP16, TP=1) and validated end-to-end against a real isolated multi-GPU cluster with **`<8.4%` mean p99 error** and **zero magic scaling factors**.
+Every latency predictor, KV-eviction/offload cost, DLRM parameter/placement grid, NCCL All-to-All communication curve, ANN Scatter-Gather tail distribution, CPU core scaling knee, and ranking utility curve is grounded in **zero-mock real hardware profiles** collected on Slurm GPU/CPU nodes (`Tesla V100S-PCIE-32GB`, `vLLM 0.8.5.post1`, `RTX 4090` NCCL All-to-All, 32-core Xeon CPU) and validated end-to-end against an isolated multi-GPU cluster with **`<8.4%` mean p99 error** and **zero magic scaling factors**.
 
 ---
 
@@ -38,15 +38,41 @@ Every latency predictor, KV-eviction/offload cost, tool service distribution, an
 ### Repository Layout
 | Directory | Description |
 |---|---|
-| `profiler/` | Phase 1 real GPU/CPU microbenchmarks (`llm_microbench.py`, `tool_microbench.py`, `orchestrator_microbench.py`) & 512×6 branching trajectory recorder (`trace_tree_recorder.py`). |
-| `data/profiles/` | Real `Tesla V100S-PCIE-32GB` vLLM, KV lifecycle (PCIe D2H/H2D vs recompute), 1M-item FAISS-IVF ANN, DLRM, GR-OneRec SID, and gRPC/HTTP orchestrator profiles. |
+| `profiler/` | Real GPU/CPU microbenchmarks (`llm_microbench.py`, `tool_microbench.py`, `orchestrator_microbench.py`, `v2_distributed_microbench.py`) & 512×6 branching trajectory recorder (`trace_tree_recorder.py`). |
+| `data/profiles/` | Real hardware CSVs: V100S vLLM & KV lifecycle, 1M FAISS ANN, DLRM v2 864-point HBM/Host-DRAM grid, NCCL All-to-All, ANN S∈{1,2,4,8} Scatter-Gather, 2–32 Core CPU scaling, Feature Store / Coarse Ranker, and 20 Gbps NIC / PCIe contention. |
 | `data/traces/` | Offline branching trajectory lookup table (`offline_trajectories.parquet`, 512 sessions × 6 paths with per-turn token splits & Hit@10/NDCG@10). |
-| `rec_sim/core/` | Phase 2 whole-session dual-mode DES engine (`session_engine.py`), hardware predictors (`vidur_adapter.py`), KV policies (`kv_eviction_policy.py`), and Feed cache (`feed_cache_fallback.py`). |
+| `rec_sim/core/` | Whole-session dual-mode DES & generalized DAG executor (`session_engine.py`), 4D heterogeneous resource & sharding/comm engine (`v2_resources.py`), Vidur predictors (`vidur_adapter.py`), KV policies (`kv_eviction_policy.py`), and Feed cache (`feed_cache_fallback.py`). |
 | `ground_truth/` | Real multi-GPU isolated runner (`run_mini_dual_mode.py`) for `<10%` simulator fidelity calibration. |
-| `rec_sim/planner/` | Phase 3 Vidur-Search multi-core CPU auto-planner (`rec_search.py`) with 3D Pareto frontier extraction. |
-| `experiments/` & `figures/` | Phase 3 large-scale (16–32 GPU) MLSys/EuroSys evaluation suite (`run_phase3_experiments.py`, `plot_phase3_figures.py`) & 300-DPI PNG/PDF figures. |
-| `rec_sim/api/` & `studio_ui/` | Phase 4 **Visual Blueprint Studio** — FastAPI real simulation server + React Flow / ECharts drag-and-drop architecture workbench. |
-| `slurm/` | Reproducible Slurm `.sbatch` scripts for Phase 1–3 GPU profiling, calibration, and pure-CPU multi-core search. |
+| `rec_sim/planner/` | Vidur-Search multi-core CPU auto-planner (`rec_search.py`) with 3D Pareto frontier extraction. |
+| `experiments/` & `figures/` | Large-scale (16–32 GPU) MLSys/EuroSys evaluation suite (`run_phase3_experiments.py`, `plot_phase3_figures.py`) & 300-DPI PNG/PDF figures. |
+| `rec_sim/api/` & `studio_ui/` | **Rec-Vidur Visual Blueprint Studio v2.0** — FastAPI real simulation server + Light Engineering Workbench React Flow / ECharts free-form DAG studio. |
+| `slurm/` | Reproducible Slurm `.sbatch` scripts (`01`–`06c`) for Phase 1–3 & v2.0 GPU/CPU profiling, calibration, and pure-CPU multi-core search. |
+
+---
+
+## v2.0 Capabilities: 4D Heterogeneous Resources, Sharding & Free-Form DAGs
+
+`RecAgentSim v2.0` upgrades the simulator and visual workbench from fixed-pipeline GPU-only modeling to full industrial cluster architecture modeling:
+
+1. **4D Heterogeneous Resource Model (`GPU + CPU + Host DRAM + NIC`)**:
+   - Explicitly models both **GPU Nodes** (`gpus_per_node`, `gpu_hbm_gb`, `gpu_node_cpu_cores`, `gpu_node_host_dram_gb`, `pcie_agg_bw_gbps`, `intra_node_interconnect`, `nic_gbps`) and **Pure-CPU / Large-Memory Nodes** (`num_cpu_nodes`, `cpu_node_cores`, `cpu_node_ram_gb`, `nic_gbps`) with dynamic hourly cost accounting.
+   - **Hard Physical Constraints**: Exceeding Host DRAM triggers real **Host OOM alerts**, shrinks the LLM KV-Offload pool (forcing fallback to KV recomputation), and caps Feed cache capacity; saturating host CPU cores injects real CPU queueing & memory-BW slowdown; concurrent multi-GPU PCIe transfers contend on shared host PCIe aggregate bandwidth.
+2. **Sharding ($S$) vs. Replication ($R$) & Cross-Hardware Communication**:
+   - **DLRM (`dp_replicas R × mp_shards S`)**: Parameterized by `emb_table_gb`, `emb_dim ∈ {32,64,128}`, `num_sparse_fields ∈ {26,64,128}`, `mlp_size`, `k_candidates`, and `emb_placement ∈ {gpu_hbm, host_dram, remote_ps}`. Auto-detects per-GPU HBM OOM and models cross-rank NCCL All-to-All ($\alpha + \eta(\text{payload})/\text{BW}$) scaled physically to `PCIe Gen3`, `PCIe Gen4`, `NVLink`, or cross-node NIC bandwidth.
+   - **ANN (`index_shards S × replica_groups R`)**: Models exact **Tail-at-Scale** Scatter-Gather amplification ($\max_{i=1}^S t_i$) and Top-K Merger overhead calibrated from 1M-vector FAISS sharding profiles.
+3. **Generalized Free-Form DAG Execution & Industrial RecSys Blocks**:
+   - Add, delete, configure, and wire optional blocks directly on the canvas: **Feature Store**, **Coarse Ranker** (CPU/GPU funnel $K_{\text{in}} \to K_{\text{out}}$), **Second-Stage Reranker**, **GR-OneRec SID Plugin**, and **Custom Stages** (e.g., Safety Guardrail / Business Rules) with live cycle & path validation (`POST /api/validate_dag`).
+   - Fine-grained 18-item latency breakdown decomposing **Compute**, **Queueing**, **All-to-All Comm**, **Scatter-Gather Tail**, **Inter-Node NIC**, **Emb-DRAM Lookup**, **KV Offload/Recompute**, and **Orchestrator** overhead.
+
+### Stage 1 Real Distributed Hardware Profiles (`data/profiles/`)
+| Profile CSV | Hardware & Scope | Key Measured Physical Finding |
+|---|---|---|
+| `tool_dlrm_v2_grid.csv` | V100S-32GB (864 grid points) | Spilling large embeddings from GPU HBM to Host DRAM slows lookup+H2D by up to **19.5×** (`1.58 ms → 30.83 ms`). |
+| `dlrm_alltoall_nccl.csv` | 2× RTX 4090 PCIe Gen4 (0.25–64 MB) | Captures small-message latency floor $\alpha$ and payload-dependent efficiency $\eta(\text{payload})$ for cross-hardware scaling. |
+| `ann_sharding_scatter_gather.csv` | 32-core Xeon, 1M FAISS ($S \in \{1,2,4,8\}$) | 8-shard Scatter-Gather induces up to **4.47× Tail-at-Scale** p99 amplification (`2.20 ms → 9.83 ms`). |
+| `cpu_scaling_profile.csv` | 32-core Xeon (`2..32` cores) | Exposes the exact **16-core memory-bandwidth saturation knee** on 1M FAISS IVF search. |
+| `feature_store_coarse.csv` | Xeon CPU + V100S GPU (81 configs) | Real batch feature deserialization + CPU/GPU Coarse Ranker funnel latency (`K_in ∈ {200, 1000, 5000}`). |
+| `cluster_network_bw.csv` | 20 Gbps NIC + PCIe Pinned DRAM | Real TCP payload serialization, 20 Gbps inter-node ceiling, and multi-GPU PCIe contention baselines. |
 
 ---
 
@@ -119,8 +145,15 @@ ssh -N -L 8000:127.0.0.1:8000 <user>@<cluster-login-host>
 ```
 Then open **http://localhost:8000** in your browser!
 
-- **4 Built-in Paper Presets**: One-click load *16-GPU Optimal GR + Turn-2 EE*, *Flash-Sale Storm (DualMode vs Naive)*, *Qwen2.5-7B HBM Cliff (DRAM-Offload vs LRU)*, and *Calibrated V100S Mini-Cluster*.
-- **Interactive React Flow Canvas**: Drag components, toggle the optional **GR-OneRec SID** plugin on/off, inspect live GPU/HBM/Queue heatmap borders, and click any bottleneck alert to jump to the offending node.
+- **Light Engineering Workbench UI**: Clean, high-density light-mode architecture canvas (tabular monospace KPIs, publication-grade ECharts breakdown charts with By-Stage & Compute/Comm/Tail views, and 4D GPU/CPU/DRAM/NIC resource watermark gauges).
+- **6 Built-in Presets (4 Paper + 2 v2.0 Industrial)**:
+  1. *16-GPU Optimal GR + Turn-2 Early-Exit* (Exp 2 sweet spot)
+  2. *16-GPU Flash-Sale Storm: DualMode vs Naive* (Exp 1 fallback cascade)
+  3. *Qwen2.5-7B HBM Cliff: DRAM-Offload vs LRU* (Exp 3 — **6.2× Goodput rescue, 0 evictions**)
+  4. *Calibrated V100S Mini-Cluster* (Phase 2 `<8.4%` GT baseline)
+  5. *v2: 32-GPU Sharded DLRM (200GB Emb, R=2×S=8) + Coarse Funnel + Guardrail*
+  6. *v2: Host-DRAM OOM & 8-Shard ANN Tail-at-Scale Stress Test*
+- **Free-Form Editable DAG & Cluster HW Drawer**: Click **Cluster HW** to customize GPU/CPU node counts, HBM, Host DRAM, PCIe/NVLink interconnect, and NIC speed; add/delete/wire blocks from the left palette; inspect deep per-component parameters on the right; switch between **Fast 15s** (interactive demo) and **Std 30s / Full 60s** horizons.
 - **A/B Compare & Auto-Planner**: Run side-by-side baseline deltas or search optimal `N_llm : N_gr : N_dlrm` GPU allocations and apply the winning topology directly onto the canvas.
 - **OpenAPI Docs**: Interactive REST API explorer at `http://localhost:8000/docs`.
 

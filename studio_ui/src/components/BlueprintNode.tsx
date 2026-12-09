@@ -1,16 +1,21 @@
 import React from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
+import { X } from 'lucide-react';
 import type { HealthStatus, NodeKind, NodeTelemetryItem } from '../types';
 
 export interface BlueprintNodeData extends Record<string, unknown> {
+  id: string;
   kind: NodeKind;
   title: string;
   subtitle: string;
   badge: string;
+  nodeGroup: string;
+  removable: boolean;
   telemetry?: NodeTelemetryItem;
   isSelected: boolean;
   onSelect?: () => void;
   onToggleGr?: () => void;
+  onRemove?: () => void;
 }
 
 export type BlueprintFlowNode = Node<BlueprintNodeData, 'blueprintNode'>;
@@ -46,14 +51,14 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
   return (
     <div
       onClick={() => data.onSelect?.()}
-      className={`w-[232px] cursor-pointer rounded-md border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] px-2.5 py-2 transition-colors ${containerAlertStyle} ${
+      className={`w-[238px] cursor-pointer rounded-md border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] px-2.5 py-2 transition-colors ${containerAlertStyle} ${
         data.isSelected ? 'ring-1 ring-[#1D4ED8] border-[#1D4ED8]' : ''
       }`}
     >
       <Handle
         type="target"
         position={Position.Left}
-        className="!w-2 !h-2 !bg-[#64748B] !border !border-white"
+        className="!w-2 !h-2 !bg-[#475569] !border !border-white"
       />
       <Handle
         type="target"
@@ -68,12 +73,12 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
         className="!w-1.5 !h-1.5 !bg-[#64748B] !border !border-white"
       />
 
-      {/* Compact single-row header */}
-      <div className="flex items-center justify-between gap-2">
+      {/* Compact Header Row */}
+      <div className="flex items-center justify-between gap-1.5">
         <h3 className="text-[12px] font-semibold text-[#111827] truncate leading-tight">
           {data.title}
         </h3>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]">
             {data.badge}
           </span>
@@ -81,17 +86,33 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
             className={`w-1.5 h-1.5 rounded-full shrink-0 ${STATUS_DOT[status]}`}
             title={`Status: ${status}`}
           />
+          {data.removable && data.onRemove && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                data.onRemove?.();
+              }}
+              className="p-0.5 rounded text-[#94A3B8] hover:text-[#B91C1C] hover:bg-[#FEE2E2]"
+              title="Remove node from DAG"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
       </div>
 
-      <p className="text-[10px] text-[#64748B] truncate mt-0.5 leading-tight">
-        {data.subtitle}
-      </p>
+      <div className="flex items-center justify-between gap-2 mt-0.5">
+        <p className="text-[10px] text-[#64748B] truncate leading-tight">{data.subtitle}</p>
+        <span className="text-[9px] font-mono text-[#94A3B8] shrink-0">
+          {data.nodeGroup === 'gpu_pool' ? 'GPU-Node' : 'CPU-Node'}
+        </span>
+      </div>
 
-      {/* Utilization + optional KV HBM bar */}
+      {/* Live Utilization Bar + optional KV HBM Bar */}
       <div className="mt-2 space-y-1.5">
-        <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-[#334155]">
-          <span className="truncate">{data.telemetry?.metric_primary ?? 'Ready'}</span>
+        <div className="text-[10px] font-mono tabular-nums text-[#334155] truncate">
+          {data.telemetry?.metric_primary ?? 'Ready'}
         </div>
         <div className="h-1 w-full rounded-sm bg-[#E2E6EC] overflow-hidden">
           <div
@@ -120,7 +141,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
         )}
       </div>
 
-      {/* Footer telemetry & optional GR toggle */}
+      {/* Footer Telemetry + Inline GR Toggle */}
       <div className="mt-2 pt-1.5 border-t border-[#E2E6EC] flex items-center justify-between gap-2">
         <span className="text-[10px] font-mono tabular-nums text-[#64748B] truncate">
           {data.telemetry?.metric_secondary ?? 'Click to inspect'}
@@ -137,7 +158,6 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
                 ? 'bg-[#18181B] border-[#18181B] text-white hover:bg-[#27272A]'
                 : 'bg-white border-[#D1D5DB] text-[#475569] hover:bg-[#F7F8FA]'
             }`}
-            title="Toggle optional GR-OneRec SID plugin"
           >
             {status !== 'disabled' ? 'ON' : 'OFF'}
           </button>
@@ -147,7 +167,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
       <Handle
         type="source"
         position={Position.Right}
-        className="!w-2 !h-2 !bg-[#64748B] !border !border-white"
+        className="!w-2 !h-2 !bg-[#475569] !border !border-white"
       />
       <Handle
         type="source"

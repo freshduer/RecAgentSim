@@ -4,6 +4,9 @@ import type {
   BlueprintConfig,
   CatalogResponse,
   CompareResponse,
+  DAGEdgeConfig,
+  DAGNodeConfig,
+  DAGValidationInfo,
   PresetScenario,
   SimulationResponse,
   WorkloadConfig,
@@ -28,6 +31,16 @@ export function fetchCatalog(): Promise<CatalogResponse> {
 export async function fetchPresets(): Promise<PresetScenario[]> {
   const data = await apiFetch<{ presets: PresetScenario[] }>('/api/presets');
   return data.presets;
+}
+
+export function validateDag(
+  nodes: DAGNodeConfig[],
+  edges: DAGEdgeConfig[],
+): Promise<DAGValidationInfo> {
+  return apiFetch<DAGValidationInfo>('/api/validate_dag', {
+    method: 'POST',
+    body: JSON.stringify({ nodes, edges }),
+  });
 }
 
 export function runSimulation(
