@@ -168,6 +168,7 @@ class WholeSessionSimulator:
         enable_prefix_caching: bool = False,
         enable_chunked_prefill: bool = False,
         enable_staleness_expiry: bool = False,
+        shared_system_prefix_tokens: int = 0,
         dlrm_max_batch_size: int = 32,
         seed: int = 42,
     ) -> None:
@@ -185,6 +186,7 @@ class WholeSessionSimulator:
         self.enable_prefix_caching = bool(enable_prefix_caching)
         self.enable_chunked_prefill = bool(enable_chunked_prefill)
         self.enable_staleness_expiry = bool(enable_staleness_expiry)
+        self.shared_system_prefix_tokens = max(0, int(shared_system_prefix_tokens))
         self.dlrm_max_batch_size = max(1, int(dlrm_max_batch_size))
         self.rng = np.random.default_rng(seed)
 
@@ -324,12 +326,15 @@ class WholeSessionSimulator:
             self._start_replica_iteration(rep, now_ms)
 
     def _start_replica_iteration(self, rep: _SmallLLMReplicaState, now_ms: float) -> None:
-        # Cancel stale BE jobs under dual_mode_shared before wasting GPU tokens (both waiting & mid-decode)
+        # Cancel stale / doomed BE jobs under dual_mode_shared before wasting GPU tokens (waiting & mid-decode)
         if self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated"):
             kept_be: Deque[SessionState] = deque()
+            # Minimum physical time remaining for a BE turn to complete before deadline (~10ms/tok decode floor)
             while rep.be_waiting:
                 be_s = rep.be_waiting.popleft()
-                if now_ms > be_s.staleness_deadline_ms:
+                rem_toks = sum(be_s.turn_decode_tokens[be_s.cur_turn :]) if self.enable_staleness_expiry else 0
+                min_rem_ms = rem_toks * 10.0 if self.enable_staleness_expiry else 0.0
+                if now_ms + min_rem_ms > be_s.staleness_deadline_ms:
                     be_s.cancelled = True
                     rep.kv.release(be_s.session_id)
                     self.feed_cache.cancel_be_refresh(be_s.user_id)
@@ -371,6 +376,10 @@ class WholeSessionSimulator:
             if rep.lc_waiting:
                 return rep.lc_waiting.popleft()
             if rep.be_waiting:
+                # Under staleness-aware dual_mode_shared, serve freshest BE refresh first (LIFO)
+                # so fresh users get cache refills before churn while aging jobs expire cheaply at 0 tokens!
+                if self.enable_staleness_expiry and self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated"):
+                    return rep.be_waiting.pop()
                 return rep.be_waiting.popleft()
             return None
 
@@ -413,11 +422,14 @@ class WholeSessionSimulator:
             extra_kv_ms += recomp_ms + reload_ms
             s.cur_context_tokens = p_len
             s.cur_decode_remaining = max(1, s.turn_decode_tokens[s.cur_turn])
-            # Prefill in vLLM computes incremental delta only when prefix caching is active & KV stayed in HBM;
-            # otherwise computes full turn prompt tokens (matching V100S sm_70 non-APC vLLM server).
-            if self.enable_prefix_caching and s.cur_turn > 0 and recomp_ms == 0.0 and reload_ms == 0.0:
+            # Prefill in vLLM computes incremental delta when prefix caching is active
+            # (any KV eviction recompute or DRAM PCIe H2D reload of `prev_len` is already accounted for in `extra_kv_ms`);
+            # when prefix caching is disabled (e.g., V100S sm_70), computes full turn prompt tokens.
+            if self.enable_prefix_caching and s.cur_turn > 0:
                 prev_len = s.turn_prompt_tokens[s.cur_turn - 1]
                 eff_pf = max(32, p_len - prev_len)
+            elif self.enable_prefix_caching and s.cur_turn == 0 and self.shared_system_prefix_tokens > 0:
+                eff_pf = max(64, p_len - self.shared_system_prefix_tokens)
             else:
                 eff_pf = p_len
             pf_token_counts.append(eff_pf)
@@ -549,17 +561,31 @@ class WholeSessionSimulator:
             self._schedule(now_ms + orch_ms, "RESUME_LLM_TURN", sess)
             return
 
+        # Mid-session inter-turn staleness cancellation for BE refreshes under dual_mode_shared
+        if (
+            sess.priority == "be"
+            and self.enable_staleness_expiry
+            and self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated")
+            and now_ms > sess.staleness_deadline_ms
+        ):
+            sess.cancelled = True
+            rep.kv.release(sess.session_id)
+            self.feed_cache.cancel_be_refresh(sess.user_id)
+            self.be_cancelled_count += 1
+            self.wasted_be_tokens += sess.tokens_generated
+            return
+
         # Tool dispatch: local JSON parse + prompt/envelope assembly (remote RPC RTT is attributed to tool_*_ms)
         orch_ms = self.cal.orchestrator.sample_local_control_ms(self._current_system_qps(now_ms), self.rng)
         sess.orchestrator_ms += orch_ms
         primary_tool = "gr_onerec" if "gr_onerec" in next_tools else next_tools[0]
-        offload_ms = rep.kv.on_tool_wait_start(
+        # Async D2H offload executes in parallel with downstream tool wait (overlapped; H2D reload is billed on resume)
+        _ = rep.kv.on_tool_wait_start(
             session_id=sess.session_id,
             tool_name=primary_tool,
             now_ms=now_ms,
             is_last_turn=(sess.cur_turn + 1 >= len(sess.turn_prompt_tokens)),
         )
-        sess.kv_offload_reload_ms += offload_ms
 
         # Dispatch tool chain sequentially (or parallel ANN+GR for hybrid path)
         if len(next_tools) == 2 and set(next_tools) == {"ann_search", "gr_onerec"}:
@@ -587,8 +613,32 @@ class WholeSessionSimulator:
         self._try_start_tool(pool, enqueue_ms)
 
     def _try_start_tool(self, pool: _ToolPoolState, now_ms: float) -> None:
+        is_coord_stale = (
+            self.enable_staleness_expiry
+            and self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated")
+        )
         while pool.has_free_slot() and pool.queue:
             _, enq_ms, _, payload = heapq.heappop(pool.queue)
+            # Prune expired BE sessions BEFORE wasting downstream GR/DLRM/ANN GPU slots
+            if is_coord_stale:
+                kind, obj = payload
+                be_sess: Optional[SessionState] = None
+                if kind == "session_single" and isinstance(obj, SessionState) and obj.priority == "be":
+                    be_sess = obj
+                elif kind == "session_barrier" and isinstance(obj, dict):
+                    s_cand = obj.get("sess")
+                    if isinstance(s_cand, SessionState) and s_cand.priority == "be":
+                        be_sess = s_cand
+                if be_sess is not None:
+                    if be_sess.cancelled:
+                        continue
+                    if now_ms > be_sess.staleness_deadline_ms:
+                        be_sess.cancelled = True
+                        self.replicas[be_sess.replica_id].kv.release(be_sess.session_id)
+                        self.feed_cache.cancel_be_refresh(be_sess.user_id)
+                        self.be_cancelled_count += 1
+                        self.wasted_be_tokens += be_sess.tokens_generated
+                        continue
             pool.in_flight += 1
             pool.total_calls += 1
 
@@ -703,6 +753,18 @@ class WholeSessionSimulator:
 
     def _resume_session_after_tool(self, sess: SessionState, now_ms: float) -> None:
         rep = self.replicas[sess.replica_id]
+        if (
+            sess.priority == "be"
+            and self.enable_staleness_expiry
+            and self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated")
+            and now_ms > sess.staleness_deadline_ms
+        ):
+            sess.cancelled = True
+            rep.kv.release(sess.session_id)
+            self.feed_cache.cancel_be_refresh(sess.user_id)
+            self.be_cancelled_count += 1
+            self.wasted_be_tokens += sess.tokens_generated
+            return
         # Check if Turn-2 early exit (or Turn-1 early exit) has no more LLM turns left
         if sess.cur_turn + 1 >= len(sess.turn_prompt_tokens):
             rep.kv.release(sess.session_id)
@@ -805,9 +867,9 @@ class WholeSessionSimulator:
             }
             self._dispatch_tool_call("ann_search", "feed_fallback", now_ms + orch_ms, ("feed_fallback_ann", fb_ctx))
 
-        # Async BE Refresh enqueue (subject to fallback backpressure in dual_mode_shared)
+        # Async BE Refresh enqueue (subject to fallback backpressure & staleness admission gate in dual_mode_shared)
         if lookup.enqueue_be_refresh:
-            if self.topology.cluster_mode == "dual_mode_shared":
+            if self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated"):
                 ann_q = len(self.tool_pools["ann_search"].queue)
                 dlrm_q = len(self.tool_pools["dlrm_ranker"].queue)
                 lc_q = sum(len(r.lc_waiting) for r in self.replicas)
@@ -822,6 +884,22 @@ class WholeSessionSimulator:
             d_toks = list(ev.turn_decode_tokens[:2])
             tools = list(ev.tool_sequence)
             rep = self._pick_replica("be")
+
+            if self.enable_staleness_expiry and self.topology.cluster_mode in (
+                "dual_mode_shared",
+                "dual_mode_coordinated",
+            ):
+                # Predictive staleness-aware admission gate: skip enqueuing BE refreshes mathematically
+                # doomed to miss `be_staleness_deadline_ms` so admitted fresh BE jobs finish on time!
+                gr_q = len(self.tool_pools["gr_onerec"].queue) if "gr_onerec" in self.tool_pools else 0
+                gr_cap = self.tool_pools["gr_onerec"].capacity if "gr_onerec" in self.tool_pools else 1
+                est_gr_wait_ms = (gr_q / max(gr_cap, 1)) * 165.0 if "gr_onerec" in tools else 0.0
+                est_llm_wait_ms = len(rep.be_waiting) * 450.0 + len(rep.lc_waiting) * 600.0
+                min_exec_ms = sum(d_toks) * 14.0 + 250.0
+                if est_llm_wait_ms + est_gr_wait_ms + min_exec_ms > self.be_staleness_deadline_ms:
+                    self.feed_cache.cancel_be_refresh(ev.user_id)
+                    self.be_cancelled_count += 1
+                    return
             be_sess = SessionState(
                 req_id=f"be_{ev.req_id}",
                 priority="be",
@@ -968,6 +1046,8 @@ class WholeSessionSimulator:
             "feed_completed": int(len(feed_df)),
             "be_completed": int(sum(1 for s in self.be_sessions if s.completed)),
             "be_cancelled": int(self.be_cancelled_count),
+            "wasted_be_tokens": int(self.wasted_be_tokens),
+            "total_be_tokens": int(self.total_be_tokens),
             "wasted_be_token_ratio": round(
                 self.wasted_be_tokens / max(self.total_be_tokens, 1), 4
             ),

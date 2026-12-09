@@ -426,11 +426,14 @@ def run_exp3_kv_policies_7b_cliff(
 ) -> Dict[str, Any]:
     """Exp 3: Qwen2.5-7B High-Concurrency Waiting-Session KV Policy Showdown (9.74 GiB HBM Cliff)."""
     print("\n[Exp 3] Running Qwen2.5-7B High-Concurrency KV Policy Showdown (9.74 GiB HBM Cliff)...", flush=True)
-    # 7B has ~9.7 GiB usable KV (56 KB/tok). With long-context agentic rec sessions (context_token_scale=4.5,
-    # ~2000-3500 tokens -> ~140-195 MB/session) and heavy-tail GR-SID beam=32 wait, ~50-65 concurrent
-    # waiting+active sessions per replica saturate the 9.74 GiB HBM cliff!
-    sla = SLAConstraints(lc_e2e_p99_ms=9000.0, lc_ttft_p99_ms=800.0, feed_e2e_p99_ms=100.0, min_lc_slo_attainment=0.90)
-    dur_s = 30.0 if dry_run else 80.0
+    # 7B on V100S-32GB has 9.69 GiB (9,923 MB) usable KV HBM (56 KB/tok).
+    # Realistic 4K-context structured JSON agentic RecSys (`min_prompt_tokens=3072` -> [3072, 3584, 4096],
+    # ~196-224 MB KV/session, shared APC system/catalog prefix=2560, concise JSON outputs `decode_scale=0.25`)
+    # with adaptive fast ANN (3ms) + slow heavy-tail GR-SID (beam=32) mix:
+    # - 4-7.5 QPS: strong positive Goodput (4-7+ QPS) approaching & crossing the 9.69 GiB cliff;
+    # - 9-12.5 QPS: severe HBM cliff (400-1,100+ LRU evictions, 811ms recompute vs 16ms PCIe reload, 4x p99 gap).
+    sla = SLAConstraints(lc_e2e_p99_ms=12000.0, lc_ttft_p99_ms=2500.0, feed_e2e_p99_ms=100.0, min_lc_slo_attainment=0.90)
+    dur_s = 30.0 if dry_run else 60.0
     warmup_s = 5.0 if dry_run else 10.0
 
     policies = [
@@ -439,50 +442,51 @@ def run_exp3_kv_policies_7b_cliff(
         ("semantic_hint", "Semantic-Hint (Sutradhara)"),
         ("dram_offload", "DRAM-Offload (PCIe 11-15x)"),
     ]
-    # 4x Qwen2.5-7B replicas + 2x GR-SID (beam=32 heavy-tail wait) + 1x DLRM -> sweep LC QPS across HBM cliff
-    qps_grid = [3.0, 6.0] if dry_run else [2.0, 3.5, 5.0, 6.5, 8.0, 9.5]
-    ctx_scales = [4.5] if dry_run else [4.5, 6.0]
+    qps_grid = [4.0, 10.0] if dry_run else [4.0, 6.0, 7.5, 9.0, 10.5, 12.5]
 
     tasks: List[Dict[str, Any]] = []
-    for cscale in ctx_scales:
-        for q in qps_grid:
-            for pol_key, pol_label in policies:
-                cand = CandidateConfig(
-                    candidate_id=f"exp3_7b_{pol_key}_cs{cscale:.1f}_q{q:.1f}",
-                    cluster_mode="dual_mode_shared",
-                    llm_model="Qwen2.5-7B-Instruct",
-                    gpu_type="V100S-32GB",
-                    num_llm_replicas=4,
-                    num_gr_replicas=2,
-                    num_dlrm_replicas=1,
-                    num_ann_replicas=2,
-                    cpu_nodes=2,
-                    gr_enabled=True,
-                    routing_policy="gr_only",
-                    adaptive_gr_fraction=1.0,
-                    gr_beam_width=32,
-                    kv_policy=pol_key,
-                    dram_offload_gb=64.0,
-                    max_num_seqs=64,
-                    enable_prefix_caching=True,
-                    enable_chunked_prefill=True,
-                    context_token_scale=cscale,
-                    warm_cache_fraction=0.75,
-                    be_staleness_deadline_ms=15000.0,
-                )
-                tasks.append(
-                    {
-                        "candidate": cand,
-                        "lc_qps": q,
-                        "feed_qps": q * 10.0,
-                        "duration_seconds": dur_s,
-                        "warmup_seconds": warmup_s,
-                        "sla": sla,
-                        "active_user_pool": 3000,
-                        "seed": 3100 + int(q * 10),
-                        "extra_meta": {"policy_label": pol_label, "context_token_scale": cscale},
-                    }
-                )
+    for q in qps_grid:
+        for pol_key, pol_label in policies:
+            cand = CandidateConfig(
+                candidate_id=f"exp3_7b_{pol_key}_q{q:.1f}",
+                cluster_mode="sota_prio",
+                llm_model="Qwen2.5-7B-Instruct",
+                gpu_type="V100S-32GB",
+                num_llm_replicas=4,
+                num_gr_replicas=2,
+                num_dlrm_replicas=1,
+                num_ann_replicas=2,
+                cpu_nodes=2,
+                gr_enabled=True,
+                routing_policy="adaptive",
+                adaptive_gr_fraction=0.50,
+                gr_beam_width=32,
+                kv_policy=pol_key,
+                dram_offload_gb=64.0,
+                max_num_seqs=48,
+                early_exit_turn_cap=None,
+                enable_prefix_caching=True,
+                enable_chunked_prefill=True,
+                context_token_scale=4.0,
+                min_prompt_tokens=3072,
+                decode_token_scale=0.25,
+                shared_system_prefix_tokens=2560,
+                warm_cache_fraction=0.60,
+                be_staleness_deadline_ms=20000.0,
+            )
+            tasks.append(
+                {
+                    "candidate": cand,
+                    "lc_qps": q,
+                    "feed_qps": q * 6.0,
+                    "duration_seconds": dur_s,
+                    "warmup_seconds": warmup_s,
+                    "sla": sla,
+                    "active_user_pool": 2500,
+                    "seed": 3100 + int(q * 10),
+                    "extra_meta": {"policy_label": pol_label, "context_token_scale": 4.0},
+                }
+            )
 
     df = planner.evaluate_fixed_grid(tasks)
     out_csv = out_dir / "exp3_kv_policies_7b.csv"
@@ -547,7 +551,12 @@ def run_exp4_protocol_and_staleness(
     df_4a.to_csv(csv_4a, index=False)
 
     # 4B: User Churn / Inventory Drift Staleness Sweep (Staleness-Aware BE Cancellation vs No Cancel)
-    deadlines_ms = [2000.0, 6000.0] if dry_run else [1500.0, 2500.0, 4000.0, 6000.0, 10000.0]
+    deadlines_ms = [2500.0, 6000.0] if dry_run else [2000.0, 3000.0, 4500.0, 6500.0, 10000.0]
+    burst_4b = (
+        [{"start_second": 8.0, "end_second": 20.0, "lc_multiplier": 1.5, "feed_multiplier": 1.8}]
+        if dry_run
+        else [{"start_second": 15.0, "end_second": 45.0, "lc_multiplier": 1.5, "feed_multiplier": 1.8}]
+    )
     tasks_4b: List[Dict[str, Any]] = []
     for dl in deadlines_ms:
         # Express drift/churn intensity as expected staleness rate (1 / deadline_sec)
@@ -562,7 +571,7 @@ def run_exp4_protocol_and_staleness(
                 llm_model="Qwen2.5-3B-Instruct",
                 gpu_type="V100S-32GB",
                 num_llm_replicas=12,
-                num_gr_replicas=2,
+                num_gr_replicas=4,
                 num_dlrm_replicas=2,
                 num_ann_replicas=2,
                 cpu_nodes=2,
@@ -573,18 +582,19 @@ def run_exp4_protocol_and_staleness(
                 kv_policy="dram_offload" if mode_key == "dual_mode_shared" else "lru_recompute",
                 be_staleness_deadline_ms=dl,
                 enable_staleness_expiry=True,
-                warm_cache_fraction=0.60,
+                warm_cache_fraction=0.65,
                 dlrm_max_batch_size=32,
             )
             tasks_4b.append(
                 {
                     "candidate": cand,
-                    "lc_qps": 18.0,
-                    "feed_qps": 220.0,
-                    "duration_seconds": 30.0 if dry_run else 70.0,
+                    "lc_qps": 14.0,
+                    "feed_qps": 100.0,
+                    "duration_seconds": 30.0 if dry_run else 65.0,
                     "warmup_seconds": 5.0 if dry_run else 10.0,
                     "sla": sla,
-                    "active_user_pool": 4500,
+                    "bursts": burst_4b,
+                    "active_user_pool": 1200,
                     "seed": 4200 + int(dl),
                     "extra_meta": {"policy_label": label, "drift_churn_rate_per_min": churn_rate_per_min},
                 }

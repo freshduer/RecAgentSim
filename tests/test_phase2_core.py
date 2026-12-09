@@ -119,20 +119,29 @@ def test_kv_eviction_policies_under_pressure(bundle_3b: HardwareCalibrationBundl
     recomp_ms, reload_ms = lru.allocate_or_grow("s1", "lc", 2048, now_ms=100.0)
     assert recomp_ms > 100.0 and reload_ms == 0.0
 
-    # DRAM Offload moves waiting GR session to pinned Host DRAM and reloads fast over PCIe
+    # DRAM Offload: below 70% HBM watermark stays in HBM (zero overhead); >=70% offloads to pinned Host DRAM
     dram = ReplicaKVManager(0, "dram_offload", bundle.llm, bundle.tools, hbm_capacity_mb=150.0)
-    dram.allocate_or_grow("s1", "lc", 2048, now_ms=0.0)
+    dram.allocate_or_grow("s1", "lc", 2048, now_ms=0.0)  # ~72MB / 150MB = 48% < 70%
+    assert dram.on_tool_wait_start("s1", "gr_onerec", now_ms=5.0) == 0.0
+    assert dram.entries["s1"].location == KVLocation.HBM
+    dram.allocate_or_grow("s2", "lc", 2048, now_ms=8.0)  # ~144MB / 150MB = 96% >= 70%
     d2h_ms = dram.on_tool_wait_start("s1", "gr_onerec", now_ms=10.0)
     assert d2h_ms > 0.0
     assert dram.entries["s1"].location == KVLocation.DRAM
     recomp_ms2, reload_ms2 = dram.allocate_or_grow("s1", "lc", 2048, now_ms=100.0)
     assert recomp_ms2 == 0.0 and 0.5 < reload_ms2 < recomp_ms
 
-    # Semantic Hint evicts BE session immediately on tool wait
+    # Semantic Hint frees BE under >=65% HBM pressure and trims transient tool KV for LC under >=70% HBM
     sem = ReplicaKVManager(0, "semantic_hint", bundle.llm, bundle.tools, hbm_capacity_mb=150.0)
-    sem.allocate_or_grow("be1", "be", 1024, now_ms=0.0)
+    sem.allocate_or_grow("lc1", "lc", 2048, now_ms=0.0)   # 72MB (48%)
+    sem.allocate_or_grow("be1", "be", 1024, now_ms=2.0)   # +36MB = 108MB (72% >= 65%)
     sem.on_tool_wait_start("be1", "ann_search", now_ms=5.0)
     assert sem.entries["be1"].location == KVLocation.EVICTED
+    sem.allocate_or_grow("lc2", "lc", 2048, now_ms=12.0)  # 144MB (96% >= 70%)
+    sem.on_tool_wait_start("lc1", "gr_onerec", now_ms=15.0)
+    assert sem.entries["lc1"].location == KVLocation.HBM_PREFIX_ONLY
+    part_recomp, _ = sem.allocate_or_grow("lc1", "lc", 2048, now_ms=100.0)
+    assert 0.0 < part_recomp < recomp_ms
 
 
 def test_feed_cache_and_forced_fallback_lifecycle() -> None:

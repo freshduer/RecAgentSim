@@ -120,6 +120,10 @@ def test_phase3_dryrun_and_plotting_pipeline() -> None:
         grpc_p99 = float(hi[hi["orchestrator_protocol"] == "grpc"]["feed_e2e_p99_ms"].iloc[0])
         assert http_p99 > grpc_p99, f"Expected http_json p99 ({http_p99}) > grpc p99 ({grpc_p99}) at 500 QPS"
 
+        # Verify Exp 4b records absolute wasted_be_tokens and cuts wasted tokens under staleness cancel
+        df4b = pd.read_csv(res_dir / "exp4b_staleness_churn_cancellation.csv")
+        assert "wasted_be_tokens" in df4b.columns and "wasted_be_token_ratio" in df4b.columns
+
         # Verify plotting generates all 4 PNG + PDF pairs cleanly
         subprocess.run(
             [

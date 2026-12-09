@@ -22,6 +22,7 @@ from rec_sim.core.vidur_adapter import SmallLLMPredictor, ToolLatencyModel
 
 class KVLocation(str, Enum):
     HBM = "hbm"
+    HBM_PREFIX_ONLY = "hbm_prefix_only"  # Semantic-Hint: core prefix pinned in HBM, transient tool KV discarded
     DRAM = "dram"
     EVICTED = "evicted"
 
@@ -36,6 +37,7 @@ class SessionKVEntry:
     last_active_ms: float
     waiting_for_tool: Optional[str] = None
     lease_expire_ms: float = float("inf")
+    retained_prefix_tokens: int = 0
 
 
 class ReplicaKVManager:
@@ -49,6 +51,7 @@ class ReplicaKVManager:
         tool_model: ToolLatencyModel,
         dram_offload_gb: float = 64.0,
         hbm_capacity_mb: Optional[float] = None,
+        dram_offload_watermark: float = 0.70,
     ) -> None:
         valid = {"lru_recompute", "cdf_lease", "semantic_hint", "dram_offload"}
         if policy not in valid:
@@ -59,6 +62,7 @@ class ReplicaKVManager:
         self.tools = tool_model
         self.hbm_capacity_mb = float(hbm_capacity_mb if hbm_capacity_mb is not None else llm_predictor.usable_kv_mb)
         self.dram_capacity_mb = float(dram_offload_gb) * 1024.0
+        self.dram_offload_watermark = float(dram_offload_watermark)
 
         self.entries: Dict[str, SessionKVEntry] = {}
         self.hbm_used_mb: float = 0.0
@@ -75,11 +79,26 @@ class ReplicaKVManager:
         return self.hbm_used_mb / max(self.hbm_capacity_mb, 1e-6)
 
     def _evict_entry(self, entry: SessionKVEntry) -> None:
-        if entry.location == KVLocation.HBM:
+        if entry.location in (KVLocation.HBM, KVLocation.HBM_PREFIX_ONLY):
             self.hbm_used_mb = max(0.0, self.hbm_used_mb - entry.kv_mb)
         elif entry.location == KVLocation.DRAM:
             self.dram_used_mb = max(0.0, self.dram_used_mb - entry.kv_mb)
         entry.location = KVLocation.EVICTED
+        entry.retained_prefix_tokens = 0
+        self.eviction_count += 1
+
+    def _trim_transient_tool_kv(self, entry: SessionKVEntry, keep_prefix_ratio: float = 0.55) -> None:
+        """Semantic-Hint partial eviction: discard transient intermediate tool-output KV (~45%)
+        while keeping the core dialogue prefix (~55%) pinned in HBM."""
+        if entry.location != KVLocation.HBM:
+            return
+        keep_tokens = max(64, int(round(entry.context_tokens * keep_prefix_ratio)))
+        keep_mb = self.llm.kv_footprint_mb(keep_tokens)
+        freed_mb = max(0.0, entry.kv_mb - keep_mb)
+        self.hbm_used_mb = max(0.0, self.hbm_used_mb - freed_mb)
+        entry.kv_mb = keep_mb
+        entry.retained_prefix_tokens = keep_tokens
+        entry.location = KVLocation.HBM_PREFIX_ONLY
         self.eviction_count += 1
 
     def _offload_entry_to_dram(self, entry: SessionKVEntry) -> float:
@@ -101,7 +120,7 @@ class ReplicaKVManager:
         if self.hbm_used_mb + needed_mb <= self.hbm_capacity_mb:
             return 0.0
 
-        # Step 1: Under cdf_lease, reclaim expired leases first
+        # Step 1: Under cdf_lease, reclaim BE waiters & expired-lease tail waiters first
         if self.policy == "cdf_lease":
             expired = [
                 e
@@ -109,9 +128,9 @@ class ReplicaKVManager:
                 if e.location == KVLocation.HBM
                 and e.waiting_for_tool is not None
                 and e.session_id != protect_session_id
-                and now_ms >= e.lease_expire_ms
+                and (e.priority == "be" or now_ms >= e.lease_expire_ms)
             ]
-            for e in sorted(expired, key=lambda x: x.lease_expire_ms):
+            for e in sorted(expired, key=lambda x: (0 if x.priority == "be" else 1, x.lease_expire_ms)):
                 self._evict_entry(e)
                 if self.hbm_used_mb + needed_mb <= self.hbm_capacity_mb:
                     return offload_ms
@@ -120,22 +139,41 @@ class ReplicaKVManager:
         waiting = [
             e
             for e in self.entries.values()
-            if e.location == KVLocation.HBM
+            if e.location in (KVLocation.HBM, KVLocation.HBM_PREFIX_ONLY)
             and e.waiting_for_tool is not None
             and e.session_id != protect_session_id
         ]
 
-        # Priority ordering: always evict BE before LC; within same priority use policy order
-        if self.policy == "semantic_hint":
-            # Slow GR-waiting sessions evicted before fast ANN/DLRM sessions
-            def _rank(e: SessionKVEntry) -> Tuple[int, int, float]:
-                prio = 0 if e.priority == "be" else 1
-                slow_tool = 0 if e.waiting_for_tool == "gr_onerec" else 1
-                return (prio, slow_tool, e.last_active_ms)
-
-            waiting.sort(key=_rank)
+        if self.policy == "lru_recompute":
+            # Vanilla priority-agnostic LRU (can evict waiting LC sessions before BE or long-tail GR!)
+            waiting.sort(key=lambda e: e.last_active_ms)
+        elif self.policy == "semantic_hint":
+            # Stage 2a: First trim transient intermediate tool-output blocks from HBM sessions (keeping core prefix!)
+            full_hbm_waiters = [e for e in waiting if e.location == KVLocation.HBM]
+            full_hbm_waiters.sort(
+                key=lambda e: (0 if e.priority == "be" else 1, 0 if e.waiting_for_tool == "gr_onerec" else 1, e.last_active_ms)
+            )
+            for victim in full_hbm_waiters:
+                if victim.priority == "be":
+                    self._evict_entry(victim)
+                else:
+                    self._trim_transient_tool_kv(victim, keep_prefix_ratio=0.55)
+                if self.hbm_used_mb + needed_mb <= self.hbm_capacity_mb:
+                    return offload_ms
+            # Stage 2b: Only if still over HBM budget, evict remaining core prefixes (BE first, then oldest)
+            waiting = [
+                e
+                for e in waiting
+                if e.location in (KVLocation.HBM, KVLocation.HBM_PREFIX_ONLY)
+            ]
+            waiting.sort(
+                key=lambda e: (0 if e.priority == "be" else 1, 0 if e.waiting_for_tool == "gr_onerec" else 1, e.last_active_ms)
+            )
         else:
-            waiting.sort(key=lambda e: (0 if e.priority == "be" else 1, e.last_active_ms))
+            # cdf_lease (remaining active-lease waiters) & dram_offload: BE first, then slow GR / oldest
+            waiting.sort(
+                key=lambda e: (0 if e.priority == "be" else 1, 0 if e.waiting_for_tool == "gr_onerec" else 1, e.last_active_ms)
+            )
 
         for victim in waiting:
             if self.policy == "dram_offload":
@@ -186,6 +224,17 @@ class ReplicaKVManager:
                 if delta_mb > 0:
                     self._make_hbm_room(delta_mb, now_ms, protect_session_id=session_id)
                     self.hbm_used_mb += delta_mb
+            elif entry.location == KVLocation.HBM_PREFIX_ONLY:
+                # Semantic-Hint: core prefix stayed in HBM; recompute ONLY discarded transient tool-output tokens!
+                delta_mb = max(0.0, new_mb - entry.kv_mb)
+                if delta_mb > 0:
+                    self._make_hbm_room(delta_mb, now_ms, protect_session_id=session_id)
+                    self.hbm_used_mb += delta_mb
+                discarded_tokens = max(32, prev_tokens - entry.retained_prefix_tokens)
+                entry.location = KVLocation.HBM
+                entry.retained_prefix_tokens = 0
+                recompute_ms = self.llm.predict_kv_recompute_ms(discarded_tokens)
+                self.recompute_count += 1
             elif entry.location == KVLocation.DRAM:
                 # Reload previous context from pinned Host DRAM over PCIe H2D
                 self._make_hbm_room(new_mb, now_ms, protect_session_id=session_id)
@@ -232,29 +281,33 @@ class ReplicaKVManager:
             return 0.0
 
         if self.policy == "cdf_lease":
-            # Pin for historical p90 tool wait + 20ms slack; release immediately if expected wait is huge
+            # Pin LC for historical p90 tool wait + 20ms slack; proactively release BE under pressure
+            if entry.priority == "be" and self.hbm_utilization() > 0.70:
+                self._evict_entry(entry)
+                return 0.0
             p90_wait = self.tools.empirical_tool_cdf_ms(tool_name, percentile=90.0)
             recomp_cost = self.llm.predict_kv_recompute_ms(entry.context_tokens)
-            # If HBM is already >75% full AND expected wait exceeds 3x recompute cost, release proactively
-            if self.hbm_utilization() > 0.75 and p90_wait > 3.0 * recomp_cost:
+            if self.hbm_utilization() > 0.80 and p90_wait > 2.5 * recomp_cost:
                 self._evict_entry(entry)
                 return 0.0
             entry.lease_expire_ms = now_ms + p90_wait + 20.0
             return 0.0
 
         if self.policy == "semantic_hint":
-            # Proactive eviction hint: BE sessions or slow GR calls under pressure release HBM immediately
-            if is_last_turn or entry.priority == "be":
+            # Proactive eviction hint: immediately free finished turns; free BE or trim transient LC tool KV
+            # once HBM utilization enters pressure zone (>=65% for BE, >=70% for LC GR wait).
+            if is_last_turn or (entry.priority == "be" and self.hbm_utilization() >= 0.65):
                 self._evict_entry(entry)
                 return 0.0
-            if tool_name == "gr_onerec" and self.hbm_utilization() > 0.65:
-                self._evict_entry(entry)
+            if tool_name == "gr_onerec" and self.hbm_utilization() >= 0.70:
+                self._trim_transient_tool_kv(entry, keep_prefix_ratio=0.55)
                 return 0.0
             return 0.0
 
         if self.policy == "dram_offload":
-            # Offload to pinned Host DRAM whenever HBM usage exceeds 55% or waiting for slow GR tool
-            if self.hbm_utilization() > 0.55 or tool_name == "gr_onerec":
+            # High-watermark async offload: keep in HBM with ZERO overhead when HBM < watermark (70%);
+            # when HBM >= 70%, offload asynchronously to pinned Host DRAM during tool wait (D2H overlapped!).
+            if self.hbm_utilization() >= self.dram_offload_watermark:
                 return self._offload_entry_to_dram(entry)
             return 0.0
 
@@ -265,7 +318,7 @@ class ReplicaKVManager:
         entry = self.entries.pop(session_id, None)
         if entry is None:
             return
-        if entry.location == KVLocation.HBM:
+        if entry.location in (KVLocation.HBM, KVLocation.HBM_PREFIX_ONLY):
             self.hbm_used_mb = max(0.0, self.hbm_used_mb - entry.kv_mb)
         elif entry.location == KVLocation.DRAM:
             self.dram_used_mb = max(0.0, self.dram_used_mb - entry.kv_mb)

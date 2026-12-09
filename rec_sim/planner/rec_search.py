@@ -79,6 +79,9 @@ class CandidateConfig:
     enable_chunked_prefill: bool = False
     dlrm_max_batch_size: int = 32
     context_token_scale: float = 1.0
+    min_prompt_tokens: int = 0
+    decode_token_scale: float = 1.0
+    shared_system_prefix_tokens: int = 0
     warm_cache_fraction: float = 0.85
     feed_ttl_seconds: float = 300.0
 
@@ -186,6 +189,8 @@ class SearchResult:
     peak_hbm_kv_mb_per_replica: float
     be_completed: int
     be_cancelled: int
+    wasted_be_tokens: int
+    total_be_tokens: int
     wasted_be_token_ratio: float
     meets_all_sla: bool
     stage_orchestrator_ms: float
@@ -246,13 +251,28 @@ def _get_worker_resources(
     return _WORKER_TRACE_TABLE, bundle
 
 
-def _scale_event_prompts(events: Sequence[Any], scale: float) -> List[Any]:
-    if abs(scale - 1.0) < 1e-6:
+def _scale_event_prompts(
+    events: Sequence[Any],
+    scale: float,
+    max_model_len: int = 4096,
+    min_prompt_tokens: int = 0,
+    decode_scale: float = 1.0,
+) -> List[Any]:
+    if abs(scale - 1.0) < 1e-6 and min_prompt_tokens <= 0 and abs(decode_scale - 1.0) < 1e-6:
         return list(events)
     scaled = []
     for ev in events:
-        new_p = [max(64, int(round(p * scale))) for p in ev.turn_prompt_tokens]
-        # Reconstruct lightweight shallow copy with scaled context tokens (for long-context 7B KV stress)
+        new_p = []
+        prev_p = 0
+        for idx, p in enumerate(ev.turn_prompt_tokens):
+            val = int(round(p * scale))
+            if min_prompt_tokens > 0:
+                val = max(val, min_prompt_tokens + idx * 512)
+            val = min(max_model_len, max(64, max(val, prev_p + 64 if idx > 0 else 64)))
+            new_p.append(val)
+            prev_p = val
+        new_d = [max(8, int(round(d * decode_scale))) for d in ev.turn_decode_tokens]
+        # Reconstruct lightweight shallow copy with scaled context/decode tokens (for long-context 7B KV stress)
         ev_copy = type(ev)(
             req_id=ev.req_id,
             arrival_time_ms=ev.arrival_time_ms,
@@ -261,7 +281,7 @@ def _scale_event_prompts(events: Sequence[Any], scale: float) -> List[Any]:
             session_id=ev.session_id,
             branch_path=ev.branch_path,
             turn_prompt_tokens=new_p,
-            turn_decode_tokens=ev.turn_decode_tokens,
+            turn_decode_tokens=new_d,
             tool_sequence=ev.tool_sequence,
             ndcg_at_10=ev.ndcg_at_10,
             hit_at_10=ev.hit_at_10,
@@ -307,8 +327,13 @@ def _run_single_evaluation_worker(task: Dict[str, Any]) -> SearchResult:
         bursts=bursts,
         seed=seed,
     )
-    if cand.context_token_scale != 1.0:
-        events = _scale_event_prompts(events, cand.context_token_scale)
+    if cand.context_token_scale != 1.0 or cand.min_prompt_tokens > 0 or cand.decode_token_scale != 1.0:
+        events = _scale_event_prompts(
+            events,
+            cand.context_token_scale,
+            min_prompt_tokens=cand.min_prompt_tokens,
+            decode_scale=cand.decode_token_scale,
+        )
 
     sim = WholeSessionSimulator(
         topology=cand.to_topology(),
@@ -324,6 +349,7 @@ def _run_single_evaluation_worker(task: Dict[str, Any]) -> SearchResult:
         enable_prefix_caching=cand.enable_prefix_caching,
         enable_chunked_prefill=cand.enable_chunked_prefill,
         enable_staleness_expiry=cand.enable_staleness_expiry,
+        shared_system_prefix_tokens=cand.shared_system_prefix_tokens,
         dlrm_max_batch_size=cand.dlrm_max_batch_size,
         seed=seed,
     )
@@ -418,6 +444,8 @@ def _run_single_evaluation_worker(task: Dict[str, Any]) -> SearchResult:
         peak_hbm_kv_mb_per_replica=round(float(s.get("peak_hbm_kv_mb_per_replica", 0.0)), 2),
         be_completed=int(s.get("be_completed", 0)),
         be_cancelled=int(s.get("be_cancelled", 0)),
+        wasted_be_tokens=int(s.get("wasted_be_tokens", 0)),
+        total_be_tokens=int(s.get("total_be_tokens", 0)),
         wasted_be_token_ratio=round(float(s.get("wasted_be_token_ratio", 0.0)), 4),
         meets_all_sla=meets_all,
         stage_orchestrator_ms=round(float(st.get("orchestrator", 0.0)), 3),

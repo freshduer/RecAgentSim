@@ -258,7 +258,7 @@ def plot_exp4(res_dir: Path, fig_dir: Path) -> None:
     ax.set_ylabel("Feed Fallback p99 Latency (ms)")
     ax.legend(frameon=True)
 
-    # Panel B: Wasted BE Token Ratio vs Churn / Drift Rate
+    # Panel B: Wasted BE Token Ratio (%) & Absolute Wasted BE Tokens (k) vs Drift Rate
     ax = axes[1]
     for label, col in [
         ("No-Cancel (SOTA-Prio)", "#d62728"),
@@ -273,10 +273,22 @@ def plot_exp4(res_dir: Path, fig_dir: Path) -> None:
             color=col,
             label=label,
         )
-    ax.set_title("(b) Wasted BE Token Ratio vs Drift Rate")
+        if "wasted_be_tokens" in sub.columns:
+            for r in sub.itertuples():
+                ax.annotate(
+                    f"{r.wasted_be_tokens/1000:.0f}k",
+                    (r.drift_churn_rate_per_min, r.wasted_be_token_ratio * 100.0),
+                    textcoords="offset points",
+                    xytext=(0, 6 if "No-Cancel" in label else -12),
+                    ha="center",
+                    fontsize=7.5,
+                    color=col,
+                )
+    ax.set_title("(b) Wasted BE Token Ratio & Tokens vs Drift")
     ax.set_xlabel("User Churn / Inventory Drift Rate (events/min)")
     ax.set_ylabel("Wasted BE Token Ratio (%)")
-    ax.legend(frameon=True)
+    ax.set_ylim(0, 105)
+    ax.legend(frameon=True, loc="lower right")
 
     # Panel C: Effective Cache Hit Rate & LC Goodput Gain under Drift
     ax = axes[2]

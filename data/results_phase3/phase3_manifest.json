@@ -1,0 +1,12 @@
+{
+  "workers": 48,
+  "dry_run": false,
+  "exp1_rows": 28,
+  "exp1_ts_rows": 148,
+  "exp2_pareto_rows": 90,
+  "exp2_xover_rows": 36,
+  "exp3_rows": 24,
+  "exp4a_rows": 12,
+  "exp4b_rows": 10,
+  "elapsed_seconds": 85.18
+}
