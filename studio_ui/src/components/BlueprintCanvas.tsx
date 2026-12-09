@@ -39,14 +39,7 @@ interface BlueprintCanvasProps {
   onDropComponent: (kind: NodeKind) => void;
 }
 
-const ANCHOR_IDS = new Set([
-  'control_plane',
-  'small_llm_pool',
-  'ann_search',
-  'dlrm_ranker',
-  'feed_cache',
-  'gr_onerec',
-]);
+const ANCHOR_IDS = new Set(['control_plane']);
 
 const nodeTypes: NodeTypes = {
   blueprintNode: BlueprintNode,
@@ -80,59 +73,90 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
     const annS = blueprint.ann_v2.index_shards;
 
     return dagNodes.map((n) => {
+      const p = (n.params ?? {}) as Record<string, unknown>;
       let title = n.label || n.id;
       let subtitle = '';
       let badge = '';
 
       if (n.kind === 'control_plane') {
-        title = 'Control Plane Gateway';
+        title = n.label || 'Control Plane Gateway';
         subtitle = `${blueprint.orchestrator_protocol === 'grpc' ? 'gRPC' : 'HTTP/1.1'} · ${blueprint.cluster_mode}`;
         badge = `${blueprint.orch_cpu_cores}c CPU`;
       } else if (n.kind === 'small_llm_pool') {
-        title = 'Small-LLM Pool (TP=1)';
-        subtitle = `${blueprint.llm_model.replace('-Instruct', '')} · ${blueprint.kv_policy} · ${eeLabel}`;
-        badge = `${blueprint.num_llm_replicas} GPU`;
+        const mName = String(p.model_name ?? blueprint.llm_model).replace('-Instruct', '');
+        const kvPol = String(p.kv_policy ?? blueprint.kv_policy);
+        const reps = Number(p.num_replicas ?? (n.id === 'small_llm_pool' ? blueprint.num_llm_replicas : 2));
+        title = n.label || 'Small-LLM Pool (TP=1)';
+        subtitle = `${mName} · ${kvPol} · ${eeLabel}`;
+        badge = `${reps} GPU`;
       } else if (n.kind === 'feed_cache') {
-        title = 'Feed Candidate Cache';
+        title = n.label || 'Feed Candidate Cache';
         subtitle = `Warm ${(blueprint.warm_cache_fraction * 100).toFixed(0)}% · ${blueprint.feed_cache_ram_gb}G RAM`;
         badge = `${blueprint.feed_cache_ram_gb}G`;
       } else if (n.kind === 'gr_onerec') {
-        title = 'GR-OneRec SID Plugin';
-        subtitle = grOn ? `Beam=${blueprint.gr_beam_width} · ${blueprint.routing_policy}` : 'Disabled';
-        badge = grOn ? `${blueprint.num_gr_replicas} GPU` : '0 GPU';
+        const useLegacy = n.id === 'gr_onerec' && Object.keys(p).length === 0;
+        const gOn = useLegacy ? grOn : Boolean(p.enabled ?? true) && Number(p.num_replicas ?? 2) > 0;
+        const gBw = Number(p.beam_width ?? blueprint.gr_beam_width);
+        const gRep = Number(p.num_replicas ?? (n.id === 'gr_onerec' ? blueprint.num_gr_replicas : 2));
+        title = n.label || 'GR-OneRec SID Plugin';
+        subtitle = gOn ? `Beam=${gBw} · ${blueprint.routing_policy}` : 'Disabled';
+        badge = gOn ? `${gRep} GPU` : '0 GPU';
       } else if (n.kind === 'ann_search') {
-        title = 'ANN / FAISS-IVF';
-        subtitle = `S=${annS} Shards x R=${annR} · ${blueprint.ann_v2.catalog_million}M vecs`;
-        badge = `${annS * annR * blueprint.ann_v2.cpu_cores_per_shard}c`;
+        const s = Number(p.index_shards ?? (n.id === 'ann_search' ? annS : 2));
+        const r = Number(p.replica_groups ?? (n.id === 'ann_search' ? annR : 2));
+        const c = Number(p.cpu_cores_per_shard ?? blueprint.ann_v2.cpu_cores_per_shard);
+        const cat = Number(p.catalog_million ?? blueprint.ann_v2.catalog_million);
+        title = n.label || 'ANN / FAISS-IVF';
+        subtitle = `S=${s} Shards × R=${r} · ${cat}M vecs`;
+        badge = `${s * r * c}c`;
       } else if (n.kind === 'dlrm_ranker') {
-        title = 'DLRM Ranker Pool';
-        subtitle = `R=${dlrmR} x S=${dlrmS} · ${blueprint.dlrm_v2.emb_table_gb}G Emb · ${blueprint.dlrm_v2.emb_placement}`;
-        badge = `${dlrmR * dlrmS} GPU`;
+        const r = Number(p.dp_replicas ?? (n.id === 'dlrm_ranker' ? dlrmR : 2));
+        const s = Number(p.mp_shards ?? (n.id === 'dlrm_ranker' ? dlrmS : 1));
+        const emb = Number(p.emb_table_gb ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.emb_table_gb : 32));
+        const pl = String(p.emb_placement ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.emb_placement : 'gpu_hbm'));
+        const hc = Number(p.hbm_cache_gb ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.hbm_cache_gb ?? 0 : 0));
+        const hhr = Number(p.hbm_cache_hit_rate ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.hbm_cache_hit_rate ?? 0 : 0));
+        title = n.label || 'DLRM Ranker Pool';
+        subtitle = `R=${r}×S=${s} · ${emb}G ${pl}${pl !== 'gpu_hbm' && hc > 0 ? `+${hc}G@${Math.round(hhr * 100)}%` : ''}`;
+        badge = `${r * s} GPU`;
       } else if (n.kind === 'feature_store') {
-        title = 'Feature Store';
-        subtitle = `K=${blueprint.feature_store.k_candidates} · ${blueprint.feature_store.bytes_per_item}B/item`;
-        badge = `${blueprint.feature_store.cpu_cores}c · ${blueprint.feature_store.ram_gb}G`;
+        const c = Number(p.cpu_cores ?? blueprint.feature_store.cpu_cores);
+        const ram = Number(p.ram_gb ?? blueprint.feature_store.ram_gb);
+        const bpi = Number(p.bytes_per_item ?? blueprint.feature_store.bytes_per_item);
+        const kc = Number(p.k_candidates ?? blueprint.feature_store.k_candidates);
+        title = n.label || 'Feature Store';
+        subtitle = `K=${kc} · ${bpi}B/item`;
+        badge = `${c}c · ${ram}G`;
       } else if (n.kind === 'coarse_ranker') {
-        title = 'Coarse Ranker Funnel';
-        subtitle = `K ${blueprint.coarse_ranker.k_in} -> ${blueprint.coarse_ranker.k_out} (${blueprint.coarse_ranker.device.toUpperCase()})`;
-        badge =
-          blueprint.coarse_ranker.device === 'gpu'
-            ? `${blueprint.coarse_ranker.gpu_replicas} GPU`
-            : `${blueprint.coarse_ranker.cpu_cores}c`;
+        const dev = String(p.device ?? blueprint.coarse_ranker.device);
+        const kin = Number(p.k_in ?? blueprint.coarse_ranker.k_in);
+        const kout = Number(p.k_out ?? blueprint.coarse_ranker.k_out);
+        const c = Number(p.cpu_cores ?? blueprint.coarse_ranker.cpu_cores);
+        const g = Number(p.gpu_replicas ?? blueprint.coarse_ranker.gpu_replicas);
+        title = n.label || 'Coarse Ranker Funnel';
+        subtitle = `K ${kin} -> ${kout} (${dev.toUpperCase()})`;
+        badge = dev === 'gpu' ? `${g} GPU` : `${c}c`;
       } else if (n.kind === 'second_stage_reranker') {
-        title = '2nd-Stage Reranker';
-        subtitle = `Top-${blueprint.second_stage_reranker.k_in} · MLP ${blueprint.second_stage_reranker.mlp_size}`;
-        badge =
-          blueprint.second_stage_reranker.device === 'gpu'
-            ? `${blueprint.second_stage_reranker.gpu_replicas} GPU`
-            : `${blueprint.second_stage_reranker.cpu_cores}c`;
+        const dev = String(p.device ?? blueprint.second_stage_reranker.device);
+        const kin = Number(p.k_in ?? blueprint.second_stage_reranker.k_in);
+        const mlp = String(p.mlp_size ?? blueprint.second_stage_reranker.mlp_size);
+        const c = Number(p.cpu_cores ?? blueprint.second_stage_reranker.cpu_cores);
+        const g = Number(p.gpu_replicas ?? blueprint.second_stage_reranker.gpu_replicas);
+        title = n.label || '2nd-Stage Reranker';
+        subtitle = `Top-${kin} · MLP ${mlp}`;
+        badge = dev === 'gpu' ? `${g} GPU` : `${c}c`;
       } else {
         const cs = blueprint.custom_stages.find((c) => c.stage_id === n.id);
-        title = cs?.label || n.label || 'Custom Stage';
-        subtitle = cs ? `p50=${cs.p50_ms}ms · p99=${cs.p99_ms}ms` : 'Custom pipeline stage';
-        badge = cs ? `${cs.cpu_cores}c · ${cs.ram_gb}G` : 'Custom';
+        const p50 = Number(p.p50_ms ?? cs?.p50_ms ?? 4.0);
+        const p99 = Number(p.p99_ms ?? cs?.p99_ms ?? 10.0);
+        const c = Number(p.cpu_cores ?? cs?.cpu_cores ?? 4);
+        const ram = Number(p.ram_gb ?? cs?.ram_gb ?? 4);
+        title = String(p.label ?? cs?.label ?? n.label ?? 'Custom Stage');
+        subtitle = `p50=${p50}ms · p99=${p99}ms`;
+        badge = `${c}c · ${ram}G`;
       }
 
+      const tItem = telemetry?.[n.id];
       return {
         id: n.id,
         type: 'blueprintNode',
@@ -144,14 +168,16 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
           subtitle,
           badge,
           nodeGroup: n.node_group,
+          physicalNodes: tItem?.physical_nodes ?? (n.physical_node_id ? [n.physical_node_id] : undefined),
+          timeoutMs: n.timeout_ms,
           removable: !ANCHOR_IDS.has(n.id),
-          telemetry: telemetry?.[n.id],
+          telemetry: tItem,
           isSelected: selectedNodeId === n.id,
           onSelect: () => {
             setSelectedEdgeId(null);
             onSelectNode(n.id);
           },
-          onToggleGr: n.kind === 'gr_onerec' ? onToggleGr : undefined,
+          onToggleGr: n.id === 'gr_onerec' ? onToggleGr : undefined,
           onRemove: !ANCHOR_IDS.has(n.id) ? () => onRemoveNode(n.id) : undefined,
         },
       };

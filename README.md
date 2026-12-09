@@ -1,109 +1,109 @@
-# Rec-Vidur (`RecAgentSim`) v2.0
+# Rec-Vidur (`RecAgentSim`) v3.0
 
-**Hardware-Calibrated Whole-Session Simulator, 4D Heterogeneous Resource Engine, Multi-Core Auto-Planner & Free-Form DAG Visual Studio for Agentic Recommender Systems**
+**Performance-First Distributed RecSys & Agentic RecSys Cluster Simulator — Per-Node Physical Placement, Multi-Instance Typed DAGs, Hybrid HBM Caching, Soft Timeout Truncation & 4D Native Auto-Planner**
 
-`RecAgentSim` extends the Vidur discrete-event simulation paradigm from single-turn LLM inference to **dual-mode, multi-turn, heterogeneous agentic recommender clusters** where a shared **TP=1 Small-LLM pool (`Qwen2.5-3B / 7B`)** and a customizable multi-stage RecSys DAG concurrently serve:
-- **Latency-Critical (LC) Interactive Chat** (multi-turn tool-calling sessions with KV-cache lifecycle across tool pauses), and
-- **Best-Effort (BE) Background Feed Refresh** feeding a precomputed candidate cache with **forced traditional fallback (`ANN -> [Feature Store / Coarse Ranker] -> DLRM -> [Reranker]`)** on cache miss.
+`RecAgentSim` (`Rec-Vidur`) is an engineering-grade discrete-event simulator and visual workbench for capacity planning, bottleneck diagnosis, and latency/TCO optimization of **both**:
+1. **Pure Distributed Recommender Systems (0-LLM Mode)** — multi-branch sharded ANN recall, Feature Store, Coarse Ranker funnel, parallel heterogeneous sharded DLRM (`CTR` + `CVR` with GPU HBM / Host DRAM / Remote PS / Hybrid HBM Hot Cache), 2nd-Stage Reranker, and Custom Stages with per-node physical placement and Soft Timeout SLA protection; and
+2. **Dual-Mode Agentic Recommender Systems (LLM + RecSys Mode)** — extending the Vidur DES paradigm to heterogeneous clusters where one or more TP=1 Small-LLM pools (`Qwen2.5-3B / 7B`) and a multi-stage RecSys DAG concurrently serve Latency-Critical (LC) multi-turn chat sessions and Best-Effort (BE) background feed refresh with forced fallback on cache miss.
 
-Every latency predictor, KV-eviction/offload cost, DLRM parameter/placement grid, NCCL All-to-All communication curve, ANN Scatter-Gather tail distribution, CPU core scaling knee, and ranking utility curve is grounded in **zero-mock real hardware profiles** collected on Slurm GPU/CPU nodes (`Tesla V100S-PCIE-32GB`, `vLLM 0.8.5.post1`, `RTX 4090` NCCL All-to-All, 32-core Xeon CPU) and validated end-to-end against an isolated multi-GPU cluster with **`<8.4%` mean p99 error** and **zero magic scaling factors**.
+> **Performance-First Positioning (v3.0)**: A system performance simulator cannot and should not fabricate online recommendation accuracy (CTR/AUC/Hit@10) for arbitrary custom DAGs. By default, `RecAgentSim v3.0` runs in **Pure Performance Mode** focusing strictly on verifiable systems KPIs (Goodput, QPS, p50/p90/p99, TTFT, 18-item latency breakdown, 4D per-node resource watermarks, soft-timeout degrade rate, `$/hr`, `$/1k req`). Teams that want Utility-Cost tradeoffs can optionally attach their own offline-measured **`QualityProfileConfig`** (JSON/UI plugin).
 
 ---
 
 ## Architecture Overview
 
 ```text
-                    ┌───────────────────────────────────────────┐
-                    │   Control Plane Gateway (gRPC / HTTP)     │
-                    └──────┬─────────────────────────────┬──────┘
-             LC Sync Chat  │                             │ Feed Hot Path
-                           ▼                             ▼
-          ┌────────────────────────────────┐   ┌─────────────────────────┐
-          │  Small-LLM Pool (TP=1, vLLM)   │◄──┤  Feed Candidate Cache   │
-          │  • Qwen2.5-3B / 7B (FP16)      │BE │  (Low-Watermark Refresh)│
-          │  • KV Policy: DRAM-Offload /   │   └───────────┬─────────────┘
-          │    CDF-Lease / Semantic / LRU  │               │ Miss Fallback
-          │  • Turn-2 Early Exit (0% loss) │               │ (Dashed Red)
-          └───────┬────────────────┬───────┘               ▼
-                  │                │         ┌───────────────────────────┐
-      Optional    ▼                └────────►│  ANN / FAISS-IVF (1M CPU) │
-  ┌──────────────────────────┐               └─────────────┬─────────────┘
-  │ GR-OneRec / TIGER SID    │                             │
-  │ (4-Layer Prefix-Trie,    │                             ▼
-  │  Beam 4/8/16/32, GPU)    ├────────────────►┌─────────────────────────┐
-  └──────────────────────────┘                 │ DLRM Ranker (GPU Pool)  │
-                                               └─────────────────────────┘
+  [Agentic Dual-Mode DAG]                              [0-LLM Pure RecSys DAG (v3.0)]
+  Control Plane Gateway (gRPC / HTTP)                  Control Plane Gateway (gRPC / HTTP)
+    ├── LC Chat ──► Small-LLM Pool(s) (TP=1)             ├──► ANN Recall #1 (S=4, Soft TO) ──┐
+    │                 ├──► GR-OneRec SID (GPU)           └──► ANN Recall #2 (S=2, Soft TO) ──┤
+    │                 └──► ANN Search (CPU)                                                  ▼
+    └── Feed Hot ──► Feed Cache (DRAM)                                     Feature Store ──► Coarse Funnel
+                       └── Miss Fallback                                         ├──► DLRM CTR (HBM, S=4) ──┐
+                                                                                 └──► DLRM CVR (256G +        ├──► Reranker
+                                                                                       Hybrid HBM Cache, S=2) ┘
 ```
 
 ### Repository Layout
 | Directory | Description |
 |---|---|
-| `profiler/` | Real GPU/CPU microbenchmarks (`llm_microbench.py`, `tool_microbench.py`, `orchestrator_microbench.py`, `v2_distributed_microbench.py`) & 512×6 branching trajectory recorder (`trace_tree_recorder.py`). |
-| `data/profiles/` | Real hardware CSVs: V100S vLLM & KV lifecycle, 1M FAISS ANN, DLRM v2 864-point HBM/Host-DRAM grid, NCCL All-to-All, ANN S∈{1,2,4,8} Scatter-Gather, 2–32 Core CPU scaling, Feature Store / Coarse Ranker, and 20 Gbps NIC / PCIe contention. |
-| `data/traces/` | Offline branching trajectory lookup table (`offline_trajectories.parquet`, 512 sessions × 6 paths with per-turn token splits & Hit@10/NDCG@10). |
-| `rec_sim/core/` | Whole-session dual-mode DES & generalized DAG executor (`session_engine.py`), 4D heterogeneous resource & sharding/comm engine (`v2_resources.py`), Vidur predictors (`vidur_adapter.py`), KV policies (`kv_eviction_policy.py`), and Feed cache (`feed_cache_fallback.py`). |
-| `ground_truth/` | Real multi-GPU isolated runner (`run_mini_dual_mode.py`) for `<10%` simulator fidelity calibration. |
-| `rec_sim/planner/` | Vidur-Search multi-core CPU auto-planner (`rec_search.py`) with 3D Pareto frontier extraction. |
-| `experiments/` & `figures/` | Large-scale (16–32 GPU) MLSys/EuroSys evaluation suite (`run_phase3_experiments.py`, `plot_phase3_figures.py`) & 300-DPI PNG/PDF figures. |
-| `rec_sim/api/` & `studio_ui/` | **Rec-Vidur Visual Blueprint Studio v2.0** — FastAPI real simulation server + Light Engineering Workbench React Flow / ECharts free-form DAG studio. |
-| `slurm/` | Reproducible Slurm `.sbatch` scripts (`01`–`06c`) for Phase 1–3 & v2.0 GPU/CPU profiling, calibration, and pure-CPU multi-core search. |
+| `profiler/` | Real GPU/CPU microbenchmarks (`llm_microbench.py`, `tool_microbench.py`, `orchestrator_microbench.py`, `v2_distributed_microbench.py`) & branching trajectory recorder (`trace_tree_recorder.py`). |
+| `data/profiles/` | Zero-mock hardware CSVs: V100S vLLM & KV lifecycle, 1M FAISS ANN, DLRM 864-point HBM/Host-DRAM grid, NCCL All-to-All, ANN $S\in\{1,2,4,8\}$ Scatter-Gather, 2–32 Core CPU scaling, Feature Store / Coarse Ranker, and 20 Gbps NIC / PCIe contention. |
+| `data/traces/` | Optional built-in ML-1M offline trajectory table (`offline_trajectories.parquet`, 512×6 paths) packaged as an optional `builtin_ml1m` `QualityProfile` preset. |
+| `rec_sim/core/` | Generalized multi-instance DES (`session_engine.py`), per-node bin-packing & local OOM audit (`v3_placement.py`), 4D resource/sharding/cache/timeout models (`v2_resources.py`), dynamic-HBM LLM predictors (`vidur_adapter.py`), KV policies (`kv_eviction_policy.py`), Feed cache (`feed_cache_fallback.py`), and CSV/JSONL trace loader (`workload_generator.py`). |
+| `ground_truth/` | Isolated 3× V100S real-cluster validation runner (`run_mini_dual_mode.py`). |
+| `rec_sim/planner/` | v3.0 4D Native Multi-Core Auto-Planner (`rec_search.py`) supporting both `agentic` and `pure_recsys` modes with OOM/NIC feasibility filtering. |
+| `rec_sim/api/` & `studio_ui/` | **Rec-Vidur Visual Blueprint Studio v3.0** — Single-port FastAPI server + Light Engineering Workbench React Flow / ECharts studio. |
 
 ---
 
-## v2.0 Capabilities: 4D Heterogeneous Resources, Sharding & Free-Form DAGs
+## v3.0 Capabilities
 
-`RecAgentSim v2.0` upgrades the simulator and visual workbench from fixed-pipeline GPU-only modeling to full industrial cluster architecture modeling:
-
-1. **4D Heterogeneous Resource Model (`GPU + CPU + Host DRAM + NIC`)**:
-   - Explicitly models both **GPU Nodes** (`gpus_per_node`, `gpu_hbm_gb`, `gpu_node_cpu_cores`, `gpu_node_host_dram_gb`, `pcie_agg_bw_gbps`, `intra_node_interconnect`, `nic_gbps`) and **Pure-CPU / Large-Memory Nodes** (`num_cpu_nodes`, `cpu_node_cores`, `cpu_node_ram_gb`, `nic_gbps`) with dynamic hourly cost accounting.
-   - **Hard Physical Constraints**: Exceeding Host DRAM triggers real **Host OOM alerts**, shrinks the LLM KV-Offload pool (forcing fallback to KV recomputation), and caps Feed cache capacity; saturating host CPU cores injects real CPU queueing & memory-BW slowdown; concurrent multi-GPU PCIe transfers contend on shared host PCIe aggregate bandwidth.
-2. **Sharding ($S$) vs. Replication ($R$) & Cross-Hardware Communication**:
-   - **DLRM (`dp_replicas R × mp_shards S`)**: Parameterized by `emb_table_gb`, `emb_dim ∈ {32,64,128}`, `num_sparse_fields ∈ {26,64,128}`, `mlp_size`, `k_candidates`, and `emb_placement ∈ {gpu_hbm, host_dram, remote_ps}`. Auto-detects per-GPU HBM OOM and models cross-rank NCCL All-to-All ($\alpha + \eta(\text{payload})/\text{BW}$) scaled physically to `PCIe Gen3`, `PCIe Gen4`, `NVLink`, or cross-node NIC bandwidth.
-   - **ANN (`index_shards S × replica_groups R`)**: Models exact **Tail-at-Scale** Scatter-Gather amplification ($\max_{i=1}^S t_i$) and Top-K Merger overhead calibrated from 1M-vector FAISS sharding profiles.
-3. **Generalized Free-Form DAG Execution & Industrial RecSys Blocks**:
-   - Add, delete, configure, and wire optional blocks directly on the canvas: **Feature Store**, **Coarse Ranker** (CPU/GPU funnel $K_{\text{in}} \to K_{\text{out}}$), **Second-Stage Reranker**, **GR-OneRec SID Plugin**, and **Custom Stages** (e.g., Safety Guardrail / Business Rules) with live cycle & path validation (`POST /api/validate_dag`).
-   - Fine-grained 18-item latency breakdown decomposing **Compute**, **Queueing**, **All-to-All Comm**, **Scatter-Gather Tail**, **Inter-Node NIC**, **Emb-DRAM Lookup**, **KV Offload/Recompute**, and **Orchestrator** overhead.
-
-### Stage 1 Real Distributed Hardware Profiles (`data/profiles/`)
-| Profile CSV | Hardware & Scope | Key Measured Physical Finding |
-|---|---|---|
-| `tool_dlrm_v2_grid.csv` | V100S-32GB (864 grid points) | Spilling large embeddings from GPU HBM to Host DRAM slows lookup+H2D by up to **19.5×** (`1.58 ms → 30.83 ms`). |
-| `dlrm_alltoall_nccl.csv` | 2× RTX 4090 PCIe Gen4 (0.25–64 MB) | Captures small-message latency floor $\alpha$ and payload-dependent efficiency $\eta(\text{payload})$ for cross-hardware scaling. |
-| `ann_sharding_scatter_gather.csv` | 32-core Xeon, 1M FAISS ($S \in \{1,2,4,8\}$) | 8-shard Scatter-Gather induces up to **4.47× Tail-at-Scale** p99 amplification (`2.20 ms → 9.83 ms`). |
-| `cpu_scaling_profile.csv` | 32-core Xeon (`2..32` cores) | Exposes the exact **16-core memory-bandwidth saturation knee** on 1M FAISS IVF search. |
-| `feature_store_coarse.csv` | Xeon CPU + V100S GPU (81 configs) | Real batch feature deserialization + CPU/GPU Coarse Ranker funnel latency (`K_in ∈ {200, 1000, 5000}`). |
-| `cluster_network_bw.csv` | 20 Gbps NIC + PCIe Pinned DRAM | Real TCP payload serialization, 20 Gbps inter-node ceiling, and multi-GPU PCIe contention baselines. |
+1. **Pure Performance Mode + Optional `QualityProfileConfig` Plugin**:
+   - Default dashboard & API KPIs report pure systems metrics (`Goodput`, `p50/p90/p99`, `TTFT`, 18-item breakdown, 4D per-node watermarks, `timeout_degrade_rate`, `$/hr`, `$/1k req`, `GP/$`) with `quality_enabled=False` and `quality_score=None`.
+   - Application teams can optionally supply a JSON `QualityProfileConfig` (`branch_scores`, `node_bonuses`, `timeout_degrade_penalty`) from their own offline A/B experiments; the simulator weights those user-provided scores by simulated execution paths and timeout rates without inventing internal accuracy models.
+2. **Typed Multi-Instance DAGs & Removable LLM (0-LLM Pure RecSys Mode)**:
+   - Every executor in `session_engine.py`, `v3_placement.py`, and `server.py` dispatches by `node_type` (`kind`) rather than hardcoded singleton IDs.
+   - Add multiple heterogeneous instances of any block (`dlrm_ctr` + `dlrm_cvr`, multi-branch `ann`, multi-beam `gr_onerec`, multi-tier `small_llm_pool`), or delete `small_llm_pool` and `feed_cache` completely (`num_llm_replicas = 0`) to run a pure distributed RecSys simulator.
+3. **Production Physics & Physical-Node-First Modeling (Core Additions)**:
+   - **Physical-Node-First 4D Bin-Packing (`v3_placement.py`, Fixed Fleet vs. Auto-Provision)**: Explicit physical hosts (`gpu_node_0..N-1`, `cpu_node_0..M-1`) with `fleet_mode ∈ {"fixed_fleet", "auto_provision"}`. In `fixed_fleet` (UI default), the engine **never silently spawns machines**, enforces hard `gpus_per_node` single-replica limits & cross-node sharding (`S > gpus_per_node`), supports **`num_cpu_nodes = 0`** (colocating ANN/FeatureStore/ControlPlane/FeedCache directly onto GPU nodes' idle CPU cores & Host DRAM), exposes 4D host quotas (`cpu_cores_per_replica`, `host_dram_gb_per_replica`) on all GPU services, detects **single-node local HBM/DRAM OOM & PCIe contention**, and reports structured `resource_shortfalls`.
+   - **DLRM Industrial Hybrid HBM Hot Cache**: Supports `hbm_cache_gb` + `hbm_cache_hit_rate` for oversized `host_dram` / `remote_ps` embedding tables (TorchRec / HugeCTR pattern: e.g., 256 GB table in Host DRAM with 16 GB HBM cache hitting 90% of hot IDs, sending only 10% misses over PCIe/NIC).
+   - **Soft Timeout Truncation**: Optional `timeout_ms` and `on_timeout ∈ {"partial_degrade", "fail"}` on any recall/feature/ranker/custom stage (including shard-level ANN truncation) to cap long-tail stragglers while accurately occupying server slots for real service work.
+   - **Dynamic LLM HBM Linkage & Real Traffic Trace Replay**: `SmallLLMPredictor` dynamically scales usable KV HBM capacity from `hardware.gpu_hbm_gb` (clearly noting kernel compute latency remains V100S-32GB calibrated); `workload_generator.py` imports real production traffic traces in **CSV or JSONL** (`timestamp_s`, `req_type`, optional `k_candidates`, `prompt_tokens`, `decode_tokens`) plus built-in sample traces (`GET /api/sample_trace`).
+4. **First-Class Capacity Probing & Bottleneck-Driven Right-Sizing (`capacity_planner.py`)**:
+   - **Find Max Capacity (`POST /api/capacity_probe`)**: Fast proportional load bracketing + binary refinement (~3–8s) on ANY user DAG & physical fleet, returning `max_sustainable_qps`, a 6–8 point `load_curve` (Offered QPS vs. p99 Latency & Goodput with SLA inflection marker), and **Top-3 ranked bottlenecks** (exact component, physical host, 4D dimension, utilization%, and latency share%).
+   - **Right-Size Current DAG (`POST /api/right_size`)**: Bottleneck-driven iterative sizing directly on the user's arbitrary custom DAG for a target QPS & SLA redline, scaling bottleneck components and adding whole GPU/CPU nodes per `gpus_per_node` to output a **Resource BOM Diff** (node-level + component-level deltas, before/after p99 & `$/hr`, and 1-click Apply to Canvas), alongside the 4D Grid Auto-Planner (`POST /api/auto_plan`).
 
 ---
 
-## Key Quantitative Results (Phases 1–3)
+## Calibration Fidelity & Full Error Disclosure (Phase 2 — Job `231636`)
 
-### 1. Hardware Calibration Fidelity (Phase 2 — Isolated 3× V100S Ground Truth, Job `231636`)
-All 6 scenarios (`GR OFF/ON × Low/Med/High`, exact `step_chunk=1`, zero magic scaling constants):
+All 6 scenarios below were measured end-to-end against an isolated **3× Tesla V100S-PCIE-32GB** cluster running `vLLM 0.8.5.post1` (`Qwen2.5-3B-Instruct`), 1M-vector FAISS ANN, DLRM, and GR-OneRec (`step_chunk=1`, zero magic scaling factors; raw archive in `data/calibration_archive/job231636_fidelity_final.json`).
 
-| Metric | 6-Scenario Aggregate Mean Error | Calibration Target |
-|---|---:|---:|
-| LC TTFT p50 | **5.30%** | < 10% |
-| LC E2E p50 | **6.96%** | < 10% |
-| LC E2E p99 | **8.40%** | < 10% |
-| Low / Med Goodput | **5.22%** | < 10% |
-| Feed Cache Hit Rate | **0.41 pp** | < 5 pp |
-| GR-OneRec SID Service Latency | **1.1% – 2.0%** | < 10% |
+### Complete 6-Scenario Validation Breakdown (Sim vs. Real Ground Truth)
 
-*(Bonus systems finding archived in `data/calibration_archive/job231624_colocated_gil_case.json`: colocating Python GR-SID prefix-trie search and DLRM in the same GPU process causes GIL contention that explodes Feed fallback p99 to `17.8s`; process/GPU isolation drops it back to `<10 ms`.)*
+| Scenario (LC / Feed QPS) | LC E2E p50 (Sim / Real / Err) | LC E2E p99 (Sim / Real / Err) | LC TTFT p50 Err | LC TTFT p99 (Sim / Real) | Goodput Rel Err (SLO% Sim / Real / Diff) | Feed p99 (Sim / Real) | Feed Hit Diff | GR-SID Mean (Sim / Real) | DLRM Mean (Sim / Real) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `gr_off_low` (0.85 / 5.0) | 1844 / 1798 ms (**2.54%**) | 4501 / 4184 ms (**7.59%**) | **7.43%** | 113 / 109 ms | **0.00%** (100.0% / 100.0%, 0.00pp) | 4.68 / 5.47 ms | 0.00 pp | — | 1.88 / 2.52 ms |
+| `gr_off_med` (1.30 / 11.0) | 5995 / 5456 ms (**9.89%**) | 15029 / 13571 ms (**10.75%**) | **2.91%** | 1204 / 948 ms | **9.36%** (54.2% / 59.7%, 5.55pp) | 5.09 / 5.96 ms | 0.82 pp | — | 1.94 / 2.50 ms |
+| `gr_off_high` (1.70 / 16.0) | 11618 / 10786 ms (**7.71%**) | 25293 / 23000 ms (**9.98%**) | **8.18%** | 4771 / 4067 ms | **28.09%** (15.0% / 20.9%, **5.89pp**) | 5.09 / 5.89 ms | 1.42 pp | — | 1.93 / 2.43 ms |
+| `gr_on_low` (0.85 / 5.0) | 2069 / 2145 ms (**3.54%**) | 5131 / 5510 ms (**6.88%**) | **3.86%** | 125 / 137 ms | **3.47%** (91.0% / 94.2%, 3.20pp) | 4.79 / 5.98 ms | 0.11 pp | 87.4 / 87.8 ms | 1.88 / 2.71 ms |
+| `gr_on_med` (1.30 / 11.0) | 5624 / 6022 ms (**6.61%**) | 15022 / 13823 ms (**8.68%**) | **8.01%** | 975 / 777 ms | **8.05%** (53.3% / 58.0%, 4.67pp) | 5.13 / 7.21 ms | 0.07 pp | 157.7 / 163.8 ms | 1.91 / 3.09 ms |
+| `gr_on_high` (1.70 / 16.0) | 12618 / 11321 ms (**11.46%**) | 24782 / 23261 ms (**6.54%**) | **1.41%** | 5517 / 5100 ms | **30.25%** (14.5% / 20.8%, **6.28pp**) | 5.26 / 7.33 ms | 0.06 pp | 250.8 / 306.9 ms | 1.98 / 3.08 ms |
 
-### 2. Large-Scale Paper Insights (Phase 3 — 48-Core Pure CPU, `data/results_phase3/`)
+**Key Error Observations (Full Transparency)**:
+- **Aggregate means across all 6 scenarios**: LC TTFT p50 **5.30%**, LC E2E p50 **6.96%**, LC E2E p99 **8.40%**, Low/Med Goodput **5.22%**, Feed Cache Hit Rate **0.41 pp**.
+- **High-Load Saturation Cliff (`gr_off_high`, `gr_on_high`)**: When the cluster is deep past saturation (real SLO attainment drops to ~20.8%), a small absolute SLO attainment difference of **5.89–6.28 percentage points** (`15.0% vs 20.9%` and `14.5% vs 20.8%`) amplifies into **28.09% / 30.25% relative Goodput error**. Meanwhile E2E p99 remains within `6.54%–9.98%`.
+- **Medium/High Tail & Small-Latency Floors**: Under medium-load queueing transition (`gr_off_med`, `gr_on_med`), LC TTFT p99 is overestimated by ~25%–27% (`1204 vs 948 ms`, `975 vs 777 ms`). For sub-10 ms Feed fallback and DLRM calls, simulator means are ~1–2 ms faster than real OS/Python/gRPC tail noise (`Feed p99: 5.1–5.3 ms vs 5.9–7.3 ms`; `DLRM: 1.9 ms vs 2.5–3.1 ms`), and under heavy GR queueing (`gr_on_high`), GR-SID mean is `250.8 vs 306.9 ms` (`-18.3%`).
+- *(Systems finding in `data/calibration_archive/job231624_colocated_gil_case.json`: colocating Python GR-SID prefix-trie search and DLRM in one GPU process triggers GIL contention that blows Feed fallback p99 up to `17.8s`; process/GPU isolation restores `<10 ms`.)*
+
+---
+
+## Calibration Scope & Modeling Boundaries
+
+To keep engineering expectations crystal clear, `RecAgentSim` separates its models into two explicit validation tiers:
+
+### (a) End-to-End Hardware-Calibrated Core (3× V100S Ground Truth Verified)
+- Single-node / small-cluster `Qwen2.5-3B-Instruct` & `Qwen2.5-7B-Instruct` TP=1 vLLM continuous batching (`prefill`, `decode`, `chunked step`, KV HBM eviction/recompute/async DRAM offload) on `Tesla V100S-PCIE-32GB`.
+- Dual-mode LC + BE Feed cache hit/miss & fallback dynamics, gRPC vs HTTP/1.1+JSON orchestrator overhead, single-replica 1M FAISS ANN, single-GPU DLRM, and single-GPU GR-OneRec SID (`beam ∈ {4,8,16,32}`).
+- **Validated end-to-end** against live multi-GPU execution (Job `231636` above).
+
+### (b) Component-Calibrated Distributed Extrapolation (v2.0 / v3.0)
+- **Component-calibrated on real hardware, analytically composed at cluster scale (not yet E2E multi-node calibrated)**:
+  - **DLRM 864-point grid** (`tool_dlrm_v2_grid.csv`, V100S HBM & Host DRAM), **NCCL All-to-All** (`dlrm_alltoall_nccl.csv`, 2× RTX 4090 scaled by interconnect BW), **ANN 8-shard Scatter-Gather** (`ann_sharding_scatter_gather.csv`, 32-core Xeon), **16-core CPU memory-BW knee** (`cpu_scaling_profile.csv`), **Feature Store & Coarse Ranker** (`feature_store_coarse.csv`), and **20 Gbps NIC / PCIe contention** (`cluster_network_bw.csv`).
+  - **v3.0 Analytical Production Models**: Per-Node physical bin-packing & local OOM audit, DLRM Hybrid HBM hot-ID cache hit/miss interpolation, stage/shard Soft Timeout truncation, and dynamic LLM KV HBM capacity scaling when `gpu_hbm_gb != 32` (compute kernels remain calibrated to V100S-32GB; when simulating A100/H100 HBM sizes, KV capacity scales accurately while kernel ms reflects V100S compute speeds).
+  - **Not modeled**: Cross-rack switch/ECMP microbursts, tensor-parallel (`TP > 1`) LLM collective sync, NUMA socket pinning within a single CPU host, or online recommendation accuracy prediction (delegated to optional user-supplied `QualityProfileConfig`).
+
+---
+
+## Large-Scale Paper Insights (Phase 3 — 48-Core Pure CPU, `data/results_phase3/`)
 
 | Experiment | Core Finding | Figure |
 |---|---|---|
-| **Exp 1: Dual-Mode Architectures & Flash-Sale Storm** | Under 16/32-GPU Flash-Sale bursts, `DualMode-Coordinated` (KV lease + step-level preemption + staleness-aware BE cancellation) achieves **9.06 / 19.85 QPS** Goodput (**+38% to +52%** over `SOTA-Prio`, **4.1×–6.4×** over `Static-Split`), lifting steady Feed hit rate by **+7.3 pp** (`39.9% → 47.2%`). | [Fig. 1](figures/fig1_cluster_modes_fallback_storm.png) |
-| **Exp 2: Pluggable GR-SID 3D Pareto & Early Exit** | Adding GR-OneRec SID lifts `Effective Hit@10` by **+50%–70%** over ANN-only small-LLM rewrites; combining GR-SID with **Turn-2 Explanation-Stripping Early Exit** slashes LC p99 by **-52%** with **0% ranking loss** and dominates the 3D `(Hit@10 × p99 × $/1k req)` frontier across `16` and `32` GPUs. | [Fig. 2](figures/fig2_gr_pareto_3d_and_crossover.png) |
-| **Exp 3: Qwen2.5-7B 9.69 GiB HBM Cliff** | Under 4K structured JSON agentic sessions, `LRU-Recompute` hits the `9.69 GiB` HBM cliff (`1,348` evictions, `909 ms` LC recompute, `212.8s` p99). `Semantic-Hint` cuts deep-cliff p99 by `-20.5%` (with slight mid-load trim overhead), while high-watermark **Async `DRAM-Offload`** eliminates evictions (**0 evictions**, `18.6 ms` PCIe reload — **48.7× faster**) and cuts p99 by **3.58×** (`59.5s`). | [Fig. 3](figures/fig3_kv_policy_7b_hbm_cliff.png) |
-| **Exp 4: Control-Plane Protocol & Drift Cancellation** | **(a)** `HTTP/1.1 + JSON` diverges sharply above `324 QPS`, reaching `69.7 ms` Feed p99 at `648 QPS` vs. `7.9 ms` on `gRPC + Protobuf` (**8.9× lower**). **(b)** Full-chain **Staleness-Aware BE Cancellation** cuts wasted BE tokens by **57%–64%** (`-19 to -37 pp` ratio), lifts Feed hit rate by **+1.3 to +5.6 pp**, and boosts LC Goodput by **+8% to +40%**. | [Fig. 4](figures/fig4_control_plane_and_staleness.png) |
-
----
-
-## Paper Figures Preview
+| **Exp 1: Dual-Mode Architectures & Flash-Sale Storm** | Under 16/32-GPU Flash-Sale bursts, `DualMode-Coordinated` achieves **9.06 / 19.85 QPS** Goodput (**+38% to +52%** over `SOTA-Prio`, **4.1×–6.4×** over `Static-Split`), lifting steady Feed hit rate by **+7.3 pp** (`39.9% → 47.2%`). | [Fig. 1](figures/fig1_cluster_modes_fallback_storm.png) |
+| **Exp 2: Pluggable GR-SID 3D Pareto & Early Exit** | GR-OneRec SID + **Turn-2 Explanation-Stripping Early Exit** slashes LC p99 by **-52%** and dominates the 3D frontier across `16` and `32` GPUs (using the optional ML-1M `QualityProfile`). | [Fig. 2](figures/fig2_gr_pareto_3d_and_crossover.png) |
+| **Exp 3: Qwen2.5-7B 9.69 GiB HBM Cliff** | Under 4K agentic sessions, `LRU-Recompute` hits the `9.69 GiB` HBM cliff (`1,348` evictions, `212.8s` p99); high-watermark **Async `DRAM-Offload`** eliminates evictions (**0 evictions**, `18.6 ms` reload) and cuts p99 by **3.58×** (`59.5s`). | [Fig. 3](figures/fig3_kv_policy_7b_hbm_cliff.png) |
+| **Exp 4: Control-Plane Protocol & Drift Cancellation** | `HTTP/1.1 + JSON` diverges above `324 QPS` (`69.7 ms` Feed p99 at `648 QPS` vs. `7.9 ms` on `gRPC` — **8.9× lower**); Staleness-Aware BE Cancellation cuts wasted BE tokens by **57%–64%**. | [Fig. 4](figures/fig4_control_plane_and_staleness.png) |
 
 | Fig 1: Cluster Modes & Fallback Storm | Fig 2: GR-SID 3D Pareto & Crossover |
 |---|---|
@@ -115,13 +115,9 @@ All 6 scenarios (`GR OFF/ON × Low/Med/High`, exact `step_chunk=1`, zero magic s
 
 ---
 
-## Quickstart: Rec-Vidur Visual Blueprint Studio (Single-Port Deployment)
+## Quickstart: Rec-Vidur Visual Blueprint Studio v3.0 (Single-Port)
 
-The Studio UI is served directly by FastAPI on a **single port** (no separate frontend web server needed in production), 100% backed by the calibrated Python DES engine (`rec_sim/core/session_engine.py`) and multi-core Auto-Planner (`rec_sim/planner/rec_search.py`).
-
-### 1. First-Time Frontend Build After Cloning (Node.js ≥ 20)
-> `studio_ui/dist/` is excluded from git (`.gitignore`), while `studio_ui/package-lock.json` is version-controlled for deterministic installs. Build the static SPA bundle once before launching FastAPI:
-
+### 1. Build Frontend Once After Cloning (Node.js ≥ 20)
 ```bash
 cd studio_ui
 npm ci
@@ -130,42 +126,33 @@ cd ..
 ```
 
 ### 2. Launch Single-Port Studio Server (Pure CPU, 0 GPUs Required)
-Bind to `127.0.0.1` on shared clusters so the UI is accessible strictly over your SSH tunnel:
-
 ```bash
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" \
   .venv/bin/python -m uvicorn rec_sim.api.server:app --host 127.0.0.1 --port 8000
 ```
 
-> **Tip for shared Slurm clusters**: Interactive `/api/simulate` runs cleanly on a lightweight CPU session, while heavy multi-core `/api/auto_plan` searches are best run inside a dedicated CPU `srun` allocation (e.g., `srun --cpus-per-task=8 --mem=16G --pty bash`).
-
-### 3. Access from Your Laptop via SSH Port Forwarding (Slurm / Remote Cluster)
+### 3. Access via SSH Tunnel (Remote / Slurm)
 ```bash
 ssh -N -L 8000:127.0.0.1:8000 <user>@<cluster-login-host>
 ```
-Then open **http://localhost:8000** in your browser!
+Open **http://localhost:8000** (OpenAPI docs at `http://localhost:8000/docs`).
 
-- **Light Engineering Workbench UI**: Clean, high-density light-mode architecture canvas (tabular monospace KPIs, publication-grade ECharts breakdown charts with By-Stage & Compute/Comm/Tail views, and 4D GPU/CPU/DRAM/NIC resource watermark gauges).
-- **6 Built-in Presets (4 Paper + 2 v2.0 Industrial)**:
-  1. *16-GPU Optimal GR + Turn-2 Early-Exit* (Exp 2 sweet spot)
-  2. *16-GPU Flash-Sale Storm: DualMode vs Naive* (Exp 1 fallback cascade)
-  3. *Qwen2.5-7B HBM Cliff: DRAM-Offload vs LRU* (Exp 3 — **6.2× Goodput rescue, 0 evictions**)
-  4. *Calibrated V100S Mini-Cluster* (Phase 2 `<8.4%` GT baseline)
-  5. *v2: 32-GPU Sharded DLRM (200GB Emb, R=2×S=8) + Coarse Funnel + Guardrail*
-  6. *v2: Host-DRAM OOM & 8-Shard ANN Tail-at-Scale Stress Test*
-- **Free-Form Editable DAG & Cluster HW Drawer**: Click **Cluster HW** to customize GPU/CPU node counts, HBM, Host DRAM, PCIe/NVLink interconnect, and NIC speed; add/delete/wire blocks from the left palette; inspect deep per-component parameters on the right; switch between **Fast 15s** (interactive demo) and **Std 30s / Full 60s** horizons.
-- **A/B Compare & Auto-Planner**: Run side-by-side baseline deltas or search optimal `N_llm : N_gr : N_dlrm` GPU allocations and apply the winning topology directly onto the canvas.
-- **OpenAPI Docs**: Interactive REST API explorer at `http://localhost:8000/docs`.
+- **7 Built-in Presets (4 Paper + 2 v2.0 + 1 v3.0 Pure RecSys)**:
+  1. *16-GPU Optimal GR + Turn-2 Early-Exit* (Exp 2, optional ML-1M profile)
+  2. *16-GPU Flash-Sale Storm: DualMode vs Naive* (Exp 1)
+  3. *Qwen2.5-7B HBM Cliff: DRAM-Offload vs LRU* (Exp 3)
+  4. *Calibrated V100S Mini-Cluster* (Phase 2 GT baseline)
+  5. *v2: 32-GPU Sharded DLRM (200GB Emb, R=2×S=8) + Coarse Funnel + Guardrail* (Pure Perf)
+  6. *v2: Host-DRAM OOM & 8-Shard ANN Tail-at-Scale Stress Test* (Pure Perf)
+  7. *v3: 0-LLM Pure RecSys (2× ANN w/ Soft Timeout + Parallel CTR/CVR DLRM w/ Hybrid HBM Cache)* (Pure Perf)
+- **Workbench Controls**: Multi-instance `+ Add` palette on the left, collapsible **Real Traffic Trace (CSV/JSONL)** & **Optional Quality Profile**, per-instance **4D Host Quotas**, **Hybrid HBM Cache**, **Target Pool (`cpu_pool` / `gpu_pool` / `auto`) + Physical Host Pinning**, and **Soft Timeout** on the right, **Fixed Fleet & Per-Node 4D Packing (`GPU/CPU/RAM/NIC`)** drawer at the top, **`Find Max Capacity`** probe + **`Capacity & Bottlenecks`** curve/Top-3 panel at the bottom, and **`Right-Size Current DAG` (Resource BOM Diff)** + **4D Grid Planner** modal.
 
 ---
 
-## Running Tests & Reproducing Experiments
+## Running Tests
 
 ```bash
-# Run all unit, planner, and FastAPI studio tests (pure CPU)
+# Run all legacy regression (32) + v3.0 architecture tests (pure CPU)
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" \
   .venv/bin/pytest -v tests/
-
-# Reproduce all 4 Phase 3 paper experiments on a multi-core CPU Slurm node
-sbatch slurm/05_run_search_cpu.sbatch
 ```

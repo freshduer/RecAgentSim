@@ -46,6 +46,10 @@ DRAM_GB_HOURLY_USD: float = 0.004
 class ClusterHardwareConfig:
     """Explicit 4D heterogeneous hardware configuration (GPU + CPU + Host DRAM + NIC)."""
 
+    # Fleet Capacity Mode ("fixed_fleet" enforces exact node counts; "auto_provision" scales GPU nodes dynamically)
+    fleet_mode: str = "auto_provision"      # "fixed_fleet" | "auto_provision"
+    num_gpu_nodes: Optional[int] = None     # Explicit GPU node count (>= 0) when fixed_fleet
+
     # GPU Node Specification
     gpu_type: str = "V100S-32GB"
     gpus_per_node: int = 4
@@ -56,7 +60,7 @@ class ClusterHardwareConfig:
     intra_node_interconnect: str = "pcie_gen3"  # "pcie_gen3" | "pcie_gen4" | "nvlink"
     gpu_node_nic_gbps: float = 20.0         # Cluster measured default: 20.0 Gbps
 
-    # Pure CPU / Large-Memory Node Specification
+    # Pure CPU / Large-Memory Node Specification (0 allowed -> CPU services colocate on GPU nodes!)
     num_cpu_nodes: int = 2
     cpu_node_cores: int = 64
     cpu_node_ram_gb: float = 256.0
@@ -70,12 +74,19 @@ class ClusterHardwareConfig:
         return 1.0
 
     def effective_inter_node_nic_gbps(self) -> float:
+        if self.num_cpu_nodes <= 0:
+            return max(1.0, float(self.gpu_node_nic_gbps))
         return max(1.0, min(self.gpu_node_nic_gbps, self.cpu_node_nic_gbps))
 
-    def compute_cluster_footprint(self, total_gpus: int) -> Dict[str, Any]:
+    def compute_cluster_footprint(self, total_gpus: int, min_gpu_nodes: int = 0) -> Dict[str, Any]:
         gpn = max(1, int(self.gpus_per_node))
-        n_gpu_nodes = max(1, math.ceil(max(total_gpus, 1) / gpn))
-        n_cpu_nodes = max(1, int(self.num_cpu_nodes))
+        if self.fleet_mode == "fixed_fleet" and self.num_gpu_nodes is not None:
+            n_gpu_nodes = max(0, int(self.num_gpu_nodes))
+        elif total_gpus <= 0 and min_gpu_nodes <= 0:
+            n_gpu_nodes = 0
+        else:
+            n_gpu_nodes = max(int(min_gpu_nodes), math.ceil(max(total_gpus, 1) / gpn))
+        n_cpu_nodes = max(0, int(self.num_cpu_nodes))
 
         gpu_unit_usd = GPU_BASE_HOURLY_USD.get(self.gpu_type, 2.48)
         gpu_node_unit_usd = (
@@ -83,12 +94,22 @@ class ClusterHardwareConfig:
             + self.gpu_node_cpu_cores * CPU_CORE_HOURLY_USD
             + self.gpu_node_host_dram_gb * DRAM_GB_HOURLY_USD
         ) * self.nic_multiplier(self.gpu_node_nic_gbps)
-        # Bill provisioned GPUs plus proportional/whole GPU node host resources
-        gpu_pool_hourly = (
-            total_gpus * gpu_unit_usd
-            + n_gpu_nodes
-            * (self.gpu_node_cpu_cores * CPU_CORE_HOURLY_USD + self.gpu_node_host_dram_gb * DRAM_GB_HOURLY_USD)
-        ) * self.nic_multiplier(self.gpu_node_nic_gbps)
+        if self.fleet_mode == "fixed_fleet" and self.num_gpu_nodes is not None:
+            # Fixed fleet bills the actual provisioned physical GPU machines
+            gpu_pool_hourly = n_gpu_nodes * gpu_node_unit_usd
+            provisioned_gpus = n_gpu_nodes * gpn
+        else:
+            provisioned_gpus = n_gpu_nodes * gpn
+            gpu_pool_hourly = (
+                (
+                    total_gpus * gpu_unit_usd
+                    + n_gpu_nodes
+                    * (self.gpu_node_cpu_cores * CPU_CORE_HOURLY_USD + self.gpu_node_host_dram_gb * DRAM_GB_HOURLY_USD)
+                )
+                * self.nic_multiplier(self.gpu_node_nic_gbps)
+                if n_gpu_nodes > 0
+                else 0.0
+            )
 
         cpu_pool_hourly = (
             n_cpu_nodes
@@ -97,10 +118,12 @@ class ClusterHardwareConfig:
         )
 
         return {
+            "fleet_mode": self.fleet_mode,
             "num_gpu_nodes": n_gpu_nodes,
             "num_cpu_nodes": n_cpu_nodes,
             "total_nodes": n_gpu_nodes + n_cpu_nodes,
             "total_gpus": int(total_gpus),
+            "provisioned_gpus": int(provisioned_gpus),
             "gpu_node_total_cpus": n_gpu_nodes * int(self.gpu_node_cpu_cores),
             "cpu_node_total_cpus": n_cpu_nodes * int(self.cpu_node_cores),
             "total_cpu_cores": n_gpu_nodes * int(self.gpu_node_cpu_cores) + n_cpu_nodes * int(self.cpu_node_cores),
@@ -116,7 +139,61 @@ class ClusterHardwareConfig:
         }
 
 
-# ── Component v2 Specifications ───────────────────────────────────────────────
+# ── v3.0 Optional User-Supplied Quality Profile (Pure Performance by Default) ─
+@dataclass
+class QualityProfileConfig:
+    """Optional offline-measured quality lookup plugin (decoupled from core DES physics).
+
+    By default (`enabled=False, mode='none'`), RecAgentSim runs in Pure Performance Mode
+    and never fabricates recommendation accuracy numbers. Users may optionally supply
+    their own offline-evaluated branch/node quality scores (`mode='custom'`) or enable
+    the built-in ML-1M reference lookup (`mode='builtin_ml1m'`) for legacy paper presets.
+    """
+
+    enabled: bool = False
+    mode: str = "none"  # "none" | "builtin_ml1m" | "custom"
+    metric_name: str = "Quality"
+    branch_scores: Dict[str, float] = field(default_factory=dict)
+    node_bonuses: Dict[str, float] = field(default_factory=dict)
+    timeout_degrade_penalty: float = 0.05
+
+
+# ── Component v2 / v3 Specifications ──────────────────────────────────────────
+@dataclass
+class SmallLLMInstanceSpec:
+    instance_id: str = "small_llm_pool"
+    label: str = "Small-LLM Pool (TP=1)"
+    model_name: str = "Qwen2.5-3B-Instruct"
+    num_replicas: int = 1
+    gpus_per_replica: int = 1
+    cpu_cores_per_replica: int = 2
+    host_dram_gb_per_replica: float = 0.0   # Optional explicit base host DRAM per replica (in addition to KV offload)
+    kv_policy: str = "dram_offload"
+    dram_offload_gb_per_replica: float = 64.0
+    max_num_seqs: int = 32
+    early_exit_turn_cap: Optional[int] = None
+    enable_prefix_caching: bool = False
+    traffic_weight: float = 1.0
+    node_group: str = "gpu_pool"
+    physical_node_id: Optional[str] = None
+
+
+@dataclass
+class GRInstanceSpec:
+    instance_id: str = "gr_onerec"
+    label: str = "GR-OneRec SID Plugin"
+    enabled: bool = True
+    num_replicas: int = 1
+    gpus_per_replica: int = 1
+    cpu_cores_per_replica: int = 4
+    host_dram_gb_per_replica: float = 0.0   # Optional explicit host DRAM per replica (Python trie/table)
+    beam_width: int = 16
+    node_group: str = "gpu_pool"
+    physical_node_id: Optional[str] = None
+    timeout_ms: Optional[float] = None
+    on_timeout: str = "partial_degrade"
+
+
 @dataclass
 class DLRMV2Spec:
     dp_replicas: int = 2
@@ -127,9 +204,17 @@ class DLRMV2Spec:
     mlp_size: str = "med"              # "small" | "med" | "large"
     k_candidates: int = 100
     emb_placement: str = "gpu_hbm"     # "gpu_hbm" | "host_dram" | "remote_ps"
+    hbm_cache_gb: float = 0.0          # Industrial HBM hot-embedding cache per GPU (for host_dram / remote_ps)
+    hbm_cache_hit_rate: float = 0.0    # Expected hot-ID cache hit ratio in [0.0, 0.99]
     max_batch_size: int = 32
     cpu_cores_per_replica: int = 4     # Host CPU threads for embedding gather / marshalling
+    host_dram_gb_per_replica: float = 0.0  # Optional extra host DRAM per replica (process/batch buffers)
     node_group: str = "gpu_pool"
+    physical_node_id: Optional[str] = None
+    timeout_ms: Optional[float] = None
+    on_timeout: str = "partial_degrade"
+    instance_id: str = "dlrm_ranker"
+    label: str = "DLRM Ranker Pool"
 
     @property
     def total_gpus(self) -> int:
@@ -148,6 +233,11 @@ class ANNV2Spec:
     ram_gb_per_replica_group: float = 4.0
     catalog_million: float = 1.0
     node_group: str = "cpu_pool"
+    physical_node_id: Optional[str] = None
+    timeout_ms: Optional[float] = None
+    on_timeout: str = "partial_degrade"
+    instance_id: str = "ann_search"
+    label: str = "ANN / FAISS-IVF"
 
     @property
     def total_cpu_cores(self) -> int:
@@ -166,6 +256,11 @@ class FeatureStoreSpec:
     bytes_per_item: int = 1024
     k_candidates: int = 100
     node_group: str = "cpu_pool"
+    physical_node_id: Optional[str] = None
+    timeout_ms: Optional[float] = None
+    on_timeout: str = "partial_degrade"
+    instance_id: str = "feature_store"
+    label: str = "Feature Store"
 
 
 @dataclass
@@ -179,6 +274,11 @@ class CoarseRankerSpec:
     k_out: int = 100
     emb_dim: int = 64
     node_group: str = "cpu_pool"
+    physical_node_id: Optional[str] = None
+    timeout_ms: Optional[float] = None
+    on_timeout: str = "partial_degrade"
+    instance_id: str = "coarse_ranker"
+    label: str = "Coarse Ranker Funnel"
 
 
 @dataclass
@@ -191,6 +291,11 @@ class SecondStageRerankerSpec:
     k_in: int = 50
     mlp_size: str = "large"
     node_group: str = "gpu_pool"
+    physical_node_id: Optional[str] = None
+    timeout_ms: Optional[float] = None
+    on_timeout: str = "partial_degrade"
+    instance_id: str = "second_stage_reranker"
+    label: str = "2nd-Stage Reranker"
 
 
 @dataclass
@@ -203,6 +308,9 @@ class CustomStageSpec:
     ram_gb: float = 4.0
     payload_kb: float = 32.0
     node_group: str = "cpu_pool"
+    physical_node_id: Optional[str] = None
+    timeout_ms: Optional[float] = None
+    on_timeout: str = "partial_degrade"
 
 
 @dataclass
@@ -212,6 +320,9 @@ class DAGNodeSpec:
     label: str = ""
     enabled: bool = True
     node_group: str = "cpu_pool"
+    physical_node_id: Optional[str] = None
+    timeout_ms: Optional[float] = None
+    on_timeout: str = "partial_degrade"
     params: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -228,18 +339,24 @@ class DAGValidationResult:
     valid: bool
     errors: List[str]
     warnings: List[str]
-    lc_tool_stages: List[List[str]]    # Topologically ordered parallel stages after small_llm_pool
+    lc_tool_stages: List[List[str]]    # Topologically ordered parallel stages after small_llm_pool(s)
     fallback_stages: List[List[str]]   # Ordered stages for feed miss fallback
+    is_pure_recsys: bool = False       # True when 0 enabled small_llm_pool nodes exist
+    llm_stages: List[List[str]] = field(default_factory=list)
+    pure_recsys_stages: List[List[str]] = field(default_factory=list)
 
 
 def validate_and_compile_dag(
     nodes: Sequence[DAGNodeSpec],
     edges: Sequence[DAGEdgeSpec],
 ) -> DAGValidationResult:
-    """Validate user-editable DAG topology and compile synchronous execution stages.
+    """Validate user-editable typed multi-instance DAG topology and compile execution stages.
 
-    Allows `be_refresh` back-edges (feed_cache -> small_llm_pool) while rejecting
-    cycles inside synchronous `lc_main` or `feed_fallback` subgraphs.
+    Supports:
+      - Agentic Dual-Mode topologies (1 or more `small_llm_pool` nodes + arbitrary typed tool DAG)
+      - Pure RecSys Mode (0 `small_llm_pool` nodes: requests flow directly from `control_plane`
+        into multi-path recall -> feature store -> coarse -> parallel DLRMs -> reranker -> custom)
+      - `be_refresh` back-edges (feed_cache -> small_llm_pool) while rejecting synchronous cycles.
     """
     errors: List[str] = []
     warnings: List[str] = []
@@ -247,10 +364,13 @@ def validate_and_compile_dag(
     enabled_nodes: Dict[str, DAGNodeSpec] = {n.id: n for n in nodes if n.enabled}
     all_nodes: Dict[str, DAGNodeSpec] = {n.id: n for n in nodes}
 
-    if "control_plane" not in enabled_nodes:
+    if "control_plane" not in enabled_nodes and not any(n.kind == "control_plane" for n in enabled_nodes.values()):
         errors.append("Missing required anchor node: 'control_plane'.")
-    if "small_llm_pool" not in enabled_nodes:
-        errors.append("Missing required anchor node: 'small_llm_pool'.")
+
+    cp_ids = [n.id for n in enabled_nodes.values() if n.kind == "control_plane"]
+    llm_ids = [n.id for n in enabled_nodes.values() if n.kind == "small_llm_pool"]
+    feed_cache_ids = [n.id for n in enabled_nodes.values() if n.kind == "feed_cache"]
+    is_pure_recsys = len(llm_ids) == 0
 
     # Validate edge endpoints
     valid_edges: List[DAGEdgeSpec] = []
@@ -264,7 +384,7 @@ def validate_and_compile_dag(
         if e.source in enabled_nodes and e.target in enabled_nodes:
             valid_edges.append(e)
 
-    # Check synchronous LC DAG acyclicity via Kahn's algorithm on `lc_main` edges
+    # Global acyclicity check on synchronous `lc_main` edges
     lc_edges = [e for e in valid_edges if e.edge_kind == "lc_main"]
     adj: Dict[str, List[str]] = {nid: [] for nid in enabled_nodes}
     indeg: Dict[str, int] = {nid: 0 for nid in enabled_nodes}
@@ -272,43 +392,6 @@ def validate_and_compile_dag(
         adj[e.source].append(e.target)
         indeg[e.target] += 1
 
-    # Reachable from small_llm_pool in lc_main
-    reachable: Set[str] = set()
-    if "small_llm_pool" in enabled_nodes:
-        q = deque(["small_llm_pool"])
-        while q:
-            u = q.popleft()
-            for v in adj.get(u, []):
-                if v not in reachable:
-                    reachable.add(v)
-                    q.append(v)
-
-    # Kahn topological layering restricted to reachable downstream tool nodes
-    sub_indeg: Dict[str, int] = {nid: 0 for nid in reachable}
-    sub_adj: Dict[str, List[str]] = {nid: [] for nid in reachable}
-    for e in lc_edges:
-        if e.source in reachable and e.target in reachable:
-            sub_adj[e.source].append(e.target)
-            sub_indeg[e.target] += 1
-
-    lc_stages: List[List[str]] = []
-    cur_layer = sorted([nid for nid, d in sub_indeg.items() if d == 0])
-    visited_cnt = 0
-    while cur_layer:
-        lc_stages.append(cur_layer)
-        visited_cnt += len(cur_layer)
-        next_layer: List[str] = []
-        for u in cur_layer:
-            for v in sub_adj[u]:
-                sub_indeg[v] -= 1
-                if sub_indeg[v] == 0:
-                    next_layer.append(v)
-        cur_layer = sorted(next_layer)
-
-    if visited_cnt < len(reachable):
-        errors.append("Cycle detected in synchronous LC execution path (lc_main edges must form a DAG).")
-
-    # Also check global acyclicity on lc_main
     g_indeg = dict(indeg)
     gq = deque([nid for nid, d in g_indeg.items() if d == 0])
     g_vis = 0
@@ -320,32 +403,101 @@ def validate_and_compile_dag(
             if g_indeg[v] == 0:
                 gq.append(v)
     if g_vis < len(enabled_nodes):
-        errors.append("Cycle detected in synchronous LC graph (back-edges must use edge_kind='be_refresh').")
+        errors.append("Cycle detected in synchronous execution graph (back-edges must use edge_kind='be_refresh').")
 
-    # Compile fallback subgraph starting from feed_cache using `feed_fallback` + downstream `lc_main`
-    fb_edges = [e for e in valid_edges if e.edge_kind == "feed_fallback"]
-    fb_start: List[str] = [e.target for e in fb_edges if e.source == "feed_cache"]
-    fb_stages: List[List[str]] = []
-    if fb_start:
-        fb_seen: Set[str] = set(fb_start)
-        fb_stages.append(sorted(fb_start))
-        frontier = list(fb_start)
-        # Walk downstream lc_main / feed_fallback edges cleanly (bounded depth)
-        for _ in range(len(enabled_nodes)):
+    def _kahn_layers(subset: Set[str], edge_list: Sequence[DAGEdgeSpec]) -> Tuple[List[List[str]], bool]:
+        sub_indeg: Dict[str, int] = {nid: 0 for nid in subset}
+        sub_adj: Dict[str, List[str]] = {nid: [] for nid in subset}
+        for e in edge_list:
+            if e.source in subset and e.target in subset:
+                sub_adj[e.source].append(e.target)
+                sub_indeg[e.target] += 1
+        layers: List[List[str]] = []
+        cur = sorted([nid for nid, d in sub_indeg.items() if d == 0])
+        vis = 0
+        while cur:
+            layers.append(cur)
+            vis += len(cur)
             nxt: List[str] = []
-            for u in frontier:
-                for e in valid_edges:
-                    if e.source == u and e.edge_kind in ("feed_fallback", "lc_main") and e.target not in fb_seen:
-                        if e.target not in ("control_plane", "small_llm_pool", "feed_cache", "gr_onerec"):
-                            fb_seen.add(e.target)
-                            nxt.append(e.target)
-            if not nxt:
-                break
-            fb_stages.append(sorted(nxt))
-            frontier = nxt
+            for u in cur:
+                for v in sub_adj[u]:
+                    sub_indeg[v] -= 1
+                    if sub_indeg[v] == 0:
+                        nxt.append(v)
+            cur = sorted(nxt)
+        return layers, (vis == len(subset))
+
+    # 1) Compile LLM stages (if any LLM nodes exist)
+    llm_set = set(llm_ids)
+    llm_stages, _ = _kahn_layers(llm_set, lc_edges)
+
+    # 2) Compile synchronous tool stages downstream of LLM node(s)
+    lc_reachable: Set[str] = set()
+    if llm_ids:
+        q = deque(llm_ids)
+        while q:
+            u = q.popleft()
+            for v in adj.get(u, []):
+                if v not in lc_reachable and v not in llm_set:
+                    if enabled_nodes[v].kind not in ("control_plane", "feed_cache"):
+                        lc_reachable.add(v)
+                        q.append(v)
+    lc_stages, lc_acyclic = _kahn_layers(lc_reachable, lc_edges)
+    if not lc_acyclic and not any("Cycle" in err for err in errors):
+        errors.append("Cycle detected in synchronous LC execution path (lc_main edges must form a DAG).")
+
+    # 3) Compile Pure RecSys stages directly reachable from control_plane (when 0 LLMs or direct RecSys path)
+    sync_recsys_edges = [e for e in valid_edges if e.edge_kind in ("lc_main", "feed_fallback")]
+    pr_adj: Dict[str, List[str]] = {nid: [] for nid in enabled_nodes}
+    for e in sync_recsys_edges:
+        pr_adj[e.source].append(e.target)
+    pr_reachable: Set[str] = set()
+    if cp_ids:
+        q = deque(cp_ids)
+        visited_pr: Set[str] = set(cp_ids)
+        while q:
+            u = q.popleft()
+            for v in pr_adj.get(u, []):
+                if v not in visited_pr:
+                    visited_pr.add(v)
+                    v_kind = enabled_nodes[v].kind
+                    if v_kind not in ("control_plane", "small_llm_pool", "feed_cache"):
+                        pr_reachable.add(v)
+                        q.append(v)
+                    elif v_kind == "feed_cache":
+                        # Also traverse beyond feed_cache if user wired control_plane -> feed_cache -> tools
+                        q.append(v)
+    pure_recsys_stages, _ = _kahn_layers(pr_reachable, sync_recsys_edges)
+
+    if is_pure_recsys and not pure_recsys_stages and not errors:
+        # Check if feed_hot -> feed_cache -> fallback exists
+        fb_check = [e for e in valid_edges if e.source in feed_cache_ids and e.edge_kind in ("feed_fallback", "lc_main")]
+        if not fb_check:
+            errors.append("Pure RecSys topology (0 LLM nodes) has no connected downstream recommendation stages from control_plane.")
+
+    # 4) Compile fallback subgraph starting from feed_cache(s) using `feed_fallback` + downstream `lc_main`
+    fb_edges = [e for e in valid_edges if e.edge_kind == "feed_fallback"]
+    fb_start: List[str] = [e.target for e in fb_edges if e.source in feed_cache_ids]
+    fb_reachable: Set[str] = set()
+    if fb_start:
+        q = deque(fb_start)
+        while q:
+            u = q.popleft()
+            if u in fb_reachable:
+                continue
+            u_kind = enabled_nodes[u].kind
+            if u_kind in ("control_plane", "small_llm_pool", "feed_cache"):
+                continue
+            fb_reachable.add(u)
+            for e in valid_edges:
+                if e.source == u and e.edge_kind in ("feed_fallback", "lc_main"):
+                    if enabled_nodes[e.target].kind not in ("control_plane", "small_llm_pool", "feed_cache", "gr_onerec"):
+                        if e.target not in fb_reachable:
+                            q.append(e.target)
+    fb_stages, _ = _kahn_layers(fb_reachable, sync_recsys_edges)
 
     # Detect disconnected/orphan enabled nodes
-    connected: Set[str] = {"control_plane", "small_llm_pool", "feed_cache"} | reachable
+    connected: Set[str] = set(cp_ids) | llm_set | set(feed_cache_ids) | lc_reachable | pr_reachable | fb_reachable
     for e in valid_edges:
         connected.add(e.source)
         connected.add(e.target)
@@ -359,6 +511,9 @@ def validate_and_compile_dag(
         warnings=warnings,
         lc_tool_stages=lc_stages,
         fallback_stages=fb_stages,
+        is_pure_recsys=is_pure_recsys,
+        llm_stages=llm_stages,
+        pure_recsys_stages=pure_recsys_stages,
     )
 
 
@@ -488,7 +643,47 @@ class V2HardwareModels:
             return float(self._ann_cpu_throughput_mult[0]) * (c / float(self._cpu_cores_grid[0]))
         return float(np.interp(c, self._cpu_cores_grid, self._ann_cpu_throughput_mult))
 
-    # ── DLRM V2 Parameterized Lookup (HBM / Host DRAM / Remote PS) ───────────
+    def _lookup_dlrm_grid(
+        self,
+        lookup_pl: str,
+        mlp_key: str,
+        emb_dim: int,
+        num_sparse_fields: int,
+        k_eff: int,
+        bs: int,
+    ) -> Tuple[float, float, float]:
+        memo_key = (lookup_pl, mlp_key, int(emb_dim), int(num_sparse_fields), k_eff, bs)
+        cached = self._dlrm_base_memo.get(memo_key)
+        if cached is not None:
+            return cached
+
+        arr = self._dlrm_arrays.get((lookup_pl, mlp_key))
+        if arr is None:
+            arr = self._dlrm_arrays[("gpu_hbm", "med")]
+
+        d2 = (
+            (arr["log2_dims"] - math.log2(max(emb_dim, 8))) ** 2 * 2.0
+            + (arr["log2_fields"] - math.log2(max(num_sparse_fields, 4))) ** 2 * 2.0
+            + (arr["log2_ks"] - math.log2(max(k_eff, 8))) ** 2 * 1.5
+            + (arr["log2_bss"] - math.log2(bs)) ** 2 * 1.5
+        )
+        idx = np.argsort(d2)[:4]
+        w = 1.0 / (d2[idx] + 1e-6)
+        w /= w.sum()
+
+        work_ratio = (bs * k_eff * num_sparse_fields * emb_dim) / max(
+            float(np.dot(w, arr["work_prod"][idx])), 1.0
+        )
+        scale = max(0.25, min(4.0, work_ratio)) if float(d2[idx[0]]) > 0.01 else 1.0
+
+        emb_ms = float(np.dot(w, arr["emb_ms"][idx])) * scale
+        h2d_ms = float(np.dot(w, arr["h2d_ms"][idx])) * scale
+        mlp_ms = float(np.dot(w, arr["mlp_ms"][idx])) * scale
+        if len(self._dlrm_base_memo) < 4096:
+            self._dlrm_base_memo[memo_key] = (emb_ms, h2d_ms, mlp_ms)
+        return emb_ms, h2d_ms, mlp_ms
+
+    # ── DLRM V2/V3 Parameterized Lookup (HBM / Host DRAM / Remote PS + Hybrid HBM Cache) ─
     def predict_dlrm_v2_components_ms(
         self,
         spec: DLRMV2Spec,
@@ -500,46 +695,37 @@ class V2HardwareModels:
         cpu_speed_factor: float = 1.0,
     ) -> Dict[str, float]:
         """Return decomposed `(emb_lookup_ms, h2d_transfer_ms, nic_transfer_ms, mlp_compute_ms)`
-        strictly from measured `tool_dlrm_v2_grid.csv` + `feature_store_coarse.csv` + NIC physics."""
+        strictly from measured `tool_dlrm_v2_grid.csv` + `feature_store_coarse.csv` + NIC physics.
+
+        When `effective_placement in ('host_dram', 'remote_ps')` and `spec.hbm_cache_gb > 0`
+        with `spec.hbm_cache_hit_rate > 0`, models industrial TorchRec/HugeCTR hybrid HBM hot cache:
+        hot hits execute at measured HBM speed while only `(1 - hit_rate)` cold misses pay Host-DRAM / PCIe / NIC!
+        """
         k_eff = max(1, int(k_override if k_override is not None else spec.k_candidates))
         bs = max(1, int(batch_requests))
         mlp_key = spec.mlp_size if spec.mlp_size in ("small", "med", "large") else "med"
 
-        # For remote_ps: physically compose PS feature lookup + Cross-Node NIC + GPU H2D + GPU MLP
         lookup_pl = "host_dram" if effective_placement in ("host_dram", "remote_ps") else "gpu_hbm"
-        memo_key = (lookup_pl, mlp_key, int(spec.emb_dim), int(spec.num_sparse_fields), k_eff, bs)
-        cached = self._dlrm_base_memo.get(memo_key)
-        if cached is not None:
-            emb_ms, h2d_ms, mlp_ms = cached
-        else:
-            arr = self._dlrm_arrays.get((lookup_pl, mlp_key))
-            if arr is None:
-                arr = self._dlrm_arrays[("gpu_hbm", "med")]
+        emb_ms, h2d_ms, mlp_ms = self._lookup_dlrm_grid(
+            lookup_pl, mlp_key, spec.emb_dim, spec.num_sparse_fields, k_eff, bs
+        )
 
-            # Distance-weighted interpolation in log-space over (emb_dim, num_sparse_fields, k_candidates, batch_requests)
-            d2 = (
-                (arr["log2_dims"] - math.log2(max(spec.emb_dim, 8))) ** 2 * 2.0
-                + (arr["log2_fields"] - math.log2(max(spec.num_sparse_fields, 4))) ** 2 * 2.0
-                + (arr["log2_ks"] - math.log2(max(k_eff, 8))) ** 2 * 1.5
-                + (arr["log2_bss"] - math.log2(bs)) ** 2 * 1.5
+        # Hybrid HBM Hot-Embedding Cache for oversized tables residing in Host DRAM or Remote PS
+        use_hybrid_cache = (
+            effective_placement in ("host_dram", "remote_ps")
+            and float(spec.hbm_cache_gb) > 0.0
+            and float(spec.hbm_cache_hit_rate) > 0.0
+        )
+        miss_ratio = 1.0
+        if use_hybrid_cache:
+            hit_ratio = max(0.0, min(0.99, float(spec.hbm_cache_hit_rate)))
+            miss_ratio = 1.0 - hit_ratio
+            emb_hbm_ms, _, _ = self._lookup_dlrm_grid(
+                "gpu_hbm", mlp_key, spec.emb_dim, spec.num_sparse_fields, k_eff, bs
             )
-            # Take top-4 nearest neighbors (exact match gets weight ~1)
-            idx = np.argsort(d2)[:4]
-            w = 1.0 / (d2[idx] + 1e-6)
-            w /= w.sum()
-
-            # Linearly scale if requested K or batch exceeds max measured grid boundary
-            work_ratio = (bs * k_eff * spec.num_sparse_fields * spec.emb_dim) / max(
-                float(np.dot(w, arr["work_prod"][idx])), 1.0
-            )
-            # Keep mild extrapolation linear only outside grid bounds
-            scale = max(0.25, min(4.0, work_ratio)) if float(d2[idx[0]]) > 0.01 else 1.0
-
-            emb_ms = float(np.dot(w, arr["emb_ms"][idx])) * scale
-            h2d_ms = float(np.dot(w, arr["h2d_ms"][idx])) * scale
-            mlp_ms = float(np.dot(w, arr["mlp_ms"][idx])) * scale
-            if len(self._dlrm_base_memo) < 4096:
-                self._dlrm_base_memo[memo_key] = (emb_ms, h2d_ms, mlp_ms)
+            # Small fixed cache-probe & miss-scatter launch overhead (~0.12ms) + miss-proportional DRAM gather & H2D
+            emb_ms = hit_ratio * emb_hbm_ms + miss_ratio * emb_ms + 0.08
+            h2d_ms = 0.12 + miss_ratio * h2d_ms
 
         # When sharded across S > 1 GPUs, each shard only looks up 1/S of sparse fields locally
         if spec.mp_shards > 1:
@@ -553,11 +739,11 @@ class V2HardwareModels:
             h2d_ms *= max(1.0, pcie_contention_factor)
         elif effective_placement == "remote_ps":
             # Physically composed: Remote PS lookup + Cross-node NIC transfer + GPU H2D + GPU MLP
-            # Payload = batch * K * num_sparse_fields * emb_dim * 2 bytes (fp16)
-            payload_kb = (bs * k_eff * spec.num_sparse_fields * spec.emb_dim * 2.0) / 1024.0
+            # Payload = batch * K * num_sparse_fields * emb_dim * 2 bytes (fp16) * miss_ratio
+            payload_kb = (bs * k_eff * spec.num_sparse_fields * spec.emb_dim * 2.0 * miss_ratio) / 1024.0
             if spec.mp_shards > 1:
                 payload_kb /= float(spec.mp_shards)
-            nic_ms = self.predict_nic_transfer_ms(payload_kb, concurrency=1, nic_gbps=nic_gbps, same_node=False)
+            nic_ms = self.predict_nic_transfer_ms(max(0.5, payload_kb), concurrency=1, nic_gbps=nic_gbps, same_node=False)
             emb_ms /= max(0.2, min(1.5, cpu_speed_factor))
             h2d_ms *= max(1.0, pcie_contention_factor)
 
@@ -645,6 +831,45 @@ class V2HardwareModels:
         tail_extra_ms = max(0.0, max_ms - med_ms)
         merger_ms = row["merger_topk_p50_ms"] * (s / max(s_key, 1)) if s > 1 else 0.001
         return med_ms, tail_extra_ms, merger_ms
+
+    def sample_ann_scatter_gather_with_timeout(
+        self,
+        index_shards: int,
+        concurrency: int,
+        cpu_cores_per_shard: int,
+        catalog_million: float,
+        rng: np.random.Generator,
+        timeout_ms: Optional[float] = None,
+        on_timeout: str = "partial_degrade",
+    ) -> Tuple[float, float, float, bool, bool, float]:
+        """Shard-level Scatter-Gather sampler with optional Soft Timeout truncation.
+
+        Returns `(base_ms, tail_extra_ms, merger_ms, timed_out_degraded, timed_out_failed, saved_ms)`.
+        When `timeout_ms` is set and a straggler shard exceeds budget:
+          - `partial_degrade`: truncates straggler shards at `timeout_ms` and merges partial results
+          - `fail`: aborts at `timeout_ms` and marks request failed
+        """
+        med_ms, tail_extra_ms, merger_ms = self.sample_ann_scatter_gather_ms(
+            index_shards=index_shards,
+            concurrency=concurrency,
+            cpu_cores_per_shard=cpu_cores_per_shard,
+            catalog_million=catalog_million,
+            rng=rng,
+        )
+        if timeout_ms is None or timeout_ms <= 0.0:
+            return med_ms, tail_extra_ms, merger_ms, False, False, 0.0
+
+        raw_total = med_ms + tail_extra_ms + merger_ms
+        if raw_total <= timeout_ms:
+            return med_ms, tail_extra_ms, merger_ms, False, False, 0.0
+
+        saved_ms = raw_total - timeout_ms
+        capped_base = min(med_ms, timeout_ms)
+        capped_tail = max(0.0, timeout_ms - capped_base - min(merger_ms, 0.25 * timeout_ms))
+        capped_merger = max(0.0, timeout_ms - capped_base - capped_tail)
+        if on_timeout == "fail":
+            return capped_base, capped_tail, capped_merger, False, True, saved_ms
+        return capped_base, capped_tail, capped_merger, True, False, saved_ms
 
     # ── Feature Store Batch Fetch & Deserialize ──────────────────────────────
     def sample_feature_store_ms(
@@ -742,6 +967,46 @@ class V2HardwareModels:
 
 # ── 4D Heterogeneous Resource Accounting & Physical Enforcement ───────────────
 @dataclass
+class PhysicalNodeReport:
+    """Explicit per-machine physical resource state (`gpu_node_k` or `cpu_node_k`)."""
+
+    node_id: str
+    node_type: str  # "gpu" | "cpu"
+    gpus_used: int
+    gpus_capacity: int
+    cpu_cores_used: int
+    cpu_cores_capacity: int
+    cpu_oversub_ratio: float
+    dram_used_gb: float
+    dram_capacity_gb: float
+    dram_oom: bool
+    pcie_active_gpus: int
+    pcie_contention_factor: float
+    nic_util_pct: float = 0.0
+    assigned_instances: List[str] = field(default_factory=list)
+    dram_breakdown_gb: Dict[str, float] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "node_type": self.node_type,
+            "gpus_used": self.gpus_used,
+            "gpus_capacity": self.gpus_capacity,
+            "cpu_cores_used": self.cpu_cores_used,
+            "cpu_cores_capacity": self.cpu_cores_capacity,
+            "cpu_oversub_ratio": round(self.cpu_oversub_ratio, 3),
+            "dram_used_gb": round(self.dram_used_gb, 1),
+            "dram_capacity_gb": round(self.dram_capacity_gb, 1),
+            "dram_oom": self.dram_oom,
+            "pcie_active_gpus": self.pcie_active_gpus,
+            "pcie_contention_factor": round(self.pcie_contention_factor, 3),
+            "nic_util_pct": round(self.nic_util_pct, 1),
+            "assigned_instances": list(self.assigned_instances),
+            "dram_breakdown_gb": {k: round(v, 1) for k, v in self.dram_breakdown_gb.items()},
+        }
+
+
+@dataclass
 class ResourceAccountingReport:
     cluster_footprint: Dict[str, Any]
     # GPU dimension
@@ -768,10 +1033,25 @@ class ResourceAccountingReport:
     cpu_node_cpu_allocated: int
     cpu_node_cpu_capacity: int
     cpu_node_cpu_oversub_ratio: float
-    # PCIe / Host-DRAM contention factor per GPU node
+    # PCIe / Host-DRAM contention factor (worst active GPU node)
     pcie_contention_factor: float
     # Structured hardware warnings / OOM triggers
     hardware_alerts: List[Dict[str, str]]
+    # v3.0 Per-Node Physical Placement & Multi-Instance Maps
+    physical_nodes: List[PhysicalNodeReport] = field(default_factory=list)
+    instance_node_map: Dict[str, List[str]] = field(default_factory=dict)
+    dlrm_effective_placements: Dict[str, str] = field(default_factory=dict)
+    dlrm_hbm_oom_instances: List[str] = field(default_factory=list)
+    llm_effective_kv_offload_gb: Dict[str, float] = field(default_factory=dict)
+    instance_pcie_factor: Dict[str, float] = field(default_factory=dict)
+    instance_cpu_oversub: Dict[str, float] = field(default_factory=dict)
+    local_node_oom: bool = False
+    is_physically_feasible: bool = True
+    # v3.1 Fixed Fleet Scheduling & Resource Shortfall Diagnostics
+    fleet_mode: str = "auto_provision"
+    schedulable: bool = True
+    resource_shortfalls: List[Dict[str, Any]] = field(default_factory=list)
+    cross_node_sharded_instances: List[str] = field(default_factory=list)
 
 
 def audit_4d_resources(
@@ -791,253 +1071,43 @@ def audit_4d_resources(
     feed_cache_requested_users: int = 100_000,
     feed_cache_ram_gb: float = 16.0,
 ) -> ResourceAccountingReport:
-    """Enforce physical GPU HBM, Host DRAM, CPU core, and PCIe aggregate bandwidth limits."""
-    alerts: List[Dict[str, str]] = []
+    """Backward-compatible v2.0 wrapper delegating to v3.0 per-node `audit_4d_resources_v3`."""
+    from rec_sim.core.v3_placement import audit_4d_resources_v3
 
-    # 1. GPU allocation (strictly sum R x S across all GPU pools)
-    dlrm_gpus = dlrm.total_gpus
-    gr_gpus = max(0, int(num_gr_replicas)) if gr_enabled else 0
-    coarse_gpus = max(1, int(coarse.gpu_replicas)) if (coarse.enabled and coarse.device == "gpu") else 0
-    rerank_gpus = max(1, int(reranker.gpu_replicas)) if (reranker.enabled and reranker.device == "gpu") else 0
-    gpu_alloc = {
-        "small_llm_pool": int(num_llm_replicas),
-        "dlrm_ranker": dlrm_gpus,
-        "gr_onerec": gr_gpus,
-        "coarse_ranker": coarse_gpus,
-        "second_stage_reranker": rerank_gpus,
-    }
-    total_gpus = sum(gpu_alloc.values())
-    fp = hw.compute_cluster_footprint(total_gpus)
-
-    # 2. DLRM per-shard GPU HBM OOM check (reserve 2.5 GB for CUDA context + MLP activations)
-    usable_dlrm_hbm_gb = max(1.0, float(hw.gpu_hbm_gb) - 2.5)
-    dlrm_hbm_oom = False
-    eff_placement = dlrm.emb_placement
-    if dlrm.emb_placement == "gpu_hbm" and dlrm.emb_gb_per_shard > usable_dlrm_hbm_gb:
-        dlrm_hbm_oom = True
-        eff_placement = "host_dram"  # Physically spills to Host DRAM!
-        alerts.append(
-            {
-                "severity": "critical",
-                "node": "dlrm_ranker",
-                "title": f"DLRM GPU HBM OOM ({dlrm.emb_gb_per_shard:.1f} GB/shard > {usable_dlrm_hbm_gb:.1f} GB usable HBM)",
-                "detail": (
-                    f"{dlrm.emb_table_gb:.0f} GB Embedding table sharded across S={dlrm.mp_shards} GPUs exceeds "
-                    f"{hw.gpu_hbm_gb:.0f} GB HBM; spilled automatically to Host DRAM (up to 19.5x lookup penalty)."
-                ),
-                "action": f"Increase DLRM mp_shards to >= {math.ceil(dlrm.emb_table_gb / usable_dlrm_hbm_gb)}, switch placement to host_dram/remote_ps, or reduce emb_table_gb.",
-            }
+    llm_map: Dict[str, SmallLLMInstanceSpec] = {}
+    if int(num_llm_replicas) > 0:
+        llm_map["small_llm_pool"] = SmallLLMInstanceSpec(
+            instance_id="small_llm_pool",
+            num_replicas=int(num_llm_replicas),
+            kv_policy=llm_kv_policy,
+            dram_offload_gb_per_replica=float(llm_dram_offload_gb_per_replica),
         )
-
-    # 3. GPU-Node Host DRAM hard constraint
-    #    KV_Offload_Pool_GB + DLRM_Host_Emb_GB + OS reserve (16 GB/node)
-    gpu_dram_cap = float(fp["gpu_node_total_dram_gb"])
-    os_gpu_reserve_gb = 16.0 * int(fp["num_gpu_nodes"])
-    dlrm_host_emb_gb = (
-        float(dlrm.emb_table_gb) * float(dlrm.dp_replicas)
-        if eff_placement == "host_dram"
-        else 0.0
+    gr_map: Dict[str, GRInstanceSpec] = {}
+    if gr_enabled and int(num_gr_replicas) > 0:
+        gr_map["gr_onerec"] = GRInstanceSpec(
+            instance_id="gr_onerec",
+            enabled=True,
+            num_replicas=int(num_gr_replicas),
+        )
+    return audit_4d_resources_v3(
+        hw=hw,
+        llm_instances=llm_map,
+        gr_instances=gr_map,
+        dlrm_instances={"dlrm_ranker": dlrm},
+        ann_instances={"ann_search": ann},
+        fs_instances={"feature_store": fs} if fs.enabled else {},
+        coarse_instances={"coarse_ranker": coarse} if coarse.enabled else {},
+        reranker_instances={"second_stage_reranker": reranker} if reranker.enabled else {},
+        custom_stages={c.stage_id: c for c in custom_stages},
+        orch_cpu_cores=orch_cpu_cores,
+        feed_cache_enabled=True,
+        feed_cache_requested_users=feed_cache_requested_users,
+        feed_cache_ram_gb=feed_cache_ram_gb,
     )
-    req_kv_offload_gb = (
-        float(num_llm_replicas) * float(llm_dram_offload_gb_per_replica)
-        if llm_kv_policy == "dram_offload"
-        else 0.0
-    )
-    avail_for_kv_gb = max(0.0, gpu_dram_cap - os_gpu_reserve_gb - dlrm_host_emb_gb)
-    gpu_host_dram_oom = (os_gpu_reserve_gb + dlrm_host_emb_gb) > gpu_dram_cap
-    kv_degraded = False
-    eff_kv_offload_per_rep = float(llm_dram_offload_gb_per_replica)
-
-    if gpu_host_dram_oom:
-        eff_kv_offload_per_rep = 0.0
-        kv_degraded = llm_kv_policy == "dram_offload"
-        alerts.append(
-            {
-                "severity": "critical",
-                "node": "dlrm_ranker",
-                "title": f"GPU-Node Host DRAM OOM ({dlrm_host_emb_gb + os_gpu_reserve_gb:.0f} / {gpu_dram_cap:.0f} GB)",
-                "detail": f"DLRM Host-DRAM embeddings ({dlrm_host_emb_gb:.0f} GB across R={dlrm.dp_replicas} replicas) exceed GPU node RAM.",
-                "action": "Increase gpu_node_host_dram_gb, move DLRM embeddings to remote_ps, or add GPU nodes.",
-            }
-        )
-    elif req_kv_offload_gb > avail_for_kv_gb and llm_kv_policy == "dram_offload":
-        eff_kv_offload_per_rep = round(avail_for_kv_gb / max(1, int(num_llm_replicas)), 2)
-        kv_degraded = True
-        alerts.append(
-            {
-                "severity": "warning",
-                "node": "small_llm_pool",
-                "title": f"KV DRAM-Offload Pool Clamped ({avail_for_kv_gb:.0f} GB avail vs {req_kv_offload_gb:.0f} GB requested)",
-                "detail": (
-                    f"Host DRAM shared with DLRM ({dlrm_host_emb_gb:.0f} GB) reduced KV offload budget to "
-                    f"{eff_kv_offload_per_rep:.1f} GB/replica; overflow sessions degrade back to KV Recompute."
-                ),
-                "action": "Increase gpu_node_host_dram_gb or reduce DLRM Host-DRAM footprint.",
-            }
-        )
-
-    gpu_dram_used = min(gpu_dram_cap * 1.5, os_gpu_reserve_gb + dlrm_host_emb_gb + min(req_kv_offload_gb, avail_for_kv_gb))
-
-    # 4. Pure CPU / Large-Memory Node Host RAM hard constraint
-    cpu_dram_cap = float(fp["cpu_node_total_dram_gb"])
-    os_cpu_reserve_gb = 8.0 * int(fp["num_cpu_nodes"])
-    ann_ram_gb = ann.total_ram_gb
-    fs_ram_gb = float(fs.ram_gb) if fs.enabled else 0.0
-    remote_ps_ram_gb = float(dlrm.emb_table_gb) if eff_placement == "remote_ps" else 0.0
-    coarse_ram_gb = float(coarse.ram_gb) if (coarse.enabled and coarse.device == "cpu") else 0.0
-    rerank_ram_gb = float(reranker.ram_gb) if (reranker.enabled and reranker.device == "cpu") else 0.0
-    custom_ram_gb = sum(float(c.ram_gb) for c in custom_stages)
-
-    mandatory_cpu_ram = (
-        os_cpu_reserve_gb + ann_ram_gb + fs_ram_gb + remote_ps_ram_gb + coarse_ram_gb + rerank_ram_gb + custom_ram_gb
-    )
-    cpu_host_dram_oom = mandatory_cpu_ram > cpu_dram_cap
-    avail_for_feed_gb = max(0.0, cpu_dram_cap - mandatory_cpu_ram)
-
-    # ~256 KB per cached user slate + metadata => 4,096 users per GB of Feed Cache RAM
-    feed_cache_ram_truncated = False
-    if cpu_host_dram_oom:
-        eff_feed_users = max(500, int(feed_cache_requested_users * 0.10))
-        feed_cache_ram_truncated = True
-        alerts.append(
-            {
-                "severity": "critical",
-                "node": "ann_search" if ann_ram_gb >= fs_ram_gb else "feature_store",
-                "title": f"CPU-Node Host RAM OOM ({mandatory_cpu_ram:.0f} / {cpu_dram_cap:.0f} GB)",
-                "detail": (
-                    f"ANN ({ann_ram_gb:.0f}G) + FeatureStore ({fs_ram_gb:.0f}G) + RemotePS ({remote_ps_ram_gb:.0f}G) "
-                    f"exceed pure-CPU node RAM; Feed cache capacity collapsed."
-                ),
-                "action": "Add CPU nodes or increase cpu_node_ram_gb in Cluster Hardware settings.",
-            }
-        )
-    elif feed_cache_ram_gb > avail_for_feed_gb:
-        feed_cache_ram_truncated = True
-        eff_feed_users = max(1000, int(avail_for_feed_gb * 4096))
-        alerts.append(
-            {
-                "severity": "warning",
-                "node": "feed_cache",
-                "title": f"Feed Cache RAM Truncated ({avail_for_feed_gb:.1f} GB avail vs {feed_cache_ram_gb:.1f} GB requested)",
-                "detail": f"Cacheable user capacity capped at {eff_feed_users:,} users due to CPU-node RAM ceiling.",
-                "action": "Increase cpu_node_ram_gb or add CPU nodes to restore Feed cache hit rate.",
-            }
-        )
-    else:
-        eff_feed_users = min(feed_cache_requested_users, max(1000, int(feed_cache_ram_gb * 4096)))
-
-    cpu_dram_used = mandatory_cpu_ram + min(feed_cache_ram_gb, avail_for_feed_gb)
-
-    # 5. CPU Core Allocation & Oversubscription Ratios
-    # GPU-node CPUs: LLM driver (2/rep) + GR Python Trie (4/rep) + DLRM host emb threads
-    gpu_cpu_alloc = (
-        int(num_llm_replicas) * 2
-        + gr_gpus * 4
-        + int(dlrm.dp_replicas) * int(dlrm.cpu_cores_per_replica)
-    )
-    gpu_cpu_cap = int(fp["gpu_node_total_cpus"])
-    gpu_cpu_oversub = gpu_cpu_alloc / max(1, gpu_cpu_cap)
-
-    cpu_node_cpu_alloc = (
-        int(orch_cpu_cores)
-        + ann.total_cpu_cores
-        + (int(fs.cpu_cores) if fs.enabled else 0)
-        + (int(coarse.cpu_cores) if (coarse.enabled and coarse.device == "cpu") else 0)
-        + (int(reranker.cpu_cores) if (reranker.enabled and reranker.device == "cpu") else 0)
-        + sum(int(c.cpu_cores) for c in custom_stages)
-    )
-    cpu_node_cpu_cap = int(fp["cpu_node_total_cpus"])
-    cpu_node_cpu_oversub = cpu_node_cpu_alloc / max(1, cpu_node_cpu_cap)
-
-    if cpu_node_cpu_oversub > 1.0:
-        alerts.append(
-            {
-                "severity": "critical" if cpu_node_cpu_oversub >= 1.35 else "warning",
-                "node": "control_plane",
-                "title": f"CPU-Node Core Oversubscription ({cpu_node_cpu_alloc} / {cpu_node_cpu_cap} cores, {cpu_node_cpu_oversub:.2f}x)",
-                "detail": "ANN shards, Feature Store, Coarse Ranker, and Orchestrator contend for shared CPU cores, injecting queueing & event-loop lag.",
-                "action": "Add CPU nodes, increase cpu_node_cores, or reduce ANN shards/cores per shard.",
-            }
-        )
-    if gpu_cpu_oversub > 1.0:
-        alerts.append(
-            {
-                "severity": "warning",
-                "node": "small_llm_pool",
-                "title": f"GPU-Node Host CPU Oversubscription ({gpu_cpu_alloc} / {gpu_cpu_cap} cores)",
-                "detail": "GR-SID Python Trie workers and DLRM Host-DRAM gathers contend on GPU host CPUs.",
-                "action": "Increase gpu_node_cpu_cores or offload DLRM embeddings off GPU host CPU.",
-            }
-        )
-
-    # 6. Shared Intra-Node PCIe / Host-DRAM Aggregate Bandwidth Contention Factor
-    #    When multiple GPUs on the same node perform KV Offload or Host-DRAM Emb fetch concurrently,
-    #    they share `hw.pcie_agg_bw_gbps` instead of scaling linearly!
-    single_gpu_pcie = INTERCONNECT_BW_GBPS.get(hw.intra_node_interconnect, 12.23)
-    active_pcie_gpus = (
-        (int(num_llm_replicas) if llm_kv_policy == "dram_offload" else 0)
-        + (dlrm_gpus if eff_placement == "host_dram" else 0)
-    )
-    avg_active_per_node = min(float(hw.gpus_per_node), active_pcie_gpus / max(1.0, float(fp["num_gpu_nodes"])))
-    nominal_sum_bw = avg_active_per_node * single_gpu_pcie
-    pcie_contention_factor = max(1.0, nominal_sum_bw / max(float(hw.pcie_agg_bw_gbps), 4.0))
-    if pcie_contention_factor > 1.25:
-        alerts.append(
-            {
-                "severity": "warning",
-                "node": "small_llm_pool",
-                "title": f"Intra-Node PCIe / Host-DRAM Contention ({pcie_contention_factor:.2f}x slowdown)",
-                "detail": (
-                    f"~{avg_active_per_node:.1f} active GPUs/node demand {nominal_sum_bw:.1f} GB/s across a "
-                    f"{hw.pcie_agg_bw_gbps:.1f} GB/s shared Host-DRAM/PCIe bus."
-                ),
-                "action": "Upgrade PCIe interconnect, spread workloads across more GPU nodes, or pin DLRM embeddings in GPU HBM.",
-            }
-        )
-
-    return ResourceAccountingReport(
-        cluster_footprint=fp,
-        gpu_allocation=gpu_alloc,
-        dlrm_hbm_oom=dlrm_hbm_oom,
-        dlrm_effective_placement=eff_placement,
-        gpu_node_dram_breakdown_gb={
-            "os_reserve": round(os_gpu_reserve_gb, 1),
-            "dlrm_host_emb": round(dlrm_host_emb_gb, 1),
-            "kv_offload_pool": round(min(req_kv_offload_gb, avail_for_kv_gb), 1),
-        },
-        cpu_node_dram_breakdown_gb={
-            "os_reserve": round(os_cpu_reserve_gb, 1),
-            "ann_index": round(ann_ram_gb, 1),
-            "feature_store": round(fs_ram_gb, 1),
-            "remote_ps": round(remote_ps_ram_gb, 1),
-            "coarse_and_rerank": round(coarse_ram_gb + rerank_ram_gb, 1),
-            "custom_stages": round(custom_ram_gb, 1),
-            "feed_cache": round(min(feed_cache_ram_gb, avail_for_feed_gb), 1),
-        },
-        gpu_host_dram_used_gb=round(gpu_dram_used, 1),
-        gpu_host_dram_capacity_gb=round(gpu_dram_cap, 1),
-        gpu_host_dram_oom=gpu_host_dram_oom,
-        cpu_host_dram_used_gb=round(cpu_dram_used, 1),
-        cpu_host_dram_capacity_gb=round(cpu_dram_cap, 1),
-        cpu_host_dram_oom=cpu_host_dram_oom,
-        effective_kv_offload_gb_per_replica=eff_kv_offload_per_rep,
-        kv_offload_degraded_to_recompute=kv_degraded,
-        effective_feed_cache_users=eff_feed_users,
-        feed_cache_ram_truncated=feed_cache_ram_truncated,
-        gpu_node_cpu_allocated=gpu_cpu_alloc,
-        gpu_node_cpu_capacity=gpu_cpu_cap,
-        gpu_node_cpu_oversub_ratio=round(gpu_cpu_oversub, 3),
-        cpu_node_cpu_allocated=cpu_node_cpu_alloc,
-        cpu_node_cpu_capacity=cpu_node_cpu_cap,
-        cpu_node_cpu_oversub_ratio=round(cpu_node_cpu_oversub, 3),
-        pcie_contention_factor=round(pcie_contention_factor, 3),
-        hardware_alerts=alerts,
-    )
-
 
 @dataclass
 class V2SimulationContext:
-    """Runtime bundle injected into `WholeSessionSimulator` for v2.0 4D + DAG simulation."""
+    """Runtime bundle injected into `WholeSessionSimulator` for v2.0/v3.0 4D + Typed Multi-Instance DAG simulation."""
 
     hw: ClusterHardwareConfig
     models: V2HardwareModels
@@ -1052,4 +1122,49 @@ class V2SimulationContext:
     fallback_stages: List[List[str]]
     node_groups: Dict[str, str]
     orch_cpu_cores: int = 8
+    # v3.0 Typed Multi-Instance Maps & Pure RecSys / Quality Decoupling Extensions
+    is_pure_recsys: bool = False
+    pure_recsys_stages: List[List[str]] = field(default_factory=list)
+    llm_stages: List[List[str]] = field(default_factory=list)
+    feed_cache_enabled: bool = True
+    node_kinds: Dict[str, str] = field(default_factory=dict)
+    llm_instances: Dict[str, SmallLLMInstanceSpec] = field(default_factory=dict)
+    gr_instances: Dict[str, GRInstanceSpec] = field(default_factory=dict)
+    dlrm_instances: Dict[str, DLRMV2Spec] = field(default_factory=dict)
+    ann_instances: Dict[str, ANNV2Spec] = field(default_factory=dict)
+    fs_instances: Dict[str, FeatureStoreSpec] = field(default_factory=dict)
+    coarse_instances: Dict[str, CoarseRankerSpec] = field(default_factory=dict)
+    reranker_instances: Dict[str, SecondStageRerankerSpec] = field(default_factory=dict)
+    node_timeouts: Dict[str, Tuple[Optional[float], str]] = field(default_factory=dict)
+    extra_llm_predictors: Dict[str, Any] = field(default_factory=dict)
+    quality_profile: QualityProfileConfig = field(default_factory=QualityProfileConfig)
+
+    def same_physical_node(self, prev_inst_id: Optional[str], cur_inst_id: str) -> bool:
+        """Exact per-node locality check using `report.instance_node_map`."""
+        if not prev_inst_id or prev_inst_id == cur_inst_id:
+            return True
+        prev_nodes = self.report.instance_node_map.get(prev_inst_id)
+        cur_nodes = self.report.instance_node_map.get(cur_inst_id)
+        if prev_nodes and cur_nodes:
+            return len(prev_nodes) == 1 and len(cur_nodes) == 1 and prev_nodes[0] == cur_nodes[0]
+        return self.node_groups.get(prev_inst_id, "cpu_pool") == self.node_groups.get(cur_inst_id, "cpu_pool")
+
+    def get_node_kind(self, inst_id: str) -> str:
+        if inst_id in self.node_kinds:
+            return self.node_kinds[inst_id]
+        if inst_id in self.dlrm_instances or inst_id == "dlrm_ranker":
+            return "dlrm_ranker"
+        if inst_id in self.ann_instances or inst_id == "ann_search":
+            return "ann_search"
+        if inst_id in self.gr_instances or inst_id == "gr_onerec":
+            return "gr_onerec"
+        if inst_id in self.fs_instances or inst_id == "feature_store":
+            return "feature_store"
+        if inst_id in self.coarse_instances or inst_id == "coarse_ranker":
+            return "coarse_ranker"
+        if inst_id in self.reranker_instances or inst_id == "second_stage_reranker":
+            return "second_stage_reranker"
+        if inst_id in self.llm_instances or inst_id == "small_llm_pool":
+            return "small_llm_pool"
+        return "custom_stage"
 

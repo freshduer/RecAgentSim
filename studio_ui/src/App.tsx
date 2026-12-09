@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchCatalog, fetchPresets, runComparison, runSimulation, validateDag } from './api';
+import {
+  fetchCatalog,
+  fetchPresets,
+  fetchSampleTrace,
+  runCapacityProbe,
+  runComparison,
+  runSimulation,
+  validateDag,
+} from './api';
 import { AutoPlannerModal } from './components/AutoPlannerModal';
 import { BlueprintCanvas } from './components/BlueprintCanvas';
 import { BottomDiagnostics } from './components/BottomDiagnostics';
@@ -8,6 +16,7 @@ import { RightInspector } from './components/RightInspector';
 import { TopToolbar } from './components/TopToolbar';
 import type {
   BlueprintConfig,
+  CapacityProbeResponse,
   CatalogResponse,
   ClusterHardwareConfig,
   CompareDeltas,
@@ -17,12 +26,16 @@ import type {
   EdgeKind,
   NodeGroup,
   NodeKind,
+  NodeQuickFixPatch,
   PresetScenario,
+  QualityProfileConfig,
   SimulationResponse,
   WorkloadConfig,
 } from './types';
 
 const DEFAULT_HW: ClusterHardwareConfig = {
+  fleet_mode: 'fixed_fleet',
+  num_gpu_nodes: 4,
   gpus_per_node: 4,
   gpu_hbm_gb: 32.0,
   gpu_node_cpu_cores: 48,
@@ -97,6 +110,8 @@ const FALLBACK_BLUEPRINT: BlueprintConfig = {
     mlp_size: 'med',
     k_candidates: 100,
     emb_placement: 'gpu_hbm',
+    hbm_cache_gb: 0,
+    hbm_cache_hit_rate: 0,
     cpu_cores_per_replica: 4,
     node_group: 'gpu_pool',
   },
@@ -140,6 +155,14 @@ const FALLBACK_BLUEPRINT: BlueprintConfig = {
   custom_stages: [],
   dag_nodes: DEFAULT_DAG_NODES,
   dag_edges: DEFAULT_DAG_EDGES,
+  quality_profile: {
+    enabled: false,
+    mode: 'none',
+    metric_name: 'Custom-Utility',
+    branch_scores: {},
+    node_bonuses: {},
+    timeout_degrade_penalty: 0.05,
+  },
 };
 
 const FALLBACK_WORKLOAD: WorkloadConfig = {
@@ -155,6 +178,14 @@ const FALLBACK_WORKLOAD: WorkloadConfig = {
   active_user_pool: 4000,
   seed: 42,
 };
+
+function nextInstanceId(nodes: DAGNodeConfig[], baseId: string): string {
+  const existing = new Set(nodes.map((n) => n.id));
+  if (!existing.has(baseId)) return baseId;
+  let idx = 2;
+  while (existing.has(`${baseId}_${idx}`)) idx++;
+  return `${baseId}_${idx}`;
+}
 
 export default function App() {
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
@@ -185,6 +216,9 @@ export default function App() {
   const [baselineResult, setBaselineResult] = useState<SimulationResponse | null>(null);
   const [deltas, setDeltas] = useState<CompareDeltas | null>(null);
   const [isSimulating, setIsSimulating] = useState<boolean>(false);
+  const [capacityProbe, setCapacityProbe] = useState<CapacityProbeResponse | null>(null);
+  const [isProbingCapacity, setIsProbingCapacity] = useState<boolean>(false);
+  const [highlightedField, setHighlightedField] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const activePresetRef = useRef<PresetScenario | null>(null);
@@ -274,21 +308,45 @@ export default function App() {
       setDagEdges(e);
       setBaselineBlueprint(preset.compare_blueprint);
       setWorkload(preset.workload);
+      if (!n.some((node) => node.id === selectedNodeId)) {
+        setSelectedNodeId(n[1]?.id ?? 'control_plane');
+      }
       const autoCompare =
         preset.id === 'preset_flash_sale_storm' ||
         preset.id === 'preset_7b_hbm_cliff' ||
         preset.id === 'preset_v2_sharded_dlrm_funnel' ||
-        preset.id === 'preset_v2_oom_ann_tail_stress'
+        preset.id === 'preset_v2_oom_ann_tail_stress' ||
+        preset.id === 'preset_v3_pure_recsys_multi_dlrm'
           ? true
           : compareMode;
       setCompareMode(autoCompare);
+      setCapacityProbe(null);
       void executeSim(preset.blueprint, n, e, preset.workload, autoCompare, preset.compare_blueprint);
     },
-    [compareMode, executeSim],
+    [compareMode, executeSim, selectedNodeId],
   );
+
+  const handleRunCapacityProbe = useCallback(async () => {
+    setIsProbingCapacity(true);
+    setErrorBanner(null);
+    const bpWithDag: BlueprintConfig = { ...blueprint, dag_nodes: dagNodes, dag_edges: dagEdges };
+    try {
+      const res = await runCapacityProbe(bpWithDag, workload, 8.0);
+      setCapacityProbe(res);
+    } catch (e) {
+      setErrorBanner(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIsProbingCapacity(false);
+    }
+  }, [blueprint, dagEdges, dagNodes, workload]);
 
   const handleChangeBlueprint = useCallback((patch: Partial<BlueprintConfig>) => {
     setBlueprint((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleUpdateNode = useCallback((nodeId: string, patch: Partial<DAGNodeConfig>) => {
+    setActivePresetId(null);
+    setDagNodes((prev) => prev.map((n) => (n.id === nodeId ? { ...n, ...patch } : n)));
   }, []);
 
   const handleChangeHardware = useCallback((patch: Partial<ClusterHardwareConfig>) => {
@@ -301,6 +359,42 @@ export default function App() {
 
   const handleChangeWorkload = useCallback((patch: Partial<WorkloadConfig>) => {
     setWorkload((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleChangeQualityProfile = useCallback((qp: QualityProfileConfig) => {
+    setBlueprint((prev) => ({ ...prev, quality_profile: qp }));
+  }, []);
+
+  const handleLoadSampleTrace = useCallback(async (mode: 'pure_recsys' | 'dual_mode') => {
+    try {
+      const sample = await fetchSampleTrace(mode);
+      setWorkload((prev) => ({
+        ...prev,
+        custom_trace_name: sample.name,
+        custom_trace_format: sample.format,
+        custom_trace_content: sample.content,
+        duration_seconds: Math.max(10, Math.min(60, Math.ceil(sample.meta.duration_seconds))),
+      }));
+    } catch (e) {
+      setErrorBanner(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  const handleUploadTrace = useCallback((name: string, content: string, fmt: 'csv' | 'jsonl' | 'auto') => {
+    setWorkload((prev) => ({
+      ...prev,
+      custom_trace_name: name,
+      custom_trace_format: fmt,
+      custom_trace_content: content,
+    }));
+  }, []);
+
+  const handleClearTrace = useCallback(() => {
+    setWorkload((prev) => ({
+      ...prev,
+      custom_trace_name: null,
+      custom_trace_content: null,
+    }));
   }, []);
 
   const handleToggleGr = useCallback(() => {
@@ -320,138 +414,244 @@ export default function App() {
     });
   }, []);
 
-  // Free-form Add Optional Component to DAG & auto-wire cleanly into the pipeline
+  // v3.0 Multi-instance typed component addition for ALL component kinds
   const handleAddComponent = useCallback(
     (kind: NodeKind) => {
-      if (kind === 'gr_onerec') {
-        handleToggleGr();
-        setSelectedNodeId('gr_onerec');
-        return;
-      }
-
       setActivePresetId(null);
-      if (kind === 'feature_store' || kind === 'coarse_ranker') {
-        const nid = kind;
-        if (dagNodes.some((n) => n.id === nid)) {
-          setSelectedNodeId(nid);
-          return;
+      const existingSameKind = dagNodes.filter((n) => n.kind === kind);
+      const existingCount = existingSameKind.length;
+      const nid = nextInstanceId(dagNodes, kind);
+      const yOffset = existingCount * 115;
+
+      const llmNodes = dagNodes.filter((n) => n.kind === 'small_llm_pool' && n.enabled);
+      const recallNodes = dagNodes.filter((n) => (n.kind === 'ann_search' || n.kind === 'gr_onerec') && n.enabled);
+      const dlrmNodes = dagNodes.filter((n) => n.kind === 'dlrm_ranker' && n.enabled);
+      const entrySource = llmNodes[llmNodes.length - 1]?.id ?? 'control_plane';
+
+      let newNode: DAGNodeConfig;
+      const addedEdges: DAGEdgeConfig[] = [];
+
+      if (kind === 'dlrm_ranker') {
+        const ref = dlrmNodes[0];
+        newNode = {
+          id: nid,
+          kind,
+          label: existingCount === 0 ? 'DLRM Ranker Pool' : `DLRM Ranker #${existingCount + 1}`,
+          enabled: true,
+          node_group: 'gpu_pool',
+          x: ref ? ref.x : 870,
+          y: ref ? ref.y + yOffset : 110,
+          params: {
+            dp_replicas: 1,
+            mp_shards: 2,
+            emb_table_gb: 64.0,
+            emb_dim: 64,
+            num_sparse_fields: 26,
+            mlp_size: 'med',
+            k_candidates: 100,
+            emb_placement: 'gpu_hbm',
+            hbm_cache_gb: 0,
+            hbm_cache_hit_rate: 0,
+            cpu_cores_per_replica: 4,
+          },
+        };
+        const upstream =
+          dagNodes.find((n) => n.kind === 'coarse_ranker' && n.enabled)?.id ??
+          dagNodes.find((n) => n.kind === 'feature_store' && n.enabled)?.id ??
+          recallNodes[0]?.id ??
+          entrySource;
+        addedEdges.push({ id: `e-${upstream}-${nid}`, source: upstream, target: nid, edge_kind: 'lc_main' });
+        const reranker = dagNodes.find((n) => n.kind === 'second_stage_reranker' && n.enabled);
+        if (reranker) {
+          addedEdges.push({ id: `e-${nid}-${reranker.id}`, source: nid, target: reranker.id, edge_kind: 'lc_main' });
         }
-        const label = kind === 'feature_store' ? 'Feature Store' : 'Coarse Ranker Funnel';
-        const ng: NodeGroup =
-          kind === 'coarse_ranker' && blueprint.coarse_ranker.device === 'gpu' ? 'gpu_pool' : 'cpu_pool';
-        const newNode: DAGNodeConfig = {
+      } else if (kind === 'ann_search') {
+        const ref = recallNodes[0];
+        newNode = {
+          id: nid,
+          kind,
+          label: existingCount === 0 ? 'ANN / FAISS-IVF' : `ANN Recall #${existingCount + 1}`,
+          enabled: true,
+          node_group: 'cpu_pool',
+          x: ref ? ref.x : 560,
+          y: ref ? ref.y + yOffset : 180,
+          params: {
+            index_shards: 2,
+            replica_groups: 2,
+            cpu_cores_per_shard: 8,
+            ram_gb_per_replica_group: 8.0,
+            catalog_million: 2.0,
+          },
+        };
+        addedEdges.push({ id: `e-${entrySource}-${nid}`, source: entrySource, target: nid, edge_kind: 'lc_main' });
+        const downstream =
+          dagNodes.find((n) => n.kind === 'feature_store' && n.enabled)?.id ??
+          dagNodes.find((n) => n.kind === 'coarse_ranker' && n.enabled)?.id ??
+          dlrmNodes[0]?.id;
+        if (downstream) {
+          addedEdges.push({ id: `e-${nid}-${downstream}`, source: nid, target: downstream, edge_kind: 'lc_main' });
+        }
+      } else if (kind === 'gr_onerec') {
+        const ref = recallNodes[0];
+        newNode = {
+          id: nid,
+          kind,
+          label: existingCount === 0 ? 'GR-OneRec SID' : `GR-OneRec #${existingCount + 1}`,
+          enabled: true,
+          node_group: 'gpu_pool',
+          x: ref ? ref.x : 560,
+          y: ref ? Math.max(10, ref.y - 100 + yOffset) : 20,
+          params: { num_replicas: 2, beam_width: 16 },
+        };
+        addedEdges.push({ id: `e-${entrySource}-${nid}`, source: entrySource, target: nid, edge_kind: 'lc_main' });
+        const downstream = dlrmNodes[0]?.id ?? dagNodes.find((n) => n.kind === 'feature_store' && n.enabled)?.id;
+        if (downstream) {
+          addedEdges.push({ id: `e-${nid}-${downstream}`, source: nid, target: downstream, edge_kind: 'lc_main' });
+        }
+        setBlueprint((prev) => ({
+          ...prev,
+          gr_enabled: true,
+          num_gr_replicas: Math.max(2, prev.num_gr_replicas),
+          routing_policy: prev.routing_policy === 'ann_only' ? 'adaptive' : prev.routing_policy,
+        }));
+      } else if (kind === 'small_llm_pool') {
+        const ref = llmNodes[llmNodes.length - 1];
+        newNode = {
+          id: nid,
+          kind,
+          label: existingCount === 0 ? 'Small-LLM Pool (TP=1)' : `Small-LLM Pool #${existingCount + 1}`,
+          enabled: true,
+          node_group: 'gpu_pool',
+          x: ref ? ref.x + 250 : 280,
+          y: ref ? ref.y + 40 : 45,
+          params: {
+            llm_model: blueprint.llm_model,
+            num_replicas: Math.max(2, existingCount === 0 ? Math.max(2, blueprint.num_llm_replicas) : 2),
+            kv_policy: blueprint.kv_policy,
+            dram_offload_gb: blueprint.dram_offload_gb,
+            max_num_seqs: blueprint.max_num_seqs,
+          },
+        };
+        const upstream = ref ? ref.id : 'control_plane';
+        addedEdges.push({ id: `e-${upstream}-${nid}`, source: upstream, target: nid, edge_kind: 'lc_main' });
+        if (existingCount === 0 && recallNodes[0]) {
+          addedEdges.push({ id: `e-${nid}-${recallNodes[0].id}`, source: nid, target: recallNodes[0].id, edge_kind: 'lc_main' });
+          setBlueprint((prev) => ({ ...prev, num_llm_replicas: Math.max(2, prev.num_llm_replicas) }));
+          setWorkload((prev) => ({ ...prev, lc_qps: prev.lc_qps > 0 ? prev.lc_qps : 12.0 }));
+        }
+      } else if (kind === 'feature_store' || kind === 'coarse_ranker') {
+        const label =
+          kind === 'feature_store'
+            ? existingCount === 0 ? 'Feature Store' : `Feature Store #${existingCount + 1}`
+            : existingCount === 0 ? 'Coarse Ranker Funnel' : `Coarse Ranker #${existingCount + 1}`;
+        newNode = {
           id: nid,
           kind,
           label,
           enabled: true,
-          node_group: ng,
-          x: 780,
-          y: kind === 'feature_store' ? 70 : 210,
+          node_group: 'cpu_pool',
+          x: 740,
+          y: (kind === 'feature_store' ? 70 : 200) + yOffset,
+          params:
+            kind === 'feature_store'
+              ? { cpu_cores: 8, ram_gb: 32.0, bytes_per_item: 1024, k_candidates: 200 }
+              : { device: 'cpu', cpu_cores: 8, gpu_replicas: 1, ram_gb: 8.0, k_in: 1000, k_out: 100, emb_dim: 64 },
         };
-        // Insert cleanly between recall (ann_search / gr_onerec) and dlrm_ranker
-        const nextNodes = [...dagNodes.map((n) => (n.id === 'dlrm_ranker' ? { ...n, x: Math.max(n.x, 1080) } : n)), newNode];
-        const nextEdges: DAGEdgeConfig[] = [];
-        let rewired = false;
-        for (const e of dagEdges) {
-          if (e.edge_kind === 'lc_main' && e.target === 'dlrm_ranker') {
-            nextEdges.push({ ...e, id: `e-${e.source}-${nid}`, target: nid });
-            rewired = true;
-          } else {
-            nextEdges.push(e);
-          }
+        const upstream = recallNodes[0]?.id ?? entrySource;
+        const downstream = dlrmNodes[0]?.id;
+        addedEdges.push({ id: `e-${upstream}-${nid}`, source: upstream, target: nid, edge_kind: 'lc_main' });
+        if (downstream) {
+          addedEdges.push({ id: `e-${nid}-${downstream}`, source: nid, target: downstream, edge_kind: 'lc_main' });
         }
-        if (!rewired) {
-          nextEdges.push({ id: `e-ann-${nid}`, source: 'ann_search', target: nid, edge_kind: 'lc_main' });
-        }
-        nextEdges.push({ id: `e-${nid}-dlrm`, source: nid, target: 'dlrm_ranker', edge_kind: 'lc_main' });
-
-        setDagNodes(nextNodes);
-        setDagEdges(nextEdges);
         setBlueprint((prev) =>
           kind === 'feature_store'
             ? { ...prev, feature_store: { ...prev.feature_store, enabled: true } }
             : { ...prev, coarse_ranker: { ...prev.coarse_ranker, enabled: true } },
         );
-        setSelectedNodeId(nid);
-        void runLiveDagCheck(nextNodes, nextEdges);
-        return;
-      }
-
-      if (kind === 'second_stage_reranker') {
-        const nid = 'second_stage_reranker';
-        if (dagNodes.some((n) => n.id === nid)) {
-          setSelectedNodeId(nid);
-          return;
-        }
-        const dlrmNode = dagNodes.find((n) => n.id === 'dlrm_ranker');
-        const newNode: DAGNodeConfig = {
+      } else if (kind === 'second_stage_reranker') {
+        const maxX = Math.max(...dagNodes.map((n) => n.x), 870);
+        newNode = {
           id: nid,
           kind,
-          label: '2nd-Stage Reranker',
+          label: existingCount === 0 ? '2nd-Stage Reranker' : `Reranker #${existingCount + 1}`,
           enabled: true,
-          node_group: blueprint.second_stage_reranker.device === 'gpu' ? 'gpu_pool' : 'cpu_pool',
-          x: (dlrmNode?.x ?? 880) + 270,
-          y: dlrmNode?.y ?? 110,
+          node_group: 'gpu_pool',
+          x: maxX + 250,
+          y: 110 + yOffset,
+          params: { device: 'gpu', gpu_replicas: 1, cpu_cores: 8, ram_gb: 8.0, k_in: 50, mlp_size: 'large' },
         };
-        const nextNodes = [...dagNodes, newNode];
-        const nextEdges = [
-          ...dagEdges,
-          { id: 'e-dlrm-rerank', source: 'dlrm_ranker', target: nid, edge_kind: 'lc_main' as EdgeKind },
-        ];
-        setDagNodes(nextNodes);
-        setDagEdges(nextEdges);
+        for (const d of dlrmNodes) {
+          addedEdges.push({ id: `e-${d.id}-${nid}`, source: d.id, target: nid, edge_kind: 'lc_main' });
+        }
         setBlueprint((prev) => ({
           ...prev,
           second_stage_reranker: { ...prev.second_stage_reranker, enabled: true },
         }));
-        setSelectedNodeId(nid);
-        void runLiveDagCheck(nextNodes, nextEdges);
-        return;
-      }
-
-      if (kind === 'custom_stage') {
+      } else if (kind === 'feed_cache') {
+        newNode = {
+          id: nid,
+          kind,
+          label: existingCount === 0 ? 'Feed Candidate Cache' : `Feed Cache #${existingCount + 1}`,
+          enabled: true,
+          node_group: 'cpu_pool',
+          x: 290,
+          y: 280 + yOffset,
+        };
+        addedEdges.push({ id: `e-cp-${nid}`, source: 'control_plane', target: nid, edge_kind: 'feed_hot' });
+        if (recallNodes[0]) {
+          addedEdges.push({ id: `e-${nid}-${recallNodes[0].id}`, source: nid, target: recallNodes[0].id, edge_kind: 'feed_fallback' });
+        }
+      } else {
         const idx = blueprint.custom_stages.length + 1;
-        const cid = `custom_stage_${idx}`;
         const label = idx === 1 ? 'Safety Guardrail' : `Business Rules #${idx}`;
         const maxX = Math.max(...dagNodes.map((n) => n.x), 870);
         const tailNode = dagNodes.reduce((a, b) => (b.x > a.x ? b : a), dagNodes[0]);
-        const newNode: DAGNodeConfig = {
-          id: cid,
+        newNode = {
+          id: nid,
           kind: 'custom_stage',
           label,
           enabled: true,
           node_group: 'cpu_pool',
-          x: maxX + 260,
-          y: 110,
+          x: maxX + 240,
+          y: 110 + yOffset,
+          params: { p50_ms: 4.0, p99_ms: 10.0, cpu_cores: 4, ram_gb: 4.0, payload_kb: 32.0 },
         };
-        const nextNodes = [...dagNodes, newNode];
-        const nextEdges = [
-          ...dagEdges,
-          { id: `e-${tailNode.id}-${cid}`, source: tailNode.id, target: cid, edge_kind: 'lc_main' as EdgeKind },
-        ];
-        setDagNodes(nextNodes);
-        setDagEdges(nextEdges);
+        addedEdges.push({ id: `e-${tailNode.id}-${nid}`, source: tailNode.id, target: nid, edge_kind: 'lc_main' });
         setBlueprint((prev) => ({
           ...prev,
           custom_stages: [
             ...prev.custom_stages,
-            { stage_id: cid, label, p50_ms: 4.0, p99_ms: 10.0, cpu_cores: 4, ram_gb: 4.0, payload_kb: 32.0, node_group: 'cpu_pool' },
+            { stage_id: nid, label, p50_ms: 4.0, p99_ms: 10.0, cpu_cores: 4, ram_gb: 4.0, payload_kb: 32.0, node_group: 'cpu_pool' },
           ],
         }));
-        setSelectedNodeId(cid);
-        void runLiveDagCheck(nextNodes, nextEdges);
       }
+
+      const nextNodes = [...dagNodes, newNode];
+      const nextEdges = [...dagEdges];
+      for (const ae of addedEdges) {
+        if (!nextEdges.some((e) => e.source === ae.source && e.target === ae.target && e.edge_kind === ae.edge_kind)) {
+          nextEdges.push(ae);
+        }
+      }
+      setDagNodes(nextNodes);
+      setDagEdges(nextEdges);
+      setSelectedNodeId(nid);
+      void runLiveDagCheck(nextNodes, nextEdges);
     },
-    [blueprint.coarse_ranker.device, blueprint.custom_stages.length, blueprint.second_stage_reranker.device, dagEdges, dagNodes, handleToggleGr, runLiveDagCheck],
+    [blueprint.custom_stages.length, blueprint.dram_offload_gb, blueprint.kv_policy, blueprint.llm_model, blueprint.max_num_seqs, blueprint.num_llm_replicas, dagEdges, dagNodes, runLiveDagCheck],
   );
 
+  // v3.0 Allow removing ANY node except control_plane (including small_llm_pool for 0-LLM Pure RecSys mode!)
   const handleRemoveNode = useCallback(
     (nodeId: string) => {
+      if (nodeId === 'control_plane') return;
       setActivePresetId(null);
+      const removedNode = dagNodes.find((n) => n.id === nodeId);
       const inEdges = dagEdges.filter((e) => e.target === nodeId && e.edge_kind === 'lc_main');
       const outEdges = dagEdges.filter((e) => e.source === nodeId && e.edge_kind === 'lc_main');
       const remainingEdges = dagEdges.filter((e) => e.source !== nodeId && e.target !== nodeId);
-      // Bridge upstream -> downstream cleanly so removing a middle stage keeps the DAG connected!
+
+      // Bridge upstream -> downstream cleanly so removing LLM or a middle stage keeps the DAG connected!
       for (const ie of inEdges) {
         for (const oe of outEdges) {
           if (ie.source !== oe.target && !remainingEdges.some((e) => e.source === ie.source && e.target === oe.target)) {
@@ -464,11 +664,18 @@ export default function App() {
           }
         }
       }
+
       const nextNodes = dagNodes.filter((n) => n.id !== nodeId);
+      const remainingLlms = nextNodes.filter((n) => n.kind === 'small_llm_pool' && n.enabled);
+      const remainingGrs = nextNodes.filter((n) => n.kind === 'gr_onerec' && n.enabled);
+
       setDagNodes(nextNodes);
       setDagEdges(remainingEdges);
       setBlueprint((prev) => ({
         ...prev,
+        num_llm_replicas: remainingLlms.length === 0 ? 0 : prev.num_llm_replicas,
+        gr_enabled: remainingGrs.length === 0 ? false : prev.gr_enabled,
+        num_gr_replicas: remainingGrs.length === 0 ? 0 : prev.num_gr_replicas,
         feature_store: nodeId === 'feature_store' ? { ...prev.feature_store, enabled: false } : prev.feature_store,
         coarse_ranker: nodeId === 'coarse_ranker' ? { ...prev.coarse_ranker, enabled: false } : prev.coarse_ranker,
         second_stage_reranker:
@@ -477,7 +684,18 @@ export default function App() {
             : prev.second_stage_reranker,
         custom_stages: prev.custom_stages.filter((c) => c.stage_id !== nodeId),
       }));
-      if (selectedNodeId === nodeId) setSelectedNodeId('dlrm_ranker');
+
+      // If transitioning to 0-LLM Pure RecSys mode, tighten default SLA smoothly if it was multi-second LLM SLA
+      if (removedNode?.kind === 'small_llm_pool' && remainingLlms.length === 0) {
+        setWorkload((prev) => ({
+          ...prev,
+          sla_lc_e2e_p99_ms: prev.sla_lc_e2e_p99_ms > 1000 ? 150.0 : prev.sla_lc_e2e_p99_ms,
+        }));
+      }
+
+      if (selectedNodeId === nodeId) {
+        setSelectedNodeId(nextNodes[1]?.id ?? 'control_plane');
+      }
       void runLiveDagCheck(nextNodes, remainingEdges);
     },
     [dagEdges, dagNodes, runLiveDagCheck, selectedNodeId],
@@ -486,10 +704,12 @@ export default function App() {
   const handleConnectEdge = useCallback(
     (source: string, target: string) => {
       setActivePresetId(null);
+      const srcNode = dagNodes.find((n) => n.id === source);
+      const dstNode = dagNodes.find((n) => n.id === target);
       let edgeKind: EdgeKind = 'lc_main';
-      if (source === 'feed_cache' && target === 'small_llm_pool') edgeKind = 'be_refresh';
-      else if (source === 'feed_cache') edgeKind = 'feed_fallback';
-      else if (source === 'control_plane' && target === 'feed_cache') edgeKind = 'feed_hot';
+      if (srcNode?.kind === 'feed_cache' && dstNode?.kind === 'small_llm_pool') edgeKind = 'be_refresh';
+      else if (srcNode?.kind === 'feed_cache') edgeKind = 'feed_fallback';
+      else if (srcNode?.kind === 'control_plane' && dstNode?.kind === 'feed_cache') edgeKind = 'feed_hot';
 
       if (dagEdges.some((e) => e.source === source && e.target === target && e.edge_kind === edgeKind)) return;
       const nextEdges = [
@@ -516,6 +736,110 @@ export default function App() {
     setDagNodes((prev) => prev.map((n) => (n.id === nodeId ? { ...n, node_group: group } : n)));
   }, []);
 
+  // v3.1 1-Click Quick-Fix applicator: patches hardware / blueprint / node params and re-runs DES immediately
+  const handleApplyQuickFix = useCallback(
+    (patch: NodeQuickFixPatch) => {
+      setActivePresetId(null);
+      let nextBp: BlueprintConfig = {
+        ...blueprint,
+        hardware: { ...blueprint.hardware },
+        dlrm_v2: { ...blueprint.dlrm_v2 },
+        ann_v2: { ...blueprint.ann_v2 },
+        feature_store: { ...blueprint.feature_store },
+        coarse_ranker: { ...blueprint.coarse_ranker },
+        second_stage_reranker: { ...blueprint.second_stage_reranker },
+        custom_stages: blueprint.custom_stages.map((c) => ({ ...c })),
+      };
+      let nextNodes: DAGNodeConfig[] = dagNodes.map((n) => ({
+        ...n,
+        params: n.params ? { ...n.params } : {},
+      }));
+
+      if (patch.scope === 'hardware') {
+        nextBp = {
+          ...nextBp,
+          cpu_nodes:
+            typeof patch.fields.num_cpu_nodes === 'number'
+              ? (patch.fields.num_cpu_nodes as number)
+              : nextBp.cpu_nodes,
+          hardware: { ...nextBp.hardware, ...(patch.fields as Partial<ClusterHardwareConfig>) },
+        };
+      } else if (patch.scope === 'blueprint') {
+        nextBp = { ...nextBp, ...(patch.fields as Partial<BlueprintConfig>) };
+      } else if (patch.scope === 'node') {
+        const nid = patch.node_id ?? selectedNodeId;
+        nextNodes = nextNodes.map((n) => {
+          if (n.id !== nid) return n;
+          const updated = { ...n, params: { ...(n.params ?? {}) } };
+          for (const [k, v] of Object.entries(patch.fields)) {
+            if (k === 'physical_node_id') {
+              updated.physical_node_id = (v as string | null) ?? null;
+            } else if (k === 'timeout_ms') {
+              updated.timeout_ms = (v as number | null) ?? null;
+            } else if (k === 'on_timeout') {
+              updated.on_timeout = v as DAGNodeConfig['on_timeout'];
+            } else if (k === 'node_group') {
+              updated.node_group = String(v);
+            } else {
+              updated.params[k] = v;
+            }
+          }
+          return updated;
+        });
+
+        // Keep canonical top-level legacy blueprint fields synced
+        const f = patch.fields;
+        if (nid === 'small_llm_pool') {
+          if (typeof f.num_replicas === 'number') nextBp.num_llm_replicas = f.num_replicas;
+          if (typeof f.kv_policy === 'string') nextBp.kv_policy = f.kv_policy as BlueprintConfig['kv_policy'];
+          if (typeof f.llm_model === 'string') nextBp.llm_model = f.llm_model as BlueprintConfig['llm_model'];
+        } else if (nid === 'dlrm_ranker') {
+          if (typeof f.dp_replicas === 'number') {
+            nextBp.num_dlrm_replicas = f.dp_replicas;
+            nextBp.dlrm_v2.dp_replicas = f.dp_replicas;
+          }
+          if (typeof f.mp_shards === 'number') nextBp.dlrm_v2.mp_shards = f.mp_shards;
+          if (typeof f.emb_placement === 'string') nextBp.dlrm_v2.emb_placement = f.emb_placement as BlueprintConfig['dlrm_v2']['emb_placement'];
+          if (typeof f.hbm_cache_gb === 'number') nextBp.dlrm_v2.hbm_cache_gb = f.hbm_cache_gb;
+          if (typeof f.hbm_cache_hit_rate === 'number') nextBp.dlrm_v2.hbm_cache_hit_rate = f.hbm_cache_hit_rate;
+        } else if (nid === 'ann_search') {
+          if (typeof f.replica_groups === 'number') {
+            nextBp.num_ann_replicas = f.replica_groups;
+            nextBp.ann_v2.replica_groups = f.replica_groups;
+          }
+          if (typeof f.index_shards === 'number') nextBp.ann_v2.index_shards = f.index_shards;
+          if (typeof f.cpu_cores_per_shard === 'number') nextBp.ann_v2.cpu_cores_per_shard = f.cpu_cores_per_shard;
+        } else if (nid === 'gr_onerec') {
+          if (typeof f.num_replicas === 'number') {
+            nextBp.num_gr_replicas = f.num_replicas;
+            nextBp.gr_enabled = f.num_replicas > 0;
+          }
+          if (typeof f.beam_width === 'number') nextBp.gr_beam_width = f.beam_width as BlueprintConfig['gr_beam_width'];
+        } else if (nid === 'feature_store' && typeof f.cpu_cores === 'number') {
+          nextBp.feature_store.cpu_cores = f.cpu_cores;
+        } else if (nid === 'coarse_ranker') {
+          if (typeof f.cpu_cores === 'number') nextBp.coarse_ranker.cpu_cores = f.cpu_cores;
+          if (typeof f.gpu_replicas === 'number') nextBp.coarse_ranker.gpu_replicas = f.gpu_replicas;
+        } else if (nid === 'second_stage_reranker') {
+          if (typeof f.cpu_cores === 'number') nextBp.second_stage_reranker.cpu_cores = f.cpu_cores;
+          if (typeof f.gpu_replicas === 'number') nextBp.second_stage_reranker.gpu_replicas = f.gpu_replicas;
+        } else {
+          nextBp.custom_stages = nextBp.custom_stages.map((c) =>
+            c.stage_id === nid && typeof f.cpu_cores === 'number' ? { ...c, cpu_cores: f.cpu_cores } : c,
+          );
+        }
+      }
+
+      setBlueprint(nextBp);
+      setDagNodes(nextNodes);
+      const hf = patch.highlight_field ?? Object.keys(patch.fields)[0] ?? null;
+      setHighlightedField(hf);
+      window.setTimeout(() => setHighlightedField(null), 4000);
+      void executeSim(nextBp, nextNodes, dagEdges, workload, compareMode, baselineBlueprint);
+    },
+    [baselineBlueprint, blueprint, compareMode, dagEdges, dagNodes, executeSim, selectedNodeId, workload],
+  );
+
   const handleToggleCompare = useCallback(() => {
     setCompareMode((prev) => {
       const next = !prev;
@@ -538,7 +862,7 @@ export default function App() {
           num_gr_replicas: 0,
           num_llm_replicas: blueprint.num_llm_replicas + freed,
           routing_policy: 'ann_only',
-          dag_nodes: dagNodes.map((n) => (n.id === 'gr_onerec' ? { ...n, enabled: false } : n)),
+          dag_nodes: dagNodes.map((n) => (n.kind === 'gr_onerec' ? { ...n, enabled: false } : n)),
           dag_edges: dagEdges,
         };
       } else if (variant === 'naive_colocate') {
@@ -584,15 +908,34 @@ export default function App() {
     URL.revokeObjectURL(url);
   }, [blueprint.name, simResult]);
 
-  const dlrmR = blueprint.dlrm_v2.dp_replicas ?? blueprint.num_dlrm_replicas;
-  const totalGpus =
-    blueprint.num_llm_replicas +
-    dlrmR * blueprint.dlrm_v2.mp_shards +
-    (blueprint.gr_enabled && blueprint.routing_policy !== 'ann_only' ? blueprint.num_gr_replicas : 0) +
-    (blueprint.coarse_ranker.enabled && blueprint.coarse_ranker.device === 'gpu' ? blueprint.coarse_ranker.gpu_replicas : 0) +
-    (blueprint.second_stage_reranker.enabled && blueprint.second_stage_reranker.device === 'gpu'
-      ? blueprint.second_stage_reranker.gpu_replicas
-      : 0);
+  const isPureRecSys = dagNodes.filter((n) => n.kind === 'small_llm_pool' && n.enabled).length === 0;
+
+  // Accurate multi-instance GPU count
+  const totalGpus = dagNodes.reduce((acc, n) => {
+    if (!n.enabled) return acc;
+    const p = (n.params ?? {}) as Record<string, unknown>;
+    if (n.kind === 'small_llm_pool') {
+      return acc + Number(p.num_replicas ?? blueprint.num_llm_replicas);
+    }
+    if (n.kind === 'dlrm_ranker') {
+      const r = Number(p.dp_replicas ?? blueprint.dlrm_v2.dp_replicas ?? blueprint.num_dlrm_replicas);
+      const s = Number(p.mp_shards ?? blueprint.dlrm_v2.mp_shards);
+      return acc + r * s;
+    }
+    if (n.kind === 'gr_onerec') {
+      const r = Number(p.num_replicas ?? (blueprint.gr_enabled ? blueprint.num_gr_replicas : 0));
+      return acc + r;
+    }
+    if (n.kind === 'coarse_ranker') {
+      const dev = (p.device as string | undefined) ?? blueprint.coarse_ranker.device;
+      return acc + (dev === 'gpu' ? Number(p.gpu_replicas ?? blueprint.coarse_ranker.gpu_replicas) : 0);
+    }
+    if (n.kind === 'second_stage_reranker') {
+      const dev = (p.device as string | undefined) ?? blueprint.second_stage_reranker.device;
+      return acc + (dev === 'gpu' ? Number(p.gpu_replicas ?? blueprint.second_stage_reranker.gpu_replicas) : 0);
+    }
+    return acc;
+  }, 0);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#F7F8FA] text-[#111827] overflow-hidden">
@@ -602,6 +945,8 @@ export default function App() {
         onSelectPreset={handleSelectPreset}
         onRunSim={() => void executeSim(blueprint, dagNodes, dagEdges, workload, compareMode, baselineBlueprint)}
         isSimulating={isSimulating}
+        onRunCapacityProbe={() => void handleRunCapacityProbe()}
+        isProbingCapacity={isProbingCapacity}
         compareMode={compareMode}
         onToggleCompare={handleToggleCompare}
         onOpenAutoPlan={() => setAutoPlanOpen(true)}
@@ -610,6 +955,7 @@ export default function App() {
         catalog={catalog}
         onChangeHardware={handleChangeHardware}
         totalGpus={totalGpus}
+        isPureRecSys={isPureRecSys}
         resources4d={simResult?.resources_4d ?? null}
         simWallMs={simResult?.kpis.sim_wall_time_ms ?? null}
       />
@@ -635,9 +981,13 @@ export default function App() {
           workload={workload}
           selectedNodeId={selectedNodeId}
           onSelectNode={setSelectedNodeId}
-          onToggleGr={handleToggleGr}
           onAddComponent={handleAddComponent}
           onChangeWorkload={handleChangeWorkload}
+          onLoadSampleTrace={(m) => void handleLoadSampleTrace(m)}
+          onUploadTrace={handleUploadTrace}
+          onClearTrace={handleClearTrace}
+          onChangeQualityProfile={handleChangeQualityProfile}
+          traceMeta={simResult?.kpis.trace_meta ?? null}
         />
 
         <main className="flex-1 min-w-0 relative">
@@ -663,7 +1013,12 @@ export default function App() {
           dagNodes={dagNodes}
           blueprint={blueprint}
           catalog={catalog}
+          physicalNodes={simResult?.resources_4d?.physical_nodes}
+          selectedTelemetry={simResult?.node_telemetry?.[selectedNodeId] ?? null}
+          highlightedField={highlightedField}
+          onApplyQuickFix={handleApplyQuickFix}
           onChangeBlueprint={handleChangeBlueprint}
+          onUpdateNode={handleUpdateNode}
           onChangeNodeGroup={handleChangeNodeGroup}
           onRemoveNode={handleRemoveNode}
           compareMode={compareMode}
@@ -678,17 +1033,32 @@ export default function App() {
         baselineResult={baselineResult}
         deltas={deltas}
         compareMode={compareMode}
+        capacityProbe={capacityProbe}
+        isProbingCapacity={isProbingCapacity}
+        onRunCapacityProbe={() => void handleRunCapacityProbe()}
         onFocusNode={setSelectedNodeId}
       />
 
-      {/* Auto-Planner Modal */}
+      {/* Capacity & Right-Sizing Modal */}
       <AutoPlannerModal
         open={autoPlanOpen}
         onClose={() => setAutoPlanOpen(false)}
         currentBlueprint={blueprint}
+        currentDagNodes={dagNodes}
+        currentDagEdges={dagEdges}
         currentWorkload={workload}
-        onApplyBlueprint={(bp, targetLc, targetFeed) => {
-          const nextWl = { ...workload, lc_qps: targetLc, feed_qps: targetFeed };
+        isPureRecSys={isPureRecSys}
+        onApplyBlueprint={(bp, targetLc, targetFeed, targetSlaMs) => {
+          const nextSla =
+            targetSlaMs ??
+            (bp.num_llm_replicas === 0 ? Math.min(200, workload.sla_lc_e2e_p99_ms) : workload.sla_lc_e2e_p99_ms);
+          const nextWl: WorkloadConfig = {
+            ...workload,
+            lc_qps: targetLc,
+            feed_qps: targetFeed,
+            sla_lc_e2e_p99_ms: nextSla,
+            sla_feed_e2e_p99_ms: bp.num_llm_replicas === 0 ? nextSla : workload.sla_feed_e2e_p99_ms,
+          };
           const n = bp.dag_nodes ?? DEFAULT_DAG_NODES;
           const e = bp.dag_edges ?? DEFAULT_DAG_EDGES;
           setActivePresetId(null);
@@ -696,6 +1066,8 @@ export default function App() {
           setDagNodes(n);
           setDagEdges(e);
           setWorkload(nextWl);
+          setCapacityProbe(null);
+          setSelectedNodeId(n[1]?.id ?? 'control_plane');
           void executeSim(bp, n, e, nextWl, compareMode, baselineBlueprint);
         }}
       />

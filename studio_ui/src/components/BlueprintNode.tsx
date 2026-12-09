@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
-import { X } from 'lucide-react';
-import type { HealthStatus, NodeKind, NodeTelemetryItem } from '../types';
+import { AlertCircle, AlertTriangle, X } from 'lucide-react';
+import type { HealthStatus, NodeIssue, NodeKind, NodeTelemetryItem } from '../types';
 
 export interface BlueprintNodeData extends Record<string, unknown> {
   id: string;
@@ -10,6 +10,8 @@ export interface BlueprintNodeData extends Record<string, unknown> {
   subtitle: string;
   badge: string;
   nodeGroup: string;
+  physicalNodes?: string[];
+  timeoutMs?: number | null;
   removable: boolean;
   telemetry?: NodeTelemetryItem;
   isSelected: boolean;
@@ -35,9 +37,12 @@ const STATUS_BAR: Record<HealthStatus, string> = {
 };
 
 export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) => {
+  const [popoverOpen, setPopoverOpen] = useState(false);
   const status: HealthStatus = data.telemetry?.status ?? 'healthy';
   const utilPct = Math.max(0, Math.min(100, data.telemetry?.utilization_pct ?? 0));
   const hbmPct = data.telemetry?.hbm_pct;
+  const issues: NodeIssue[] = data.telemetry?.issues ?? [];
+  const primaryIssue = issues[0] ?? null;
 
   const containerAlertStyle =
     status === 'critical'
@@ -51,7 +56,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
   return (
     <div
       onClick={() => data.onSelect?.()}
-      className={`w-[238px] cursor-pointer rounded-md border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] px-2.5 py-2 transition-colors ${containerAlertStyle} ${
+      className={`relative w-[238px] cursor-pointer rounded-md border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] px-2.5 py-2 transition-colors ${containerAlertStyle} ${
         data.isSelected ? 'ring-1 ring-[#1D4ED8] border-[#1D4ED8]' : ''
       }`}
     >
@@ -104,9 +109,25 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
 
       <div className="flex items-center justify-between gap-2 mt-0.5">
         <p className="text-[10px] text-[#64748B] truncate leading-tight">{data.subtitle}</p>
-        <span className="text-[9px] font-mono text-[#94A3B8] shrink-0">
-          {data.nodeGroup === 'gpu_pool' ? 'GPU-Node' : 'CPU-Node'}
-        </span>
+        <div className="flex items-center gap-1 shrink-0">
+          {data.timeoutMs != null && data.timeoutMs > 0 && (
+            <span
+              className="text-[9px] font-mono tabular-nums px-1 py-0.2 rounded bg-[#FFFBEB] border border-[#FDE68A] text-[#B45309]"
+              title={`Soft Timeout: ${data.timeoutMs} ms`}
+            >
+              TO {data.timeoutMs}ms
+            </span>
+          )}
+          <span className="text-[9px] font-mono text-[#64748B] bg-[#F7F8FA] border border-[#E2E6EC] rounded px-1">
+            {data.physicalNodes && data.physicalNodes.length > 0
+              ? data.physicalNodes.length === 1
+                ? data.physicalNodes[0].replace('_node_', '#')
+                : `${data.physicalNodes[0].replace('_node_', '#')}..${data.physicalNodes.length}n`
+              : data.nodeGroup === 'gpu_pool'
+                ? 'GPU'
+                : 'CPU'}
+          </span>
+        </div>
       </div>
 
       {/* Live Utilization Bar + optional KV HBM Bar */}
@@ -163,6 +184,80 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
           </button>
         )}
       </div>
+
+      {/* Inline Root-Cause Strip + Hover Diagnostic Popover */}
+      {primaryIssue && (status === 'critical' || status === 'warning') && (
+        <div
+          className="relative mt-1.5"
+          onMouseEnter={() => setPopoverOpen(true)}
+          onMouseLeave={() => setPopoverOpen(false)}
+        >
+          <div
+            className={`flex items-center justify-between gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium leading-tight ${
+              primaryIssue.severity === 'critical'
+                ? 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
+                : 'bg-[#FFFBEB] border-[#FDE68A] text-[#B45309]'
+            }`}
+          >
+            <span className="flex items-center gap-1 min-w-0 truncate">
+              {primaryIssue.severity === 'critical' ? (
+                <AlertCircle className="w-3 h-3 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+              )}
+              <span className="truncate">{primaryIssue.short_tag}</span>
+            </span>
+            {issues.length > 1 && (
+              <span
+                className={`px-1 rounded text-[9px] font-mono tabular-nums shrink-0 ${
+                  primaryIssue.severity === 'critical'
+                    ? 'bg-[#FEE2E2] text-[#991B1B]'
+                    : 'bg-[#FEF3C7] text-[#92400E]'
+                }`}
+              >
+                +{issues.length - 1}
+              </span>
+            )}
+          </div>
+
+          {popoverOpen && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="nodrag nopan absolute left-0 top-full mt-1.5 z-50 w-[290px] rounded-md bg-white border border-[#CBD5E1] shadow-[0_4px_14px_rgba(15,23,42,0.12)] p-2.5 space-y-2 text-left"
+            >
+              <div className="flex items-center justify-between border-b border-[#E2E6EC] pb-1">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+                  Root-Cause Diagnostics ({issues.length})
+                </span>
+                <span className="text-[9px] font-mono text-[#64748B]">Click node for Quick-Fix</span>
+              </div>
+              <div className="space-y-2 max-h-[220px] overflow-y-auto">
+                {issues.map((iss, idx) => (
+                  <div
+                    key={`${iss.dimension}-${idx}`}
+                    className={`pl-2 border-l-2 space-y-0.5 ${
+                      iss.severity === 'critical' ? 'border-l-[#B91C1C]' : 'border-l-[#B45309]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span
+                        className={`text-[11px] font-semibold leading-tight ${
+                          iss.severity === 'critical' ? 'text-[#991B1B]' : 'text-[#92400E]'
+                        }`}
+                      >
+                        {iss.short_tag}
+                      </span>
+                      <span className="text-[9px] font-mono text-[#64748B]">{iss.dimension}</span>
+                    </div>
+                    <div className="text-[10px] text-[#334155] leading-snug">{iss.reason}</div>
+                    <div className="text-[10px] text-[#1D4ED8] leading-snug">→ {iss.fix_suggestion}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       <Handle
         type="source"

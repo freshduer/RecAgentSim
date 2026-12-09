@@ -214,6 +214,7 @@ class SearchResult:
 # ── Worker-Local Caches (avoid re-fitting predictors across ProcessPoolExecutor tasks) ──
 _WORKER_TRACE_TABLE: Optional[TrajectoryLookupTable] = None
 _WORKER_BUNDLES: Dict[Tuple[str, str], HardwareCalibrationBundle] = {}
+_WORKER_V2_MODELS: Optional[Any] = None
 
 
 def _worker_init(profile_dir: str, trace_parquet: str) -> None:
@@ -632,3 +633,351 @@ class RecAutoPlanner:
         if "_task_order" in df.columns:
             df = df.sort_values("_task_order").drop(columns=["_task_order"]).reset_index(drop=True)
         return compute_pareto_frontier_3d(df)
+
+    def evaluate_v3_4d_grid(self, tasks: Sequence[Dict[str, Any]]) -> pd.DataFrame:
+        """v3.0 4D Native Multi-Core Evaluator (per-node placement, DLRM R x S + HBM Cache, ANN S x R, 0-LLM or Agentic)."""
+        enriched = []
+        for idx, t in enumerate(tasks):
+            item = dict(t)
+            item.setdefault("profile_dir", self.profile_dir)
+            item.setdefault("trace_parquet", self.trace_parquet)
+            item.setdefault("extra_meta", {})
+            item["extra_meta"] = {**item["extra_meta"], "_task_order": idx}
+            enriched.append(item)
+
+        rows: List[Dict[str, Any]] = []
+        if self.num_workers == 1 or len(enriched) <= 1:
+            for item in enriched:
+                rows.append(_run_v3_4d_evaluation_worker(item))
+        else:
+            with ProcessPoolExecutor(
+                max_workers=min(self.num_workers, len(enriched)),
+                initializer=_worker_init,
+                initargs=(self.profile_dir, self.trace_parquet),
+            ) as pool:
+                futs = [pool.submit(_run_v3_4d_evaluation_worker, item) for item in enriched]
+                for fut in as_completed(futs):
+                    rows.append(fut.result())
+
+        df = pd.DataFrame(rows)
+        if "_task_order" in df.columns:
+            df = df.sort_values("_task_order").drop(columns=["_task_order"]).reset_index(drop=True)
+        return df
+
+
+def _run_v3_4d_evaluation_worker(task: Dict[str, Any]) -> Dict[str, Any]:
+    """Worker evaluating one full v3.0 4D heterogeneous topology (Agentic or Pure RecSys)."""
+    from rec_sim.core.v2_resources import (
+        ANNV2Spec,
+        ClusterHardwareConfig,
+        CoarseRankerSpec,
+        DAGEdgeSpec,
+        DAGNodeSpec,
+        DLRMV2Spec,
+        FeatureStoreSpec,
+        GRInstanceSpec,
+        QualityProfileConfig,
+        SecondStageRerankerSpec,
+        SmallLLMInstanceSpec,
+        V2HardwareModels,
+        V2SimulationContext,
+        validate_and_compile_dag,
+    )
+    from rec_sim.core.v3_placement import audit_4d_resources_v3
+
+    global _WORKER_V2_MODELS
+    profile_dir = str(task["profile_dir"])
+    trace_parquet = str(task["trace_parquet"])
+    spec: Dict[str, Any] = task["v3_spec"]
+    is_pure_recsys = bool(spec.get("is_pure_recsys", False))
+    llm_model = str(spec.get("llm_model", "Qwen2.5-3B-Instruct"))
+    protocol = str(spec.get("orchestrator_protocol", "grpc"))
+    gr_beam = int(spec.get("gr_beam_width", 16))
+    seed = int(task.get("seed", 42))
+
+    trace_table, bundle = _get_worker_resources(
+        profile_dir=profile_dir,
+        trace_parquet=trace_parquet,
+        llm_model=llm_model,
+        transport=protocol,
+        beam_width=gr_beam,
+    )
+    if _WORKER_V2_MODELS is None:
+        _WORKER_V2_MODELS = V2HardwareModels(profile_dir)
+
+    hw_d = spec["hardware"]
+    hw = ClusterHardwareConfig(**hw_d)
+    dlrm = DLRMV2Spec(**spec["dlrm"])
+    ann = ANNV2Spec(**spec["ann"])
+    fs = FeatureStoreSpec(**spec.get("feature_store", {"enabled": False}))
+    coarse = CoarseRankerSpec(**spec.get("coarse_ranker", {"enabled": False}))
+    rerank = SecondStageRerankerSpec(**spec.get("second_stage_reranker", {"enabled": False}))
+
+    llm_instances: Dict[str, SmallLLMInstanceSpec] = {}
+    gr_instances: Dict[str, GRInstanceSpec] = {}
+    n_llm = 0 if is_pure_recsys else int(spec.get("num_llm_replicas", 0))
+    n_gr = 0 if is_pure_recsys else int(spec.get("num_gr_replicas", 0))
+    gr_enabled = bool(not is_pure_recsys and spec.get("gr_enabled", False) and n_gr > 0)
+
+    if n_llm > 0:
+        llm_instances["small_llm_pool"] = SmallLLMInstanceSpec(
+            instance_id="small_llm_pool",
+            model_name=llm_model,
+            num_replicas=n_llm,
+            kv_policy=str(spec.get("kv_policy", "dram_offload")),
+            dram_offload_gb_per_replica=float(spec.get("dram_offload_gb", 64.0)),
+            max_num_seqs=int(spec.get("max_num_seqs", 32)),
+            early_exit_turn_cap=spec.get("early_exit_turn_cap"),
+        )
+    if gr_enabled:
+        gr_instances["gr_onerec"] = GRInstanceSpec(
+            instance_id="gr_onerec",
+            enabled=True,
+            num_replicas=n_gr,
+            beam_width=gr_beam,
+        )
+
+    # Build clean DAG matching spec
+    d_nodes = [DAGNodeSpec(id="control_plane", kind="control_plane", node_group="cpu_pool")]
+    d_edges: List[DAGEdgeSpec] = []
+    if not is_pure_recsys:
+        d_nodes.append(DAGNodeSpec(id="small_llm_pool", kind="small_llm_pool", node_group="gpu_pool"))
+        d_nodes.append(DAGNodeSpec(id="feed_cache", kind="feed_cache", node_group="cpu_pool"))
+        d_edges.extend([
+            DAGEdgeSpec(id="e1", source="control_plane", target="small_llm_pool", edge_kind="lc_main"),
+            DAGEdgeSpec(id="e2", source="control_plane", target="feed_cache", edge_kind="feed_hot"),
+            DAGEdgeSpec(id="e3", source="feed_cache", target="small_llm_pool", edge_kind="be_refresh"),
+            DAGEdgeSpec(id="e4", source="small_llm_pool", target="ann_search", edge_kind="lc_main"),
+            DAGEdgeSpec(id="e5", source="feed_cache", target="ann_search", edge_kind="feed_fallback"),
+        ])
+        if gr_enabled:
+            d_nodes.append(DAGNodeSpec(id="gr_onerec", kind="gr_onerec", node_group="gpu_pool"))
+            d_edges.append(DAGEdgeSpec(id="e6", source="small_llm_pool", target="gr_onerec", edge_kind="lc_main"))
+    else:
+        d_edges.append(DAGEdgeSpec(id="e_cp_ann", source="control_plane", target="ann_search", edge_kind="lc_main"))
+
+    d_nodes.append(DAGNodeSpec(id="ann_search", kind="ann_search", node_group=ann.node_group))
+    upstream = ["ann_search"] + (["gr_onerec"] if gr_enabled else [])
+    if fs.enabled:
+        d_nodes.append(DAGNodeSpec(id="feature_store", kind="feature_store", node_group=fs.node_group))
+        for u in upstream:
+            d_edges.append(DAGEdgeSpec(id=f"e_{u}_fs", source=u, target="feature_store", edge_kind="lc_main"))
+        upstream = ["feature_store"]
+    if coarse.enabled:
+        d_nodes.append(DAGNodeSpec(id="coarse_ranker", kind="coarse_ranker", node_group=coarse.node_group))
+        for u in upstream:
+            d_edges.append(DAGEdgeSpec(id=f"e_{u}_cr", source=u, target="coarse_ranker", edge_kind="lc_main"))
+        upstream = ["coarse_ranker"]
+    d_nodes.append(DAGNodeSpec(id="dlrm_ranker", kind="dlrm_ranker", node_group=dlrm.node_group))
+    for u in upstream:
+        d_edges.append(DAGEdgeSpec(id=f"e_{u}_dlrm", source=u, target="dlrm_ranker", edge_kind="lc_main"))
+    upstream = ["dlrm_ranker"]
+    if rerank.enabled:
+        d_nodes.append(DAGNodeSpec(id="second_stage_reranker", kind="second_stage_reranker", node_group=rerank.node_group))
+        for u in upstream:
+            d_edges.append(DAGEdgeSpec(id=f"e_{u}_rr", source=u, target="second_stage_reranker", edge_kind="lc_main"))
+
+    dag_val = validate_and_compile_dag(d_nodes, d_edges)
+    report = audit_4d_resources_v3(
+        hw=hw,
+        llm_instances=llm_instances,
+        gr_instances=gr_instances,
+        dlrm_instances={"dlrm_ranker": dlrm},
+        ann_instances={"ann_search": ann},
+        fs_instances={"feature_store": fs} if fs.enabled else {},
+        coarse_instances={"coarse_ranker": coarse} if coarse.enabled else {},
+        reranker_instances={"second_stage_reranker": rerank} if rerank.enabled else {},
+        custom_stages={},
+        orch_cpu_cores=int(spec.get("orch_cpu_cores", 8)),
+        feed_cache_enabled=(not is_pure_recsys),
+        feed_cache_ram_gb=float(spec.get("feed_cache_ram_gb", 16.0)),
+    )
+
+    qp_d = spec.get("quality_profile") or {"enabled": False, "mode": "none"}
+    qp = QualityProfileConfig(
+        enabled=bool(qp_d.get("enabled", False)),
+        mode=str(qp_d.get("mode", "none")),
+        metric_name=str(qp_d.get("metric_name", "Quality")),
+        branch_scores=dict(qp_d.get("branch_scores", {})),
+        node_bonuses=dict(qp_d.get("node_bonuses", {})),
+        timeout_degrade_penalty=float(qp_d.get("timeout_degrade_penalty", 0.05)),
+    )
+
+    v2_ctx = V2SimulationContext(
+        hw=hw,
+        models=_WORKER_V2_MODELS,
+        report=report,
+        dlrm=dlrm,
+        ann=ann,
+        fs=fs,
+        coarse=coarse,
+        reranker=rerank,
+        custom_stages={},
+        lc_tool_stages=dag_val.lc_tool_stages,
+        fallback_stages=dag_val.fallback_stages,
+        node_groups={n.id: n.node_group for n in d_nodes},
+        orch_cpu_cores=int(spec.get("orch_cpu_cores", 8)),
+        is_pure_recsys=is_pure_recsys,
+        pure_recsys_stages=dag_val.pure_recsys_stages,
+        llm_stages=dag_val.llm_stages,
+        feed_cache_enabled=(not is_pure_recsys),
+        node_kinds={n.id: n.kind for n in d_nodes},
+        llm_instances=llm_instances,
+        gr_instances=gr_instances,
+        dlrm_instances={"dlrm_ranker": dlrm},
+        ann_instances={"ann_search": ann},
+        fs_instances={"feature_store": fs} if fs.enabled else {},
+        coarse_instances={"coarse_ranker": coarse} if coarse.enabled else {},
+        reranker_instances={"second_stage_reranker": rerank} if rerank.enabled else {},
+        quality_profile=qp,
+    )
+
+    lc_qps = float(task["lc_qps"])
+    feed_qps = float(task["feed_qps"])
+    duration_s = float(task["duration_seconds"])
+    warmup_s = float(task["warmup_seconds"])
+    sla: SLAConstraints = task["sla"]
+    routing = str(spec.get("routing_policy", "ann_only")) if gr_enabled else "ann_only"
+
+    if is_pure_recsys:
+        # In pure RecSys mode, drive total target QPS as `feed` events (which route straight into pure_recsys_stages)
+        target_qps = max(1.0, feed_qps + lc_qps)
+        events = generate_open_loop_trace(
+            lc_qps=0.0,
+            feed_qps=target_qps,
+            duration_seconds=duration_s,
+            gr_enabled=False,
+            trace_table=trace_table,
+            routing_policy="ann_only",
+            active_user_pool=int(task.get("active_user_pool", 4000)),
+            seed=seed,
+        )
+    else:
+        events = generate_open_loop_trace(
+            lc_qps=lc_qps,
+            feed_qps=feed_qps,
+            duration_seconds=duration_s,
+            gr_enabled=gr_enabled,
+            trace_table=trace_table,
+            routing_policy=routing,
+            adaptive_gr_fraction=float(spec.get("adaptive_gr_fraction", 0.50)),
+            active_user_pool=int(task.get("active_user_pool", 4000)),
+            seed=seed,
+        )
+
+    topo = TopologyConfig(
+        cluster_mode=str(spec.get("cluster_mode", "dual_mode_shared")),
+        orchestrator={"cpu_nodes": hw.num_cpu_nodes, "serialization": protocol},
+        small_llm_pool=SmallLLMPoolConfig(
+            model_name=llm_model,
+            gpu_type=hw.gpu_type,
+            tp_size=1,
+            num_replicas=max(1, n_llm),
+            max_num_seqs=int(spec.get("max_num_seqs", 32)),
+            kv_retention_policy=str(spec.get("kv_policy", "dram_offload")),
+            dram_offload_gb_per_replica=float(spec.get("dram_offload_gb", 64.0)),
+        ),
+        tool_nodes={
+            "ann_search": ToolNodeConfig(name="ann_search", enabled=True, num_replicas=ann.replica_groups),
+            "dlrm_ranker": ToolNodeConfig(name="dlrm_ranker", enabled=True, num_replicas=dlrm.dp_replicas, gpu_type=hw.gpu_type),
+            "gr_onerec": ToolNodeConfig(name="gr_onerec", enabled=gr_enabled, num_replicas=max(1, n_gr), gpu_type=hw.gpu_type, extra={"beam_width": gr_beam}),
+        },
+        feed_cache={"enabled": (not is_pure_recsys), "capacity_users": 100000, "low_watermark_screens": 2, "ttl_seconds": 300, "forced_fallback_on_miss": True},
+    )
+
+    sim = WholeSessionSimulator(
+        topology=topo,
+        calibration=bundle,
+        trace_table=trace_table,
+        early_exit_turn_cap=spec.get("early_exit_turn_cap"),
+        sla_lc_e2e_p99_ms=sla.lc_e2e_p99_ms,
+        sla_lc_ttft_p99_ms=sla.lc_ttft_p99_ms,
+        sla_feed_fallback_ms=sla.feed_e2e_p99_ms,
+        warm_cache_fraction=0.80,
+        enable_staleness_expiry=True,
+        dlrm_max_batch_size=dlrm.max_batch_size,
+        v2_context=v2_ctx,
+        seed=seed,
+    )
+    res = sim.run(events, warmup_ms=warmup_s * 1000.0)
+    s = res.summary
+    fp = report.cluster_footprint
+    hr_cost = float(fp["total_hourly_usd"])
+
+    lc_comp = int(s.get("lc_completed", 0))
+    feed_comp = int(s.get("feed_completed", 0))
+    e2e_p99 = float(s.get("lc_e2e_p99_ms", 0.0))
+    ttft_p99 = float(s.get("lc_ttft_p99_ms", 0.0))
+    feed_p99 = float(s.get("feed_e2e_p99_ms", 0.0))
+    goodput = float(s.get("lc_goodput_qps", 0.0))
+    slo_att = float(s.get("lc_slo_attainment", 0.0))
+    nic_util = float(s.get("nic_utilization", 0.0))
+
+    lc_hit = float(s.get("lc_hit_at_10", 0.0))
+    lc_ndcg = float(s.get("lc_ndcg_at_10", 0.0))
+    feed_hit = float(s.get("feed_effective_hit_at_10", lc_hit))
+    feed_ndcg = float(s.get("feed_effective_ndcg_at_10", lc_ndcg))
+    eff_hit = (lc_hit * max(lc_comp, 1) + feed_hit * feed_comp) / (max(lc_comp, 1) + feed_comp) if (qp.enabled and feed_comp > 0) else (lc_hit if qp.enabled else 0.0)
+    eff_ndcg = (lc_ndcg * max(lc_comp, 1) + feed_ndcg * feed_comp) / (max(lc_comp, 1) + feed_comp) if (qp.enabled and feed_comp > 0) else (lc_ndcg if qp.enabled else 0.0)
+
+    physically_feasible = bool(report.is_physically_feasible and nic_util < 0.95)
+    if is_pure_recsys:
+        meets_sla = bool(
+            physically_feasible
+            and lc_comp > 0
+            and e2e_p99 <= sla.feed_e2e_p99_ms
+            and slo_att >= sla.min_lc_slo_attainment
+        )
+    else:
+        meets_sla = bool(
+            physically_feasible
+            and lc_comp > 0
+            and e2e_p99 <= sla.lc_e2e_p99_ms
+            and ttft_p99 <= sla.lc_ttft_p99_ms
+            and (feed_comp == 0 or feed_p99 <= sla.feed_e2e_p99_ms)
+            and slo_att >= sla.min_lc_slo_attainment
+        )
+
+    gp_per_dollar = goodput / max(hr_cost, 1e-6)
+    util_gp = eff_hit * gp_per_dollar if qp.enabled else gp_per_dollar
+    cost_per_1k = (hr_cost / 3600.0) / max(goodput, 1e-4) * 1000.0
+
+    out = {
+        "is_pure_recsys": is_pure_recsys,
+        "is_physically_feasible": physically_feasible,
+        "meets_all_sla": meets_sla,
+        "num_llm_replicas": n_llm,
+        "num_gr_replicas": n_gr if gr_enabled else 0,
+        "num_dlrm_gpus": dlrm.total_gpus,
+        "dlrm_r": dlrm.dp_replicas,
+        "dlrm_s": dlrm.mp_shards,
+        "dlrm_placement": report.dlrm_effective_placement,
+        "dlrm_hbm_cache_gb": dlrm.hbm_cache_gb,
+        "ann_s": ann.index_shards,
+        "ann_r": ann.replica_groups,
+        "total_gpus": int(fp["total_gpus"]),
+        "num_gpu_nodes": int(fp["num_gpu_nodes"]),
+        "num_cpu_nodes": int(fp["num_cpu_nodes"]),
+        "gr_enabled": gr_enabled,
+        "routing_policy": routing,
+        "gr_beam_width": gr_beam,
+        "early_exit_turn_cap": spec.get("early_exit_turn_cap"),
+        "hourly_cost_usd": round(hr_cost, 2),
+        "lc_goodput_qps": round(goodput, 3),
+        "lc_e2e_p99_ms": round(e2e_p99, 2),
+        "feed_e2e_p99_ms": round(feed_p99, 2),
+        "nic_utilization": round(nic_util, 4),
+        "effective_hit_at_10": round(eff_hit, 4),
+        "effective_ndcg_at_10": round(eff_ndcg, 4),
+        "cost_per_1k_lc_usd": round(cost_per_1k, 4),
+        "goodput_per_dollar": round(gp_per_dollar, 4),
+        "utility_weighted_goodput": round(util_gp, 4),
+        "oom_flags": {
+            "dlrm_hbm_oom": report.dlrm_hbm_oom,
+            "gpu_host_dram_oom": report.gpu_host_dram_oom,
+            "cpu_host_dram_oom": report.cpu_host_dram_oom,
+            "local_node_oom": report.local_node_oom,
+        },
+    }
+    out.update(task.get("extra_meta", {}))
+    return out

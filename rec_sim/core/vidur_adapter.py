@@ -193,18 +193,29 @@ class SmallLLMPredictor:
         # Derive usable KV HBM budget directly from measured GPU VRAM & model size
         # (matches vLLM memory profiling: 3B weights ~5.8 GiB + ~1.5 GiB act -> ~18.1 GiB KV at util=0.80 on 32GB V100S;
         #  7B weights ~14.2 GiB + ~1.4 GiB act -> ~9.7 GiB KV at util=0.80 on 32GB V100S)
-        est_weight_gb = 14.24 if "7b" in slug else (5.79 if "3b" in slug else 3.0)
-        est_act_gb = 1.45
-        self.usable_kv_mb = max(
-            1024.0,
-            (self.gpu_vram_gb * self.gpu_memory_utilization - est_weight_gb - est_act_gb) * 1024.0,
-        )
+        self.est_weight_gb = 14.24 if "7b" in slug else (5.79 if "3b" in slug else 3.0)
+        self.est_act_gb = 1.45
+        self.usable_kv_mb = self.usable_kv_mb_for_hbm(self.gpu_vram_gb)
 
         # Fit Prefill, Decode TPOT, and KV recompute / PCIe transfer predictors
         self.prefill_reg = _DualCandidateRegressor(f"{model_name}:prefill_ms", seed=seed)
         self.decode_step_reg = _DualCandidateRegressor(f"{model_name}:decode_tpot_ms", seed=seed)
         self.cv_reports: Dict[str, CVReport] = {}
         self._fit_models()
+
+    def usable_kv_mb_for_hbm(self, gpu_hbm_gb: Optional[float] = None) -> float:
+        """Compute dynamic usable KV HBM capacity (MB) for a configured GPU HBM size.
+
+        Note: KV capacity scales physically with `gpu_hbm_gb` (minus FP16 weights & activations),
+        while prefill/decode kernel execution times remain calibrated to the measured V100S-32GB profile.
+        """
+        vram_gb = float(gpu_hbm_gb) if gpu_hbm_gb is not None else float(self.gpu_vram_gb)
+        avail_gb = vram_gb * self.gpu_memory_utilization - self.est_weight_gb - self.est_act_gb
+        return max(256.0, avail_gb * 1024.0)
+
+    def llm_weights_fit_hbm(self, gpu_hbm_gb: Optional[float] = None) -> bool:
+        vram_gb = float(gpu_hbm_gb) if gpu_hbm_gb is not None else float(self.gpu_vram_gb)
+        return (vram_gb * 0.92) >= (self.est_weight_gb + self.est_act_gb)
 
     @staticmethod
     def _prefill_features(batch_size: float, prompt_len: float) -> List[float]:

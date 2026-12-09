@@ -2,12 +2,15 @@ import type {
   AutoPlanRequest,
   AutoPlanResponse,
   BlueprintConfig,
+  CapacityProbeResponse,
   CatalogResponse,
   CompareResponse,
   DAGEdgeConfig,
   DAGNodeConfig,
   DAGValidationInfo,
   PresetScenario,
+  RightSizeRequest,
+  RightSizeResponse,
   SimulationResponse,
   WorkloadConfig,
 } from './types';
@@ -69,4 +72,41 @@ export function runAutoPlan(req: AutoPlanRequest): Promise<AutoPlanResponse> {
     method: 'POST',
     body: JSON.stringify(req),
   });
+}
+
+export function runCapacityProbe(
+  blueprint: BlueprintConfig,
+  workload: WorkloadConfig,
+  probeDurationS = 8.0,
+): Promise<CapacityProbeResponse> {
+  return apiFetch<CapacityProbeResponse>('/api/capacity_probe', {
+    method: 'POST',
+    body: JSON.stringify({ blueprint, workload, probe_duration_s: probeDurationS }),
+  });
+}
+
+export function runRightSize(req: RightSizeRequest): Promise<RightSizeResponse> {
+  return apiFetch<RightSizeResponse>('/api/right_size', {
+    method: 'POST',
+    body: JSON.stringify(req),
+  });
+}
+
+export function fetchSampleTrace(
+  mode: 'pure_recsys' | 'dual_mode' = 'pure_recsys',
+): Promise<{
+  name: string;
+  format: 'jsonl';
+  content: string;
+  meta: {
+    format: string;
+    total_requests: number;
+    lc_requests: number;
+    feed_requests: number;
+    recsys_requests: number;
+    duration_seconds: number;
+    effective_qps: number;
+  };
+}> {
+  return apiFetch(`/api/sample_trace?mode=${mode}`);
 }
