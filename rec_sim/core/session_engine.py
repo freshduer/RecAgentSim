@@ -423,10 +423,9 @@ class WholeSessionSimulator:
                 step_chunk = 0
                 step_ms = self.cal.llm.predict_iteration_ms(pf_token_counts, []) + extra_kv_ms
         else:
-            min_rem = min(s.cur_decode_remaining for s in rep.active_decode)
-            step_chunk = min(min_rem, 4)
-            one_tok_ms = self.cal.llm.predict_iteration_ms([], dc_contexts)
-            step_ms = one_tok_ms * step_chunk
+            # Exact 1-token continuous-batching decode step (matches live vLLM num_scheduler_steps=1)
+            step_chunk = 1
+            step_ms = self.cal.llm.predict_iteration_ms([], dc_contexts)
 
         rep.busy_time_ms += step_ms
         self._schedule(
