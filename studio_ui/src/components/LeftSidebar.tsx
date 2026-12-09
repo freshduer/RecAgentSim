@@ -62,8 +62,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   e.dataTransfer.setData('application/recvidur-node', item.kind);
                   e.dataTransfer.effectAllowed = 'copy';
                 }}
+                onMouseDown={() => onSelectNode(item.kind)}
                 onClick={() => onSelectNode(item.kind)}
-                className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-md border cursor-grab active:cursor-grabbing transition-colors ${
+                className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-md border cursor-pointer transition-colors ${
                   active
                     ? 'bg-[#F7F8FA] border-[#1D4ED8] text-[#111827]'
                     : 'bg-white border-[#E2E6EC] hover:bg-[#F7F8FA] text-[#334155]'

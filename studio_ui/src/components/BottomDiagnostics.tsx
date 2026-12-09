@@ -83,35 +83,46 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         },
       },
       legend: {
+        type: 'scroll',
         top: 0,
         left: 0,
+        right: 0,
         textStyle: { color: '#475569', fontSize: 10 },
         itemWidth: 10,
         itemHeight: 8,
         itemGap: 10,
+        pageIconSize: 10,
+        pageTextStyle: { color: '#64748B', fontSize: 10 },
       },
-      grid: { left: 68, right: 20, top: 28, bottom: 22 },
+      grid: { left: 8, right: 34, top: 30, bottom: 8, containLabel: true },
       xAxis: {
         type: 'value',
         name: 'ms',
+        nameGap: 8,
         nameTextStyle: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
-        axisLabel: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
+        axisLabel: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono', margin: 6 },
         axisLine: { lineStyle: { color: '#E2E8F0' } },
         splitLine: { lineStyle: { color: '#E2E8F0', type: 'dashed' } },
       },
       yAxis: {
         type: 'category',
         data: categories,
-        axisLabel: { color: '#111827', fontSize: 11, fontWeight: 500 },
+        axisLabel: { color: '#111827', fontSize: 11, fontWeight: 500, margin: 8 },
         axisLine: { lineStyle: { color: '#CBD5E1' } },
         axisTick: { show: false },
       },
       series,
-    });
+    }, true);
 
+    inst.resize();
+    const ro = new ResizeObserver(() => inst.resize());
+    ro.observe(chartRef.current);
     const handleResize = () => inst.resize();
     window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', handleResize);
+    };
   }, [simResult, baselineResult, compareMode]);
 
   useEffect(() => {
@@ -124,7 +135,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
   const k = simResult?.kpis;
 
   return (
-    <section className="h-[246px] shrink-0 border-t border-[#E2E6EC] bg-white flex flex-col">
+    <section className="h-[278px] shrink-0 border-t border-[#E2E6EC] bg-white flex flex-col">
       {/* High-Density KPI Strip */}
       <div className="grid grid-cols-4 lg:grid-cols-8 divide-x divide-[#E2E6EC] border-b border-[#E2E6EC]">
         <KpiCell
@@ -181,8 +192,8 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
 
       {/* Bottom Split: Breakdown Chart + Bottleneck Diagnostics */}
       <div className="flex-1 grid grid-cols-12 min-h-0">
-        <div className="col-span-12 lg:col-span-7 border-r border-[#E2E6EC] px-3 py-1.5 flex flex-col min-h-0">
-          <div className="flex items-center justify-between text-[11px] mb-0.5">
+        <div className="col-span-12 lg:col-span-7 border-r border-[#E2E6EC] px-3 py-2 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex items-center justify-between text-[11px] mb-1 shrink-0">
             <span className="font-semibold text-[#111827]">
               Stage-by-Stage Mean LC Latency Breakdown
             </span>
@@ -192,7 +203,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
               </span>
             )}
           </div>
-          <div ref={chartRef} className="flex-1 w-full min-h-[105px]" />
+          <div ref={chartRef} className="flex-1 w-full min-h-[135px]" />
         </div>
 
         <div className="col-span-12 lg:col-span-5 px-3 py-1.5 flex flex-col min-h-0 overflow-y-auto bg-[#F7F8FA]/60">

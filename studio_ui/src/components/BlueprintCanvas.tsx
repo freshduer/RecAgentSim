@@ -112,10 +112,14 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         badge: s.badge,
         telemetry: telemetry?.[s.kind],
         isSelected: selectedNode === s.kind,
+        onSelect: () => {
+          setSelectedEdgeId(null);
+          onSelectNode(s.kind);
+        },
         onToggleGr: s.kind === 'gr_onerec' ? onToggleGr : undefined,
       },
     }));
-  }, [blueprint, positions, selectedNode, telemetry, onToggleGr]);
+  }, [blueprint, positions, selectedNode, telemetry, onSelectNode, onToggleGr]);
 
   const edges: Edge[] = useMemo(() => {
     const grOn = blueprint.gr_enabled && blueprint.num_gr_replicas > 0 && blueprint.routing_policy !== 'ann_only';
@@ -201,22 +205,33 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
     ];
   }, [blueprint, telemetry, hoveredEdgeId, selectedEdgeId]);
 
-  const onNodesChange = useCallback((changes: NodeChange<BlueprintFlowNode>[]) => {
-    setPositions((prev) => {
-      const fakeNodes: BlueprintFlowNode[] = (Object.keys(prev) as NodeKind[]).map((k) => ({
-        id: k,
-        type: 'blueprintNode',
-        position: prev[k],
-        data: { kind: k, title: '', subtitle: '', badge: '', isSelected: false },
-      }));
-      const updated = applyNodeChanges(changes, fakeNodes);
-      const next = { ...prev };
-      for (const n of updated) {
-        next[n.id as NodeKind] = n.position;
+  const onNodesChange = useCallback(
+    (changes: NodeChange<BlueprintFlowNode>[]) => {
+      for (const ch of changes) {
+        if (ch.type === 'select' && ch.selected) {
+          setSelectedEdgeId(null);
+          onSelectNode(ch.id as NodeKind);
+        }
       }
-      return next;
-    });
-  }, []);
+      const posChanges = changes.filter((ch) => ch.type === 'position');
+      if (posChanges.length === 0) return;
+      setPositions((prev) => {
+        const fakeNodes: BlueprintFlowNode[] = (Object.keys(prev) as NodeKind[]).map((k) => ({
+          id: k,
+          type: 'blueprintNode',
+          position: prev[k],
+          data: { kind: k, title: '', subtitle: '', badge: '', isSelected: false },
+        }));
+        const updated = applyNodeChanges(posChanges, fakeNodes);
+        const next = { ...prev };
+        for (const n of updated) {
+          next[n.id as NodeKind] = n.position;
+        }
+        return next;
+      });
+    },
+    [onSelectNode],
+  );
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -260,8 +275,13 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
+        nodeDragThreshold={8}
         onNodesChange={onNodesChange}
         onNodeClick={(_, node) => {
+          setSelectedEdgeId(null);
+          onSelectNode(node.id as NodeKind);
+        }}
+        onNodeDragStart={(_, node) => {
           setSelectedEdgeId(null);
           onSelectNode(node.id as NodeKind);
         }}

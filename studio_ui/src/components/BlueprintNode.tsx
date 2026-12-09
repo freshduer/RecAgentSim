@@ -9,6 +9,7 @@ export interface BlueprintNodeData extends Record<string, unknown> {
   badge: string;
   telemetry?: NodeTelemetryItem;
   isSelected: boolean;
+  onSelect?: () => void;
   onToggleGr?: () => void;
 }
 
@@ -44,7 +45,8 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
 
   return (
     <div
-      className={`w-[232px] rounded-md border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] px-2.5 py-2 transition-colors ${containerAlertStyle} ${
+      onClick={() => data.onSelect?.()}
+      className={`w-[232px] cursor-pointer rounded-md border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] px-2.5 py-2 transition-colors ${containerAlertStyle} ${
         data.isSelected ? 'ring-1 ring-[#1D4ED8] border-[#1D4ED8]' : ''
       }`}
     >
