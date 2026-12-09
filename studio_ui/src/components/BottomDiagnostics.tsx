@@ -255,6 +255,15 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
       });
     }
 
+    (capacityProbe.curve_events ?? []).forEach((ev, i) => {
+      markLineData.push({
+        xAxis: ev.qps,
+        name: ev.kind,
+        lineStyle: { color: '#B45309', type: 'dotted', width: 1.2 },
+        label: { position: i % 2 === 0 ? 'insideStartTop' : 'insideStartBottom', formatter: `${ev.label} @${ev.qps.toFixed(0)}`, color: '#B45309', fontSize: 9, fontFamily: 'JetBrains Mono' },
+      });
+    });
+
     inst.setOption(
       {
         backgroundColor: '#FFFFFF',

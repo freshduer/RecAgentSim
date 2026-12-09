@@ -426,6 +426,7 @@ export interface CapacityProbeResponse {
   hourly_cost_usd: number;
   cost_per_1k_at_max_usd: number;
   load_curve: CapacityCurvePoint[];
+  curve_events?: Array<{ kind: string; qps: number; label: string }>;
   bottleneck_ranking: BottleneckRankItem[];
   node_telemetry?: Record<string, NodeTelemetryItem>;
   physical_nodes: PhysicalNodeReport[];

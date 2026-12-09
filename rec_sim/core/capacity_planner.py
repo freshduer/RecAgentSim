@@ -562,6 +562,29 @@ def _extract_curve_point(offered_lc: float, offered_feed: float, sim: Dict[str, 
     }
 
 
+def _detect_curve_events(curve: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Mark where discrete behaviours begin on the load curve (explains visible steps)."""
+    events: List[Dict[str, Any]] = []
+    pts = sorted(curve, key=lambda p: p["offered_qps"])
+
+    def _first(pred: Callable[[Dict[str, Any]], bool]) -> Optional[Dict[str, Any]]:
+        return next((p for p in pts if pred(p)), None)
+
+    p = _first(lambda x: x.get("timeout_degrade_rate", 0.0) >= 0.05)
+    if p:
+        events.append({"kind": "timeout_onset", "qps": p["offered_qps"],
+                       "label": f"Soft timeout starts firing ({p['timeout_degrade_rate'] * 100:.0f}% degraded)"})
+    for key, thr, kind, name in (
+        ("max_nic_util", 90.0, "nic_saturation", "NIC saturated"),
+        ("max_gpu_util", 90.0, "gpu_saturation", "GPU saturated"),
+        ("max_cpu_util", 100.0, "cpu_saturation", "CPU oversubscribed"),
+    ):
+        p = _first(lambda x, k=key, t=thr: x.get(k, 0.0) >= t)
+        if p:
+            events.append({"kind": kind, "qps": p["offered_qps"], "label": f"{name} (>={thr:.0f}%)"})
+    return events
+
+
 def run_capacity_probe(
     blueprint_dict: Dict[str, Any],
     workload_dict: Dict[str, Any],
@@ -809,9 +832,32 @@ def run_capacity_probe(
         else:
             break
 
+    # Round 4: densify the largest visible discontinuity (p99 jump >1.8x or goodput drop) so the
+    # plotted curve shows the transition instead of one huge step between two distant probe points.
+    for _ in range(2):
+        ord_now = sorted(evaluated.items(), key=lambda kv: kv[0])
+        worst: Optional[Tuple[float, float, float]] = None
+        for (m_a, (p_a, _)), (m_b, (p_b, _)) in zip(ord_now[:-1], ord_now[1:]):
+            if m_b <= m_a * 1.04:
+                continue
+            jump = max(p_b["p99_ms"] / max(p_a["p99_ms"], 1e-3), 1.0)
+            if p_b["goodput_qps"] < 0.9 * p_a["goodput_qps"]:
+                jump = max(jump, 2.5)
+            if jump > 1.8 and (worst is None or jump > worst[0]):
+                worst = (jump, m_a, m_b)
+        if worst is None:
+            break
+        _, m_a, m_b = worst
+        est_total_points = completed_points + 2
+        _eval_batch(
+            [round(m_a + (m_b - m_a) / 3.0, 4), round(m_a + 2.0 * (m_b - m_a) / 3.0, 4)],
+            "Densifying curve around sharp transition",
+        )
+
     ordered = sorted(evaluated.items(), key=lambda kv: kv[1][0]["offered_qps"])
     load_curve = [pt for _, (pt, _) in ordered]
     low_pass, high_fail = _bracket()
+    curve_events = _detect_curve_events(load_curve)
 
     pt_1, sim_1 = evaluated.get(1.0, ordered[0][1])
     is_pure = bool(sim_1["kpis"].get("is_pure_recsys", False))
@@ -874,6 +920,7 @@ def run_capacity_probe(
         "hourly_cost_usd": round(hourly_cost, 2),
         "cost_per_1k_at_max_usd": round(cost_1k, 4),
         "load_curve": load_curve,
+        "curve_events": curve_events,
         "bottleneck_ranking": bns,
         "node_telemetry": knee_sim.get("node_telemetry", {}),
         "physical_nodes": knee_sim["resources_4d"].get("physical_nodes", []),
