@@ -834,12 +834,12 @@ def run_capacity_probe(
 
     # Round 4: densify the largest visible discontinuity (p99 jump >1.8x or goodput drop) so the
     # plotted curve shows the transition instead of one huge step between two distant probe points.
-    for _ in range(2):
+    for _ in range(1):
         ord_now = sorted(evaluated.items(), key=lambda kv: kv[0])
         worst: Optional[Tuple[float, float, float]] = None
         for (m_a, (p_a, _)), (m_b, (p_b, _)) in zip(ord_now[:-1], ord_now[1:]):
-            if m_b <= m_a * 1.04:
-                continue
+            if m_b <= m_a * 1.04 or not p_a["meets_sla"]:
+                continue  # skip deep-overload gaps: expensive and uninformative
             jump = max(p_b["p99_ms"] / max(p_a["p99_ms"], 1e-3), 1.0)
             if p_b["goodput_qps"] < 0.9 * p_a["goodput_qps"]:
                 jump = max(jump, 2.5)
