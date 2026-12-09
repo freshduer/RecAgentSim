@@ -167,6 +167,7 @@ class WholeSessionSimulator:
         warm_cache_fraction: float = 0.70,
         enable_prefix_caching: bool = False,
         enable_chunked_prefill: bool = False,
+        enable_staleness_expiry: bool = False,
         dlrm_max_batch_size: int = 32,
         seed: int = 42,
     ) -> None:
@@ -183,6 +184,7 @@ class WholeSessionSimulator:
         self.warm_cache_fraction = float(warm_cache_fraction)
         self.enable_prefix_caching = bool(enable_prefix_caching)
         self.enable_chunked_prefill = bool(enable_chunked_prefill)
+        self.enable_staleness_expiry = bool(enable_staleness_expiry)
         self.dlrm_max_batch_size = max(1, int(dlrm_max_batch_size))
         self.rng = np.random.default_rng(seed)
 
@@ -225,6 +227,9 @@ class WholeSessionSimulator:
         }
         if gr_cfg and gr_cfg.enabled:
             self.tool_pools["gr_onerec"] = _ToolPoolState("gr_onerec", gr_cfg.num_replicas, concurrency_per_replica=1)
+            self._gr_beam_width: Optional[int] = int(gr_cfg.extra.get("beam_width", 16))
+        else:
+            self._gr_beam_width = None
 
         # Build Feed Candidate Cache
         fc = topology.feed_cache
@@ -319,8 +324,8 @@ class WholeSessionSimulator:
             self._start_replica_iteration(rep, now_ms)
 
     def _start_replica_iteration(self, rep: _SmallLLMReplicaState, now_ms: float) -> None:
-        # Cancel stale BE jobs under dual_mode_shared before wasting GPU tokens
-        if self.topology.cluster_mode == "dual_mode_shared":
+        # Cancel stale BE jobs under dual_mode_shared before wasting GPU tokens (both waiting & mid-decode)
+        if self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated"):
             kept_be: Deque[SessionState] = deque()
             while rep.be_waiting:
                 be_s = rep.be_waiting.popleft()
@@ -333,6 +338,18 @@ class WholeSessionSimulator:
                 else:
                     kept_be.append(be_s)
             rep.be_waiting = kept_be
+            if self.enable_staleness_expiry and rep.active_decode:
+                kept_active: List[SessionState] = []
+                for s in rep.active_decode:
+                    if s.priority == "be" and now_ms > s.staleness_deadline_ms:
+                        s.cancelled = True
+                        rep.kv.release(s.session_id)
+                        self.feed_cache.cancel_be_refresh(s.user_id)
+                        self.be_cancelled_count += 1
+                        self.wasted_be_tokens += s.tokens_generated
+                    else:
+                        kept_active.append(s)
+                rep.active_decode = kept_active
 
         # Admit waiting prefill turns up to replica concurrency cap
         admitted_prefills: List[SessionState] = []
@@ -509,13 +526,18 @@ class WholeSessionSimulator:
             sess.completed = True
             sess.finish_ms = now_ms
             if sess.priority == "be":
-                self.feed_cache.complete_be_refresh(
-                    user_id=sess.user_id,
-                    now_ms=now_ms,
-                    ndcg10=sess.ndcg_at_10,
-                    hit10=sess.hit_at_10,
-                    source_path=sess.branch_path,
-                )
+                if self.enable_staleness_expiry and now_ms > sess.staleness_deadline_ms:
+                    # Completed too late after user churn / inventory drift -> tokens wasted, cache not refreshed!
+                    self.wasted_be_tokens += sess.tokens_generated
+                    self.feed_cache.cancel_be_refresh(sess.user_id)
+                else:
+                    self.feed_cache.complete_be_refresh(
+                        user_id=sess.user_id,
+                        now_ms=now_ms,
+                        ndcg10=sess.ndcg_at_10,
+                        hit10=sess.hit_at_10,
+                        source_path=sess.branch_path,
+                    )
             return
 
         # If Turn-2 early exit finishes Turn 1 (0-indexed) and needs DLRM ranker, it executes DLRM and finishes right after!
@@ -591,7 +613,7 @@ class WholeSessionSimulator:
                 )
                 continue
             elif pool.tool_name == "gr_onerec":
-                service_ms = self.cal.tools.sample_gr_service_ms(self.rng)
+                service_ms = self.cal.tools.sample_gr_service_ms(self.rng, beam_width=self._gr_beam_width)
             else:
                 service_ms = 5.0
 
@@ -687,13 +709,18 @@ class WholeSessionSimulator:
             sess.completed = True
             sess.finish_ms = now_ms
             if sess.priority == "be":
-                self.feed_cache.complete_be_refresh(
-                    user_id=sess.user_id,
-                    now_ms=now_ms,
-                    ndcg10=sess.ndcg_at_10,
-                    hit10=sess.hit_at_10,
-                    source_path=sess.branch_path,
-                )
+                if self.enable_staleness_expiry and now_ms > sess.staleness_deadline_ms:
+                    # Completed too late after user churn / inventory drift -> tokens wasted, cache not refreshed!
+                    self.wasted_be_tokens += sess.tokens_generated
+                    self.feed_cache.cancel_be_refresh(sess.user_id)
+                else:
+                    self.feed_cache.complete_be_refresh(
+                        user_id=sess.user_id,
+                        now_ms=now_ms,
+                        ndcg10=sess.ndcg_at_10,
+                        hit10=sess.hit_at_10,
+                        source_path=sess.branch_path,
+                    )
             return
 
         # Re-assemble prompt for next turn in orchestrator (local JSON + prompt build only), then enqueue on sticky Small-LLM replica
