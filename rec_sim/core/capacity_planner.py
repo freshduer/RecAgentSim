@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _PROBE_POOL: Optional[ProcessPoolExecutor] = None
 _PROBE_POOL_WORKERS: int = 0
+_MAX_PROBE_WORKERS: int = 16
 
 
 def _init_probe_worker() -> None:
@@ -58,7 +59,7 @@ def _get_probe_pool(max_workers: int) -> Optional[ProcessPoolExecutor]:
         try:
             # Always initialize the shared pool with enough workers for parallel waves
             # (so a small 2-point batch never locks the global pool to 2 workers).
-            pool_size = max(max_workers, min(8, max(2, os.cpu_count() or 4)))
+            pool_size = max(max_workers, min(_MAX_PROBE_WORKERS, max(2, os.cpu_count() or 4)))
             ctx = mp.get_context("spawn")
             _PROBE_POOL = ProcessPoolExecutor(
                 max_workers=pool_size,
@@ -691,7 +692,7 @@ def run_capacity_probe(
             est_total_points = completed_points + len(todo)
         _emit_progress(phase)
 
-        n_workers = min(len(todo), 8, max(1, os.cpu_count() or 2)) if use_parallel else 1
+        n_workers = min(len(todo), _MAX_PROBE_WORKERS, max(1, os.cpu_count() or 2)) if use_parallel else 1
         pool = _get_probe_pool(n_workers) if n_workers > 1 else None
         if pool is not None:
             from concurrent.futures import as_completed
@@ -794,6 +795,10 @@ def run_capacity_probe(
     else:
         raw_ladder = [0.35, 0.70, 1.0, 1.8, 3.2, 5.5] if has_llm else [0.35, 0.75, 1.0, 2.0, 4.0, 7.5]
     ladder = sorted(set(round(max(min_mult, min(cap_mult, m)), 4) for m in raw_ladder))
+    if use_parallel and (os.cpu_count() or 1) >= 12:
+        # Plenty of cores: densify the first wave (geometric midpoints) so later sequential rounds shrink.
+        mids = [round((a * b) ** 0.5, 4) for a, b in zip(ladder[:-1], ladder[1:]) if b > a * 1.25]
+        ladder = sorted(set(ladder + mids))
     est_total_points = len(ladder) + 2
     _eval_batch(ladder, f"Initial load sweep ({len(ladder)} QPS points)")
 
@@ -803,9 +808,11 @@ def run_capacity_probe(
     expand_round = 0
     while high_fail is None and low_pass is not None and low_pass < cap_mult * 0.98 and expand_round < 4:
         expand_round += 1
-        m_a = min(cap_mult, round(low_pass * 2.0, 3))
-        m_b = min(cap_mult, round(low_pass * 4.0, 3))
-        batch = sorted(set([m_a, m_b]))
+        # Gentle geometric steps: far-overloaded points (e.g. 4x past the knee) are the most expensive
+        # to simulate (huge queues) and carry no extra information about where the knee is.
+        steps = (1.25, 1.6, 2.2) if use_parallel else (2.0, 4.0)
+        batch = sorted(set(min(cap_mult, round(low_pass * f, 3)) for f in steps))
+        m_b = batch[-1]
         est_total_points = completed_points + len(batch) + 2
         _eval_batch(batch, f"Expanding upward (round {expand_round}: up to {round((base_lc+base_feed)*m_b,0):.0f} QPS)")
         low_pass, high_fail = _bracket()
@@ -821,38 +828,14 @@ def run_capacity_probe(
         _eval_batch(batch, f"Probing lower QPS for SLA knee (round {contract_round})")
         low_pass, high_fail = _bracket()
 
-    # Round 3: Parallel trisection refinement around [low_pass, high_fail]
-    for ref_round in range(2):
-        if low_pass is not None and high_fail is not None and (high_fail - low_pass) / max(low_pass, 1e-6) > 0.10:
-            m1 = round(low_pass + (high_fail - low_pass) / 3.0, 4)
-            m2 = round(low_pass + 2.0 * (high_fail - low_pass) / 3.0, 4)
-            est_total_points = completed_points + 2
-            _eval_batch([m1, m2], f"Refining SLA knee (pass {ref_round + 1})")
-            low_pass, high_fail = _bracket()
-        else:
-            break
-
-    # Round 4: densify the largest visible discontinuity (p99 jump >1.8x or goodput drop) so the
-    # plotted curve shows the transition instead of one huge step between two distant probe points.
-    for _ in range(1):
-        ord_now = sorted(evaluated.items(), key=lambda kv: kv[0])
-        worst: Optional[Tuple[float, float, float]] = None
-        for (m_a, (p_a, _)), (m_b, (p_b, _)) in zip(ord_now[:-1], ord_now[1:]):
-            if m_b <= m_a * 1.04 or not p_a["meets_sla"]:
-                continue  # skip deep-overload gaps: expensive and uninformative
-            jump = max(p_b["p99_ms"] / max(p_a["p99_ms"], 1e-3), 1.0)
-            if p_b["goodput_qps"] < 0.9 * p_a["goodput_qps"]:
-                jump = max(jump, 2.5)
-            if jump > 1.8 and (worst is None or jump > worst[0]):
-                worst = (jump, m_a, m_b)
-        if worst is None:
-            break
-        _, m_a, m_b = worst
-        est_total_points = completed_points + 2
-        _eval_batch(
-            [round(m_a + (m_b - m_a) / 3.0, 4), round(m_a + 2.0 * (m_b - m_a) / 3.0, 4)],
-            "Densifying curve around sharp transition",
-        )
+    # Round 3: ONE parallel wave of evenly spaced points inside [low_pass, high_fail]
+    # (replaces two sequential trisection rounds + a densify round).
+    if low_pass is not None and high_fail is not None and (high_fail - low_pass) / max(low_pass, 1e-6) > 0.06:
+        n_split = 6 if (use_parallel and (os.cpu_count() or 1) >= 8) else 2
+        step = (high_fail - low_pass) / (n_split + 1)
+        est_total_points = completed_points + n_split
+        _eval_batch([round(low_pass + step * i, 4) for i in range(1, n_split + 1)], "Refining SLA knee (parallel wave)")
+        low_pass, high_fail = _bracket()
 
     ordered = sorted(evaluated.items(), key=lambda kv: kv[1][0]["offered_qps"])
     load_curve = [pt for _, (pt, _) in ordered]
