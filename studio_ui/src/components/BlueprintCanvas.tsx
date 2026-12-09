@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -24,12 +24,12 @@ interface BlueprintCanvasProps {
 }
 
 const DEFAULT_POSITIONS: Record<NodeKind, { x: number; y: number }> = {
-  control_plane: { x: 30, y: 155 },
-  small_llm_pool: { x: 325, y: 55 },
-  feed_cache: { x: 325, y: 270 },
-  gr_onerec: { x: 630, y: 15 },
-  ann_search: { x: 630, y: 185 },
-  dlrm_ranker: { x: 925, y: 120 },
+  control_plane: { x: 28, y: 145 },
+  small_llm_pool: { x: 320, y: 45 },
+  feed_cache: { x: 320, y: 260 },
+  gr_onerec: { x: 620, y: 12 },
+  ann_search: { x: 620, y: 175 },
+  dlrm_ranker: { x: 910, y: 112 },
 };
 
 const nodeTypes: NodeTypes = {
@@ -45,10 +45,12 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
   onDropComponent,
 }) => {
   const [positions, setPositions] = useState<Record<NodeKind, { x: number; y: number }>>(DEFAULT_POSITIONS);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
 
   const nodes: BlueprintFlowNode[] = useMemo(() => {
     const grOn = blueprint.gr_enabled && blueprint.num_gr_replicas > 0 && blueprint.routing_policy !== 'ann_only';
-    const eeLabel = blueprint.early_exit_turn_cap ? `Turn-${blueprint.early_exit_turn_cap} EE` : 'Full 3-Turn';
+    const eeLabel = blueprint.early_exit_turn_cap ? `Turn-${blueprint.early_exit_turn_cap} EE` : '3-Turn';
     const modeShort =
       blueprint.cluster_mode === 'dual_mode_shared'
         ? 'DualMode'
@@ -62,40 +64,40 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
       {
         kind: 'control_plane',
         title: 'Control Plane Gateway',
-        subtitle: `${blueprint.orchestrator_protocol === 'grpc' ? 'gRPC + Protobuf' : 'HTTP/1.1 + JSON'} · ${modeShort}`,
-        badge: `${blueprint.cpu_nodes}x CPU`,
+        subtitle: `${blueprint.orchestrator_protocol === 'grpc' ? 'gRPC' : 'HTTP/1.1'} · ${modeShort}`,
+        badge: `${blueprint.cpu_nodes} CPU`,
       },
       {
         kind: 'small_llm_pool',
         title: 'Small-LLM Pool (TP=1)',
         subtitle: `${blueprint.llm_model.replace('-Instruct', '')} · ${blueprint.kv_policy} · ${eeLabel}`,
-        badge: `${blueprint.num_llm_replicas}x V100S`,
+        badge: `${blueprint.num_llm_replicas} GPU`,
       },
       {
         kind: 'feed_cache',
         title: 'Feed Candidate Cache',
         subtitle: `Warm ${(blueprint.warm_cache_fraction * 100).toFixed(0)}% · TTL ${blueprint.feed_ttl_seconds}s`,
-        badge: 'DRAM Cache',
+        badge: 'DRAM',
       },
       {
         kind: 'gr_onerec',
         title: 'GR-OneRec SID Plugin',
         subtitle: grOn
           ? `Beam=${blueprint.gr_beam_width} · ${blueprint.routing_policy}`
-          : 'Optional Plugin (Off)',
-        badge: grOn ? `${blueprint.num_gr_replicas}x V100S` : '0 GPUs',
+          : 'Optional Plugin (Disabled)',
+        badge: grOn ? `${blueprint.num_gr_replicas} GPU` : '0 GPU',
       },
       {
         kind: 'ann_search',
         title: 'ANN / FAISS-IVF (1M)',
-        subtitle: '1M-Item Vector Retrieval',
-        badge: `${blueprint.num_ann_replicas}x CPU`,
+        subtitle: '1M-Item Vector Index',
+        badge: `${blueprint.num_ann_replicas} CPU`,
       },
       {
         kind: 'dlrm_ranker',
         title: 'DLRM Ranker Pool',
         subtitle: `Dynamic Batch <= ${blueprint.dlrm_max_batch_size}`,
-        badge: `${blueprint.num_dlrm_replicas}x V100S`,
+        badge: `${blueprint.num_dlrm_replicas} GPU`,
       },
     ];
 
@@ -120,108 +122,84 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
     const fbRate = telemetry?.feed_cache?.utilization_pct ?? 20;
     const fbHot = fbRate >= 45;
 
+    const baseLabel = {
+      labelStyle: { fill: '#334155', fontSize: 10, fontFamily: 'JetBrains Mono', fontWeight: 500 },
+      labelBgStyle: { fill: '#FFFFFF', fillOpacity: 1, stroke: '#E2E6EC', strokeWidth: 1 },
+      labelBgPadding: [4, 2] as [number, number],
+      labelBgBorderRadius: 3,
+    };
+
+    const mkEdge = (
+      id: string,
+      source: string,
+      target: string,
+      color: string,
+      opts: {
+        label?: string;
+        dash?: string;
+        sourceHandle?: string;
+        targetHandle?: string;
+        muted?: boolean;
+      } = {},
+    ): Edge => {
+      const active = hoveredEdgeId === id || selectedEdgeId === id;
+      const strokeColor = active ? '#1D4ED8' : color;
+      return {
+        id,
+        source,
+        target,
+        sourceHandle: opts.sourceHandle,
+        targetHandle: opts.targetHandle,
+        label: opts.label,
+        animated: false,
+        style: {
+          stroke: strokeColor,
+          strokeWidth: active ? 2.4 : opts.muted ? 1.2 : 1.5,
+          strokeDasharray: opts.dash,
+        },
+        ...baseLabel,
+        labelStyle: {
+          ...baseLabel.labelStyle,
+          fill: active ? '#1D4ED8' : opts.muted ? '#94A3B8' : '#334155',
+        },
+        markerEnd: { type: MarkerType.ArrowClosed, color: strokeColor, width: 15, height: 15 },
+      };
+    };
+
     return [
-      {
-        id: 'e-cp-llm',
-        source: 'control_plane',
-        target: 'small_llm_pool',
+      mkEdge('e-cp-llm', 'control_plane', 'small_llm_pool', '#334155', {
         label: 'LC Sync Chat',
-        animated: true,
-        style: { stroke: '#38bdf8', strokeWidth: 2.2 },
-        labelStyle: { fill: '#bae6fd', fontSize: 10, fontFamily: 'JetBrains Mono' },
-        labelBgStyle: { fill: '#0f172a', fillOpacity: 0.9 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#38bdf8' },
-      },
-      {
-        id: 'e-cp-feed',
-        source: 'control_plane',
-        target: 'feed_cache',
+      }),
+      mkEdge('e-cp-feed', 'control_plane', 'feed_cache', '#64748B', {
         label: 'Feed Hot Path',
-        animated: true,
-        style: { stroke: '#10b981', strokeWidth: 2.2 },
-        labelStyle: { fill: '#a7f3d0', fontSize: 10, fontFamily: 'JetBrains Mono' },
-        labelBgStyle: { fill: '#0f172a', fillOpacity: 0.9 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#10b981' },
-      },
-      {
-        id: 'e-feed-be',
-        source: 'feed_cache',
+      }),
+      mkEdge('e-feed-be', 'feed_cache', 'small_llm_pool', '#475569', {
         sourceHandle: 'top-out',
-        target: 'small_llm_pool',
         targetHandle: 'bottom-in',
         label: 'Async BE Refresh',
-        animated: true,
-        style: { stroke: '#a78bfa', strokeWidth: 1.8, strokeDasharray: '4 4' },
-        labelStyle: { fill: '#ddd6fe', fontSize: 10, fontFamily: 'JetBrains Mono' },
-        labelBgStyle: { fill: '#0f172a', fillOpacity: 0.9 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#a78bfa' },
-      },
-      {
-        id: 'e-llm-gr',
-        source: 'small_llm_pool',
-        target: 'gr_onerec',
+        dash: '2 3',
+      }),
+      mkEdge('e-llm-gr', 'small_llm_pool', 'gr_onerec', grOn ? '#334155' : '#CBD5E1', {
         label: grOn ? `GR-SID (B=${blueprint.gr_beam_width})` : 'Bypassed',
-        animated: grOn,
-        style: {
-          stroke: grOn ? '#818cf8' : '#334155',
-          strokeWidth: grOn ? 2.2 : 1.3,
-          strokeDasharray: grOn ? undefined : '5 5',
-        },
-        labelStyle: { fill: grOn ? '#c7d2fe' : '#64748b', fontSize: 10, fontFamily: 'JetBrains Mono' },
-        labelBgStyle: { fill: '#0f172a', fillOpacity: 0.9 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: grOn ? '#818cf8' : '#334155' },
-      },
-      {
-        id: 'e-llm-ann',
-        source: 'small_llm_pool',
-        target: 'ann_search',
-        label: blueprint.routing_policy === 'gr_only' && grOn ? 'Backup Recall' : 'ANN Recall',
-        animated: !(blueprint.routing_policy === 'gr_only' && grOn),
-        style: { stroke: '#38bdf8', strokeWidth: 1.8 },
-        labelStyle: { fill: '#bae6fd', fontSize: 10, fontFamily: 'JetBrains Mono' },
-        labelBgStyle: { fill: '#0f172a', fillOpacity: 0.9 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#38bdf8' },
-      },
-      {
-        id: 'e-feed-ann-fallback',
-        source: 'feed_cache',
-        target: 'ann_search',
+        dash: grOn ? undefined : '4 4',
+        muted: !grOn,
+      }),
+      mkEdge('e-llm-ann', 'small_llm_pool', 'ann_search', '#334155', {
+        label: blueprint.routing_policy === 'gr_only' && grOn ? 'Backup ANN' : 'ANN Recall',
+      }),
+      mkEdge('e-feed-ann-fallback', 'feed_cache', 'ann_search', fbHot ? '#B91C1C' : '#B45309', {
         label: `Miss Fallback (${fbRate.toFixed(0)}%)`,
-        animated: true,
-        style: {
-          stroke: fbHot ? '#f43f5e' : '#f59e0b',
-          strokeWidth: fbHot ? 2.6 : 1.9,
-          strokeDasharray: '6 4',
-        },
-        labelStyle: { fill: fbHot ? '#fecdd3' : '#fde68a', fontSize: 10, fontFamily: 'JetBrains Mono' },
-        labelBgStyle: { fill: '#0f172a', fillOpacity: 0.92 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: fbHot ? '#f43f5e' : '#f59e0b' },
-      },
-      {
-        id: 'e-gr-dlrm',
-        source: 'gr_onerec',
-        target: 'dlrm_ranker',
-        animated: grOn,
-        style: {
-          stroke: grOn ? '#818cf8' : '#334155',
-          strokeWidth: grOn ? 2.0 : 1.2,
-          strokeDasharray: grOn ? undefined : '5 5',
-        },
-        markerEnd: { type: MarkerType.ArrowClosed, color: grOn ? '#818cf8' : '#334155' },
-      },
-      {
-        id: 'e-ann-dlrm',
-        source: 'ann_search',
-        target: 'dlrm_ranker',
+        dash: '5 4',
+      }),
+      mkEdge('e-gr-dlrm', 'gr_onerec', 'dlrm_ranker', grOn ? '#334155' : '#CBD5E1', {
+        dash: grOn ? undefined : '4 4',
+        muted: !grOn,
+      }),
+      mkEdge('e-ann-dlrm', 'ann_search', 'dlrm_ranker', '#334155', {
         label: 'Top-K Rerank',
-        animated: true,
-        style: { stroke: '#22d3ee', strokeWidth: 2.0 },
-        labelStyle: { fill: '#a5f3fc', fontSize: 10, fontFamily: 'JetBrains Mono' },
-        labelBgStyle: { fill: '#0f172a', fillOpacity: 0.9 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#22d3ee' },
-      },
+      }),
     ];
-  }, [blueprint, telemetry]);
+  }, [blueprint, telemetry, hoveredEdgeId, selectedEdgeId]);
 
   const onNodesChange = useCallback((changes: NodeChange<BlueprintFlowNode>[]) => {
     setPositions((prev) => {
@@ -238,11 +216,6 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
       }
       return next;
     });
-  }, []);
-
-  // Ensure positions remain clean if reset is needed
-  useEffect(() => {
-    // Keep user-dragged positions intact across parameter edits
   }, []);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -263,23 +236,23 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
 
   return (
     <div
-      className="relative w-full h-full bg-slate-950"
+      className="relative w-full h-full bg-[#F7F8FA]"
       onDragOver={handleDragOver}
       onDrop={handleDrop}
     >
-      {/* Edge Legend Overlay */}
-      <div className="absolute top-3 left-3 z-10 flex flex-wrap items-center gap-3 px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 backdrop-blur text-[10px] font-mono text-slate-300 pointer-events-none">
+      {/* Restraint Legend */}
+      <div className="absolute top-3 left-3 z-10 flex flex-wrap items-center gap-3 px-2.5 py-1 rounded-md bg-white border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] text-[10px] font-mono text-[#475569] pointer-events-none">
         <span className="flex items-center gap-1.5">
-          <span className="w-4 h-0.5 bg-cyan-400 inline-block" /> LC Sync Path
+          <span className="w-4 h-[1.5px] bg-[#334155] inline-block" /> LC Main
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="w-4 h-0.5 bg-emerald-400 inline-block" /> Feed Cache Hit
+          <span className="w-4 h-[1.5px] bg-[#64748B] inline-block" /> Feed Hit
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="w-4 h-0.5 border-t-2 border-dashed border-amber-400 inline-block" /> Miss Fallback
+          <span className="w-4 h-0 border-t-[1.5px] border-dashed border-[#B45309] inline-block" /> Fallback
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="w-4 h-0.5 border-t-2 border-dotted border-violet-400 inline-block" /> Async BE Refresh
+          <span className="w-4 h-0 border-t-[1.5px] border-dotted border-[#475569] inline-block" /> Async BE
         </span>
       </div>
 
@@ -288,24 +261,31 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         edges={edges}
         nodeTypes={nodeTypes}
         onNodesChange={onNodesChange}
-        onNodeClick={(_, node) => onSelectNode(node.id as NodeKind)}
+        onNodeClick={(_, node) => {
+          setSelectedEdgeId(null);
+          onSelectNode(node.id as NodeKind);
+        }}
+        onEdgeMouseEnter={(_, edge) => setHoveredEdgeId(edge.id)}
+        onEdgeMouseLeave={() => setHoveredEdgeId(null)}
+        onEdgeClick={(_, edge) => setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id))}
+        onPaneClick={() => setSelectedEdgeId(null)}
         fitView
         fitViewOptions={{ padding: 0.16 }}
         proOptions={{ hideAttribution: true }}
         minZoom={0.55}
         maxZoom={1.5}
       >
-        <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#1e293b" />
+        <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#D8DDE6" />
         <Controls showInteractive={false} />
         <MiniMap
           nodeColor={(n) => {
             const st = (n.data as BlueprintFlowNode['data'])?.telemetry?.status;
-            if (st === 'critical') return '#f43f5e';
-            if (st === 'warning') return '#f59e0b';
-            if (st === 'disabled') return '#475569';
-            return '#10b981';
+            if (st === 'critical') return '#B91C1C';
+            if (st === 'warning') return '#B45309';
+            if (st === 'disabled') return '#CBD5E1';
+            return '#475569';
           }}
-          maskColor="rgba(2, 6, 23, 0.72)"
+          maskColor="rgba(241, 245, 249, 0.72)"
         />
       </ReactFlow>
     </div>

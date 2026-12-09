@@ -1,5 +1,5 @@
 import React from 'react';
-import { GitCompare, Info, Settings2 } from 'lucide-react';
+import { GitCompare } from 'lucide-react';
 import type {
   BlueprintConfig,
   CatalogResponse,
@@ -43,28 +43,25 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const grBeams = catalog?.tools.gr_onerec.beams ?? [];
 
   return (
-    <aside className="w-80 shrink-0 border-l border-slate-800 bg-slate-950/90 flex flex-col overflow-y-auto">
-      <div className="p-3 border-b border-slate-800/80 flex items-center justify-between">
-        <div className="flex items-center gap-2 min-w-0">
-          <Settings2 className="w-4 h-4 text-cyan-400 shrink-0" />
-          <div className="min-w-0">
-            <h2 className="text-xs font-semibold text-slate-100 truncate">{NODE_TITLES[selectedNode]}</h2>
-            <p className="text-[10px] text-slate-400">Calibrated Node Inspector</p>
-          </div>
+    <aside className="w-76 w-[300px] shrink-0 border-l border-[#E2E6EC] bg-white flex flex-col overflow-y-auto">
+      <div className="px-3 py-2.5 border-b border-[#E2E6EC] flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h2 className="text-xs font-semibold text-[#111827] truncate">{NODE_TITLES[selectedNode]}</h2>
+          <p className="text-[10px] text-[#64748B]">Node Inspector</p>
         </div>
-        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">
+        <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[#475569]">
           V100S-32GB
         </span>
       </div>
 
-      <div className="p-3 space-y-4 flex-1 text-xs">
+      <div className="p-3 space-y-3.5 flex-1 text-xs">
         {selectedNode === 'control_plane' && (
           <>
             <Field label="Cluster Scheduling Mode">
               <select
                 value={blueprint.cluster_mode}
                 onChange={(e) => onChangeBlueprint({ cluster_mode: e.target.value as ClusterMode })}
-                className="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-slate-100"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
               >
                 {(catalog?.cluster_modes ?? []).map((m) => (
                   <option key={m.id} value={m.id}>
@@ -74,25 +71,28 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </select>
             </Field>
 
-            <Field label="Control-Plane Transport Protocol">
+            <Field label="Transport Protocol">
               <div className="grid grid-cols-2 gap-1.5">
-                {(catalog?.protocols ?? []).map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => onChangeBlueprint({ orchestrator_protocol: p.id as ProtocolType })}
-                    className={`p-2 rounded-lg border text-left transition-colors ${
-                      blueprint.orchestrator_protocol === p.id
-                        ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-100'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="font-semibold text-[11px]">{p.label}</div>
-                    <div className="text-[10px] font-mono opacity-80 mt-0.5">
-                      500QPS p99: {p.p99_at_500qps_ms ?? '—'}ms
-                    </div>
-                  </button>
-                ))}
+                {(catalog?.protocols ?? []).map((p) => {
+                  const active = blueprint.orchestrator_protocol === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onChangeBlueprint({ orchestrator_protocol: p.id as ProtocolType })}
+                      className={`p-2 rounded-md border text-left transition-colors ${
+                        active
+                          ? 'bg-[#F7F8FA] border-[#1D4ED8] text-[#111827]'
+                          : 'bg-white border-[#E2E6EC] text-[#64748B] hover:border-[#CBD5E1] hover:text-[#111827]'
+                      }`}
+                    >
+                      <div className="font-semibold text-[11px]">{p.label}</div>
+                      <div className="text-[10px] font-mono tabular-nums text-[#64748B] mt-0.5">
+                        500QPS: {p.p99_at_500qps_ms ?? '—'} ms
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </Field>
 
@@ -109,11 +109,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {selectedNode === 'small_llm_pool' && (
           <>
-            <Field label="Calibrated Small-LLM Model (TP=1 FP16)">
+            <Field label="Calibrated Model (TP=1, FP16)">
               <select
                 value={blueprint.llm_model}
                 onChange={(e) => onChangeBlueprint({ llm_model: e.target.value as LLMModelId })}
-                className="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-slate-100"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
               >
                 {(catalog?.llm_models ?? []).map((m) => (
                   <option key={m.id} value={m.id}>
@@ -122,16 +122,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 ))}
               </select>
               {selectedModel && (
-                <div className="mt-1.5 grid grid-cols-3 gap-1 text-[10px] font-mono bg-slate-900/90 border border-slate-800 rounded p-1.5 text-slate-300">
-                  <div>KV: {selectedModel.kv_hbm_capacity_gib}G</div>
-                  <div>PF512: {selectedModel.prefill_512_ms}ms</div>
-                  <div>Dec: {selectedModel.decode_bs1_ms}ms/t</div>
+                <div className="mt-1.5 grid grid-cols-3 gap-1 text-[10px] font-mono tabular-nums bg-[#F7F8FA] border border-[#E2E6EC] rounded px-2 py-1 text-[#334155]">
+                  <div>KV {selectedModel.kv_hbm_capacity_gib}G</div>
+                  <div>PF {selectedModel.prefill_512_ms}ms</div>
+                  <div>Dec {selectedModel.decode_bs1_ms}ms</div>
                 </div>
               )}
             </Field>
 
             <NumberStepper
-              label="Small-LLM GPU Replicas"
+              label="LLM GPU Replicas"
               value={blueprint.num_llm_replicas}
               min={1}
               max={48}
@@ -143,7 +143,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <select
                 value={blueprint.kv_policy}
                 onChange={(e) => onChangeBlueprint({ kv_policy: e.target.value as KVPolicy })}
-                className="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-slate-100"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
               >
                 {(catalog?.kv_policies ?? []).map((k) => (
                   <option key={k.id} value={k.id}>
@@ -156,31 +156,31 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <Field label="Explanation-Stripping Early Exit">
               <div className="grid grid-cols-3 gap-1">
                 {[
-                  { label: 'Off (3 Turns)', val: null as 1 | 2 | null },
-                  { label: 'Turn-2 EE', val: 2 as const },
-                  { label: 'Turn-1 EE', val: 1 as const },
+                  { label: 'Off (3T)', val: null as 1 | 2 | null },
+                  { label: 'Turn-2', val: 2 as const },
+                  { label: 'Turn-1', val: 1 as const },
                 ].map((opt) => (
                   <button
                     key={String(opt.val)}
                     type="button"
                     onClick={() => onChangeBlueprint({ early_exit_turn_cap: opt.val })}
-                    className={`py-1.5 rounded-md border text-[11px] font-medium transition-colors ${
+                    className={`py-1 rounded-md border text-[11px] font-medium transition-colors ${
                       blueprint.early_exit_turn_cap === opt.val
-                        ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                        ? 'bg-[#18181B] border-[#18181B] text-white'
+                        : 'bg-white border-[#E2E6EC] text-[#475569] hover:bg-[#F7F8FA]'
                     }`}
                   >
                     {opt.label}
                   </button>
                 ))}
               </div>
-              <p className="text-[10px] text-slate-500 mt-1">
+              <p className="text-[10px] text-[#64748B] mt-1">
                 Turn-2 skips explanation synthesis (~53% fewer tokens, 0% Hit@10 loss).
               </p>
             </Field>
 
             <NumberStepper
-              label="vLLM max_num_seqs / Replica"
+              label="vLLM max_num_seqs"
               value={blueprint.max_num_seqs}
               min={4}
               max={64}
@@ -190,13 +190,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             />
 
             <ToggleRow
-              label="Enable Prefix Caching (APC)"
+              label="Automatic Prefix Caching (APC)"
               checked={blueprint.enable_prefix_caching}
               onChange={(v) => onChangeBlueprint({ enable_prefix_caching: v })}
             />
 
             <ToggleRow
-              label="4K Structured Agentic Context (KV Stress)"
+              label="4K Structured Agentic Context"
               checked={blueprint.min_prompt_tokens >= 2048}
               onChange={(v) =>
                 onChangeBlueprint(
@@ -221,19 +221,23 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {selectedNode === 'gr_onerec' && (
           <>
             <ToggleRow
-              label="Enable GR-OneRec / TIGER SID Plugin"
+              label="Enable GR-OneRec / TIGER SID"
               checked={blueprint.gr_enabled}
               onChange={(v) =>
                 onChangeBlueprint({
                   gr_enabled: v,
                   num_gr_replicas: v ? Math.max(1, blueprint.num_gr_replicas) : 0,
-                  routing_policy: v ? (blueprint.routing_policy === 'ann_only' ? 'adaptive' : blueprint.routing_policy) : 'ann_only',
+                  routing_policy: v
+                    ? blueprint.routing_policy === 'ann_only'
+                      ? 'adaptive'
+                      : blueprint.routing_policy
+                    : 'ann_only',
                 })
               }
             />
 
             <NumberStepper
-              label="GR-SID Dedicated GPU Replicas"
+              label="GR-SID GPU Replicas"
               value={blueprint.num_gr_replicas}
               min={0}
               max={24}
@@ -252,7 +256,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 value={blueprint.routing_policy}
                 disabled={!blueprint.gr_enabled}
                 onChange={(e) => onChangeBlueprint({ routing_policy: e.target.value as RoutingPolicy })}
-                className="w-full bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs text-[#111827] disabled:bg-[#F7F8FA] disabled:text-[#94A3B8]"
               >
                 {(catalog?.routing_policies ?? []).map((r) => (
                   <option key={r.id} value={r.id}>
@@ -262,31 +266,36 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </select>
             </Field>
 
-            <Field label="4-Layer SID Prefix-Trie Beam Width">
+            <Field label="4-Layer SID Beam Width">
               <div className="grid grid-cols-2 gap-1.5">
-                {grBeams.map((b) => (
-                  <button
-                    key={b.beam_width}
-                    type="button"
-                    disabled={!blueprint.gr_enabled}
-                    onClick={() => onChangeBlueprint({ gr_beam_width: b.beam_width })}
-                    className={`p-2 rounded-lg border text-left transition-colors disabled:opacity-40 ${
-                      blueprint.gr_beam_width === b.beam_width
-                        ? 'bg-indigo-500/20 border-indigo-400/50 text-indigo-100'
-                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="font-mono font-semibold text-[11px]">Beam = {b.beam_width}</div>
-                    <div className="text-[10px] font-mono opacity-80">
-                      {b.p50_ms}ms · {b.est_capacity_qps_per_gpu} QPS/G
-                    </div>
-                  </button>
-                ))}
+                {grBeams.map((b) => {
+                  const active = blueprint.gr_beam_width === b.beam_width;
+                  return (
+                    <button
+                      key={b.beam_width}
+                      type="button"
+                      disabled={!blueprint.gr_enabled}
+                      onClick={() => onChangeBlueprint({ gr_beam_width: b.beam_width })}
+                      className={`p-2 rounded-md border text-left transition-colors disabled:opacity-45 ${
+                        active
+                          ? 'bg-[#F7F8FA] border-[#1D4ED8] text-[#111827]'
+                          : 'bg-white border-[#E2E6EC] text-[#64748B] hover:border-[#CBD5E1]'
+                      }`}
+                    >
+                      <div className="font-mono tabular-nums font-semibold text-[11px] text-[#111827]">
+                        Beam = {b.beam_width}
+                      </div>
+                      <div className="text-[10px] font-mono tabular-nums text-[#64748B]">
+                        {b.p50_ms}ms · {b.est_capacity_qps_per_gpu}/G
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </Field>
 
             {blueprint.routing_policy === 'adaptive' && blueprint.gr_enabled && (
-              <Field label={`Adaptive GR Traffic Share: ${(blueprint.adaptive_gr_fraction * 100).toFixed(0)}%`}>
+              <Field label={`Adaptive GR Share: ${(blueprint.adaptive_gr_fraction * 100).toFixed(0)}%`}>
                 <input
                   type="range"
                   min={0.1}
@@ -294,7 +303,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   step={0.05}
                   value={blueprint.adaptive_gr_fraction}
                   onChange={(e) => onChangeBlueprint({ adaptive_gr_fraction: parseFloat(e.target.value) })}
-                  className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-indigo-400"
+                  className="w-full studio-range"
                 />
               </Field>
             )}
@@ -303,14 +312,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {selectedNode === 'ann_search' && (
           <>
-            <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] text-slate-300 flex gap-2">
-              <Info className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
-              <div>
-                Calibrated on 1M-item FAISS-IVF index (`p50 = {catalog?.tools.ann_search.p50_c1_ms ?? 2.22} ms` @ c=1).
-              </div>
+            <div className="p-2.5 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] text-[11px] text-[#475569] leading-relaxed">
+              Calibrated on 1M-item FAISS-IVF index (
+              <span className="font-mono tabular-nums text-[#111827]">
+                p50 = {catalog?.tools.ann_search.p50_c1_ms ?? 2.22} ms
+              </span>{' '}
+              at concurrency=1).
             </div>
             <NumberStepper
-              label="ANN CPU Shard Replicas"
+              label="ANN CPU Shards"
               value={blueprint.num_ann_replicas}
               min={1}
               max={16}
@@ -322,11 +332,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {selectedNode === 'dlrm_ranker' && (
           <>
-            <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] text-slate-300 flex gap-2">
-              <Info className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
-              <div>
-                Process-isolated GPU precision ranker (`p50 = {catalog?.tools.dlrm_ranker.p50_b1_ms ?? 1.01} ms` @ bs=1) to prevent Python GIL contention with GR-SID.
-              </div>
+            <div className="p-2.5 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] text-[11px] text-[#475569] leading-relaxed">
+              Process-isolated GPU precision ranker (
+              <span className="font-mono tabular-nums text-[#111827]">
+                p50 = {catalog?.tools.dlrm_ranker.p50_b1_ms ?? 1.01} ms
+              </span>{' '}
+              at bs=1) avoiding Python GIL contention with GR-SID.
             </div>
             <NumberStepper
               label="DLRM GPU Replicas"
@@ -337,7 +348,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               onChange={(v) => onChangeBlueprint({ num_dlrm_replicas: v })}
             />
             <NumberStepper
-              label="Dynamic Max Batch Size"
+              label="Dynamic Max Batch"
               value={blueprint.dlrm_max_batch_size}
               min={1}
               max={64}
@@ -350,7 +361,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {selectedNode === 'feed_cache' && (
           <>
-            <Field label={`Initial Warm Cache Fraction: ${(blueprint.warm_cache_fraction * 100).toFixed(0)}%`}>
+            <Field label={`Initial Warm Cache: ${(blueprint.warm_cache_fraction * 100).toFixed(0)}%`}>
               <input
                 type="range"
                 min={0.1}
@@ -358,11 +369,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 step={0.05}
                 value={blueprint.warm_cache_fraction}
                 onChange={(e) => onChangeBlueprint({ warm_cache_fraction: parseFloat(e.target.value) })}
-                className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-400"
+                className="w-full studio-range"
               />
             </Field>
             <NumberStepper
-              label="Feed Cache Entry TTL"
+              label="Cache Entry TTL"
               value={Math.round(blueprint.feed_ttl_seconds)}
               min={15}
               max={900}
@@ -378,23 +389,23 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </>
         )}
 
-        {/* A/B Baseline Selector when Compare Mode is ON */}
+        {/* A/B Baseline Selector */}
         {compareMode && (
-          <div className="pt-3 border-t border-slate-800 space-y-2">
-            <div className="flex items-center gap-1.5 text-violet-300 font-semibold text-[11px]">
+          <div className="pt-3 border-t border-[#E2E6EC] space-y-2">
+            <div className="flex items-center gap-1.5 text-[#1D4ED8] font-semibold text-[11px]">
               <GitCompare className="w-3.5 h-3.5" />
-              <span>A/B Baseline Configuration</span>
+              <span>A/B Baseline</span>
             </div>
-            <p className="text-[10px] text-slate-400 font-mono truncate">
-              Baseline: {baselineBlueprint.name}
+            <p className="text-[10px] text-[#64748B] font-mono truncate">
+              {baselineBlueprint.name}
             </p>
             <div className="grid grid-cols-2 gap-1.5">
               {[
-                { id: 'preset', label: 'Preset Baseline' },
-                { id: 'no_gr', label: 'Disable GR' },
-                { id: 'naive_colocate', label: 'Naive-Colocate' },
-                { id: 'lru_recompute', label: 'LRU-Recompute' },
-                { id: 'http_json', label: 'HTTP/1.1 + JSON' },
+                { id: 'preset', label: 'Preset Base' },
+                { id: 'no_gr', label: 'GR Disabled' },
+                { id: 'naive_colocate', label: 'Naive-FIFO' },
+                { id: 'lru_recompute', label: 'LRU KV' },
+                { id: 'http_json', label: 'HTTP+JSON' },
               ].map((v) => (
                 <button
                   key={v.id}
@@ -404,7 +415,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       v.id as 'preset' | 'no_gr' | 'naive_colocate' | 'lru_recompute' | 'http_json',
                     )
                   }
-                  className="px-2 py-1.5 rounded bg-violet-500/10 hover:bg-violet-500/20 border border-violet-500/30 text-[10px] text-violet-200 font-medium transition-colors"
+                  className="px-2 py-1 rounded-md bg-[#F7F8FA] hover:bg-[#EFF6FF] border border-[#E2E6EC] hover:border-[#BFDBFE] text-[10px] text-[#334155] hover:text-[#1D4ED8] font-medium transition-colors"
                 >
                   vs. {v.label}
                 </button>
@@ -419,7 +430,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
 const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
   <div>
-    <label className="block text-[11px] font-medium text-slate-300 mb-1.5">{label}</label>
+    <label className="block text-[11px] font-medium text-[#334155] mb-1">{label}</label>
     {children}
   </div>
 );
@@ -434,22 +445,22 @@ const NumberStepper: React.FC<{
   onChange: (v: number) => void;
 }> = ({ label, value, min, max, step = 1, unit, onChange }) => (
   <div className="flex items-center justify-between gap-2">
-    <span className="text-[11px] text-slate-300">{label}</span>
-    <div className="flex items-center gap-1.5">
+    <span className="text-[11px] text-[#334155]">{label}</span>
+    <div className="flex items-center gap-1">
       <button
         type="button"
         onClick={() => onChange(Math.max(min, value - step))}
-        className="w-6 h-6 rounded bg-slate-900 border border-slate-700 hover:border-slate-500 text-slate-200 font-mono"
+        className="w-6 h-6 rounded border border-[#D1D5DB] bg-white hover:bg-[#F7F8FA] text-[#111827] font-mono text-xs"
       >
         -
       </button>
-      <span className="min-w-[64px] text-center font-mono text-xs text-cyan-300 font-semibold">
-        {value} <span className="text-[10px] text-slate-500">{unit}</span>
+      <span className="min-w-[66px] text-center font-mono tabular-nums text-[11px] text-[#111827] font-semibold">
+        {value} <span className="text-[10px] font-normal text-[#64748B]">{unit}</span>
       </span>
       <button
         type="button"
         onClick={() => onChange(Math.min(max, value + step))}
-        className="w-6 h-6 rounded bg-slate-900 border border-slate-700 hover:border-slate-500 text-slate-200 font-mono"
+        className="w-6 h-6 rounded border border-[#D1D5DB] bg-white hover:bg-[#F7F8FA] text-[#111827] font-mono text-xs"
       >
         +
       </button>
@@ -462,20 +473,20 @@ const ToggleRow: React.FC<{ label: string; checked: boolean; onChange: (v: boole
   checked,
   onChange,
 }) => (
-  <label className="flex items-center justify-between gap-2 cursor-pointer py-1">
-    <span className="text-[11px] text-slate-300">{label}</span>
+  <label className="flex items-center justify-between gap-2 cursor-pointer py-0.5">
+    <span className="text-[11px] text-[#334155]">{label}</span>
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className={`w-9 h-5 rounded-full transition-colors p-0.5 ${
-        checked ? 'bg-cyan-500' : 'bg-slate-700'
+      className={`w-8 h-[18px] rounded-full transition-colors p-0.5 ${
+        checked ? 'bg-[#18181B]' : 'bg-[#CBD5E1]'
       }`}
     >
       <span
-        className={`block w-4 h-4 rounded-full bg-white transition-transform ${
-          checked ? 'translate-x-4' : 'translate-x-0'
+        className={`block w-3.5 h-3.5 rounded-full bg-white shadow-sm transition-transform ${
+          checked ? 'translate-x-3.5' : 'translate-x-0'
         }`}
       />
     </button>

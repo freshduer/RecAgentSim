@@ -55,8 +55,8 @@ const FALLBACK_WORKLOAD: WorkloadConfig = {
   sla_lc_e2e_p99_ms: 6000.0,
   sla_lc_ttft_p99_ms: 500.0,
   sla_feed_e2e_p99_ms: 100.0,
-  duration_seconds: 25.0,
-  warmup_seconds: 5.0,
+  duration_seconds: 20.0,
+  warmup_seconds: 4.0,
   active_user_pool: 4000,
   seed: 42,
 };
@@ -120,7 +120,6 @@ export default function App() {
     [],
   );
 
-  // Initial boot: fetch catalog + presets, load first preset and run real simulation
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -156,7 +155,6 @@ export default function App() {
       setBlueprint(preset.blueprint);
       setBaselineBlueprint(preset.compare_blueprint);
       setWorkload(preset.workload);
-      // Automatically turn on A/B compare for Storm & 7B Cliff presets to showcase deltas!
       const autoCompare =
         preset.id === 'preset_flash_sale_storm' || preset.id === 'preset_7b_hbm_cliff'
           ? true
@@ -275,7 +273,7 @@ export default function App() {
     (blueprint.gr_enabled && blueprint.routing_policy !== 'ann_only' ? blueprint.num_gr_replicas : 0);
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-[#F7F8FA] text-[#111827] overflow-hidden">
       <TopToolbar
         presets={presets}
         activePresetId={activePresetId}
@@ -292,12 +290,12 @@ export default function App() {
       />
 
       {errorBanner && (
-        <div className="px-4 py-1.5 bg-rose-500/15 border-b border-rose-500/40 text-xs text-rose-200 flex items-center justify-between">
+        <div className="px-4 py-1.5 bg-[#FEF2F2] border-b border-[#FECACA] text-xs text-[#991B1B] flex items-center justify-between">
           <span className="font-mono truncate">{errorBanner}</span>
           <button
             type="button"
             onClick={() => setErrorBanner(null)}
-            className="text-rose-300 hover:text-white ml-4 text-xs"
+            className="text-[#991B1B] hover:text-[#7F1D1D] ml-4 text-xs font-medium"
           >
             Dismiss
           </button>
