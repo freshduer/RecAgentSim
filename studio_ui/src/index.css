@@ -1,0 +1,89 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #020617;
+    color: #e2e8f0;
+  }
+}
+
+/* Crisp dark React Flow overrides */
+.react-flow__background {
+  background-color: #030712;
+}
+
+.react-flow__controls {
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+  border: 1px solid #1e293b;
+  border-radius: 0.5rem;
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background-color: #0f172a !important;
+  border-bottom: 1px solid #1e293b !important;
+  color: #cbd5e1 !important;
+  fill: #cbd5e1 !important;
+}
+
+.react-flow__controls-button:hover {
+  background-color: #1e293b !important;
+  color: #38bdf8 !important;
+  fill: #38bdf8 !important;
+}
+
+.react-flow__minimap {
+  background-color: #0f172a !important;
+  border: 1px solid #1e293b;
+  border-radius: 0.5rem;
+}
+
+@keyframes pulse-border-crit {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.55), 0 0 18px rgba(244, 63, 94, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(244, 63, 94, 0.15), 0 0 26px rgba(244, 63, 94, 0.45);
+  }
+}
+
+@keyframes pulse-border-warn {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.45), 0 0 14px rgba(245, 158, 11, 0.2);
+  }
+  50% {
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.12), 0 0 22px rgba(245, 158, 11, 0.35);
+  }
+}
+
+.node-pulse-critical {
+  animation: pulse-border-crit 1.8s ease-in-out infinite;
+}
+
+.node-pulse-warning {
+  animation: pulse-border-warn 2.2s ease-in-out infinite;
+}
+
+/* Slim dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #020617;
+}
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}

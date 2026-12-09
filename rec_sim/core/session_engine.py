@@ -115,6 +115,7 @@ class _ToolPoolState:
         self._seq: int = 0
         self.peak_queue_len: int = 0
         self.total_calls: int = 0
+        self.busy_time_ms: float = 0.0
 
     def enqueue(self, priority_rank: int, now_ms: float, payload: Any) -> None:
         self._seq += 1
@@ -144,6 +145,8 @@ class _SmallLLMReplicaState:
         self.active_decode: List[SessionState] = []
         self.busy: bool = False
         self.busy_time_ms: float = 0.0
+        self.peak_lc_queue_len: int = 0
+        self.peak_be_queue_len: int = 0
 
     def total_load(self) -> int:
         return len(self.lc_waiting) + len(self.be_waiting) + len(self.active_decode)
@@ -320,8 +323,12 @@ class WholeSessionSimulator:
         sess.last_llm_enqueue_ms = now_ms
         if sess.priority == "lc":
             rep.lc_waiting.append(sess)
+            if len(rep.lc_waiting) > rep.peak_lc_queue_len:
+                rep.peak_lc_queue_len = len(rep.lc_waiting)
         else:
             rep.be_waiting.append(sess)
+            if len(rep.be_waiting) > rep.peak_be_queue_len:
+                rep.peak_be_queue_len = len(rep.be_waiting)
         if not rep.busy:
             self._start_replica_iteration(rep, now_ms)
 
@@ -683,6 +690,7 @@ class WholeSessionSimulator:
     ) -> None:
         pool = self.tool_pools[tool_name]
         pool.in_flight = max(0, pool.in_flight - 1)
+        pool.busy_time_ms += float(service_ms)
         now_ms = self.now_ms
         # Free GPU/CPU tool slot immediately before client RPC delivery so server throughput = pure service_ms
         self._try_start_tool(pool, now_ms)
@@ -1062,6 +1070,23 @@ class WholeSessionSimulator:
             "peak_hbm_kv_mb_per_replica": round(
                 max((r.kv.peak_hbm_used_mb for r in self.replicas), default=0.0), 2
             ),
+            "kv_hbm_capacity_mb": round(
+                float(self.replicas[0].kv.hbm_capacity_mb) if self.replicas else 0.0, 2
+            ),
+            "llm_peak_lc_queue_len": int(max((r.peak_lc_queue_len for r in self.replicas), default=0)),
+            "llm_peak_be_queue_len": int(max((r.peak_be_queue_len for r in self.replicas), default=0)),
+            "tool_pool_stats": {
+                tname: {
+                    "utilization": round(
+                        min(1.0, pool.busy_time_ms / max(pool.capacity * max(self.now_ms, 1.0), 1.0)),
+                        4,
+                    ),
+                    "peak_queue_len": int(pool.peak_queue_len),
+                    "total_calls": int(pool.total_calls),
+                    "capacity": int(pool.capacity),
+                }
+                for tname, pool in self.tool_pools.items()
+            },
             "feed_cache_hit_rate": round(self.feed_cache.hit_rate, 4),
         }
 
@@ -1094,12 +1119,16 @@ class WholeSessionSimulator:
             )
 
         if not feed_df.empty:
+            fb_df = feed_df[feed_df["is_fallback"]]
             summary.update(
                 {
                     "feed_e2e_p50_ms": round(float(np.percentile(feed_df["e2e_ms"], 50)), 2),
                     "feed_e2e_p99_ms": round(float(np.percentile(feed_df["e2e_ms"], 99)), 2),
                     "feed_slo_attainment": round(float(feed_df["meets_slo"].mean()), 4),
                     "feed_effective_ndcg_at_10": round(float(feed_df["ndcg_at_10"].mean()), 4),
+                    "feed_effective_hit_at_10": round(float(feed_df["hit_at_10"].mean()), 4),
+                    "feed_fallback_rate": round(float(feed_df["is_fallback"].mean()), 4),
+                    "feed_fallback_mean_ms": round(float(fb_df["e2e_ms"].mean()), 2) if not fb_df.empty else 0.0,
                 }
             )
 
