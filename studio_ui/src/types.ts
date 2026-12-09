@@ -1,5 +1,6 @@
 export type ClusterMode = 'static_split' | 'naive_colocate' | 'sota_prio' | 'dual_mode_shared';
 export type LLMModelId = 'Qwen2.5-3B-Instruct' | 'Qwen2.5-7B-Instruct';
+export type GPUModelId = 'V100S-32GB' | 'RTX4090-24GB' | 'L40S-48GB' | 'A100-80GB';
 export type RoutingPolicy = 'ann_only' | 'gr_only' | 'adaptive';
 export type KVPolicy = 'lru_recompute' | 'cdf_lease' | 'semantic_hint' | 'dram_offload';
 export type ProtocolType = 'grpc' | 'http_json';
@@ -33,6 +34,19 @@ export type NodeKind =
 
 export type HealthStatus = 'healthy' | 'warning' | 'critical' | 'disabled';
 
+export interface GPUNodeGroupConfig {
+  group_id: string;
+  gpu_type: GPUModelId;
+  num_nodes: number;
+  gpus_per_node: number;
+  gpu_hbm_gb: number;
+  cpu_cores_per_node: number;
+  host_dram_gb_per_node: number;
+  pcie_agg_bw_gbps: number;
+  intra_node_interconnect: InterconnectType;
+  nic_gbps: number;
+}
+
 export interface ClusterHardwareConfig {
   fleet_mode?: FleetMode;
   num_gpu_nodes?: number | null;
@@ -43,6 +57,7 @@ export interface ClusterHardwareConfig {
   pcie_agg_bw_gbps: number;
   intra_node_interconnect: InterconnectType;
   gpu_node_nic_gbps: number;
+  gpu_node_groups?: GPUNodeGroupConfig[];
   num_cpu_nodes: number;
   cpu_node_cores: number;
   cpu_node_ram_gb: number;
@@ -56,6 +71,7 @@ export interface DLRMV2Config {
   emb_dim: 32 | 64 | 128;
   num_sparse_fields: 26 | 64 | 128;
   mlp_size: 'small' | 'med' | 'large';
+  interaction_arch?: 'dot' | 'dcn_v2' | 'din_attention' | 'wukong';
   k_candidates: number;
   emb_placement: DLRMPlacement;
   hbm_cache_gb?: number;
@@ -145,7 +161,7 @@ export interface BlueprintConfig {
   name: string;
   cluster_mode: ClusterMode;
   llm_model: LLMModelId;
-  gpu_type: 'V100S-32GB';
+  gpu_type: GPUModelId;
   num_llm_replicas: number;
   num_ann_replicas: number;
   num_dlrm_replicas: number;
@@ -336,6 +352,8 @@ export interface DiagnosticAlert {
 export interface PhysicalNodeReport {
   node_id: string;
   node_type: 'gpu' | 'cpu';
+  gpu_type?: string;
+  gpu_hbm_gb?: number;
   gpus_used: number;
   gpus_capacity: number;
   cpu_cores_used: number;
@@ -412,7 +430,26 @@ export interface CapacityProbeResponse {
   node_telemetry?: Record<string, NodeTelemetryItem>;
   physical_nodes: PhysicalNodeReport[];
   resource_shortfalls: ResourceShortfall[];
+  probe_ceiling_reached?: boolean;
+  saturation_diagnosis?: string | null;
   elapsed_ms: number;
+}
+
+export interface AsyncJobProgress {
+  job_id: string;
+  kind: 'simulate' | 'capacity_probe';
+  status: 'running' | 'done' | 'error';
+  phase: string;
+  completed_steps: number;
+  total_steps: number;
+  remaining_steps: number;
+  progress_pct: number;
+  elapsed_ms: number;
+  eta_ms: number;
+  latest_qps?: number | null;
+  latest_p99_ms?: number | null;
+  latest_meets_sla?: boolean | null;
+  error?: string | null;
 }
 
 export interface RightSizeRequest {
@@ -620,6 +657,8 @@ export interface Resources4DSummary {
   feed_cache_ram_truncated: boolean;
   physical_nodes?: PhysicalNodeReport[];
   instance_node_map?: Record<string, string[]>;
+  instance_gpu_types?: Record<string, string[]>;
+  heterogeneous_gpu_pool?: boolean;
   local_node_oom?: boolean;
   is_physically_feasible?: boolean;
   fleet_mode?: FleetMode;

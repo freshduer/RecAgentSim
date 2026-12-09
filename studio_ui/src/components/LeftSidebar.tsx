@@ -276,6 +276,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         )}
 
         <div className="border-t border-[#E2E6EC] pt-2 space-y-2">
+          {isPureRecSys && (
+            <div className="text-[10px] font-mono text-[#475569] bg-[#F7F8FA] border border-[#E2E6EC] rounded px-2 py-1">
+              0-LLM Total Arrival:{' '}
+              <span className="font-semibold text-[#111827]">
+                {Math.round(workload.lc_qps + workload.feed_qps)} QPS
+              </span>{' '}
+              (RecSys + Feed)
+            </div>
+          )}
           <NumericSlider
             label={isPureRecSys ? 'RecSys E2E p99 SLA' : 'LC E2E p99 SLA'}
             min={10}
@@ -284,21 +293,33 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             step={isPureRecSys ? 10 : 250}
             integer
             unit="ms"
-            value={workload.sla_lc_e2e_p99_ms}
-            onChange={(v) => onChangeWorkload({ sla_lc_e2e_p99_ms: v })}
+            value={
+              isPureRecSys
+                ? (workload.sla_lc_e2e_p99_ms > 1000 ? workload.sla_feed_e2e_p99_ms : workload.sla_lc_e2e_p99_ms)
+                : workload.sla_lc_e2e_p99_ms
+            }
+            onChange={(v) =>
+              onChangeWorkload(
+                isPureRecSys
+                  ? { sla_lc_e2e_p99_ms: v, sla_feed_e2e_p99_ms: v }
+                  : { sla_lc_e2e_p99_ms: v },
+              )
+            }
           />
 
-          <NumericSlider
-            label="Feed Fallback SLA"
-            min={10}
-            sliderMax={300}
-            inputMax={2000}
-            step={10}
-            integer
-            unit="ms"
-            value={workload.sla_feed_e2e_p99_ms}
-            onChange={(v) => onChangeWorkload({ sla_feed_e2e_p99_ms: v })}
-          />
+          {!isPureRecSys && (
+            <NumericSlider
+              label="Feed Fallback SLA"
+              min={10}
+              sliderMax={300}
+              inputMax={2000}
+              step={10}
+              integer
+              unit="ms"
+              value={workload.sla_feed_e2e_p99_ms}
+              onChange={(v) => onChangeWorkload({ sla_feed_e2e_p99_ms: v })}
+            />
+          )}
 
           <div className="flex items-center justify-between gap-1.5 pt-0.5">
             <span className="text-[11px] text-[#64748B]">Horizon</span>

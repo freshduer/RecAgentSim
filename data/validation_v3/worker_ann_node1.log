@@ -1,0 +1,8 @@
+[ANN-Worker] Host=gpu11 avail_cpus=32 building 1M x 64 FAISS-IVF index sets for S in (1,2,4,8)...
+  [ANN-Worker] Built S=1 (1000000 vecs/shard) in 19.98s
+  [ANN-Worker] Built S=2 (500000 vecs/shard) in 13.21s
+  [ANN-Worker] Built S=4 (250000 vecs/shard) in 9.38s
+  [ANN-Worker] Built S=8 (125000 vecs/shard) in 13.41s
+[ANN-Worker] All shard sets ready in 66.14s
+[ANN-Worker] Binary RPC listening on 0.0.0.0:47523
+[ANN-Worker] HTTP/JSON listening on 0.0.0.0:48023

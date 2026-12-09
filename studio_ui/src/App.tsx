@@ -3,9 +3,9 @@ import {
   fetchCatalog,
   fetchPresets,
   fetchSampleTrace,
-  runCapacityProbe,
+  runCapacityProbeWithProgress,
   runComparison,
-  runSimulation,
+  runSimulationWithProgress,
   validateDag,
 } from './api';
 import { AutoPlannerModal } from './components/AutoPlannerModal';
@@ -15,6 +15,7 @@ import { LeftSidebar } from './components/LeftSidebar';
 import { RightInspector } from './components/RightInspector';
 import { TopToolbar } from './components/TopToolbar';
 import type {
+  AsyncJobProgress,
   BlueprintConfig,
   CapacityProbeResponse,
   CatalogResponse,
@@ -211,6 +212,7 @@ export default function App() {
 
   const [compareMode, setCompareMode] = useState<boolean>(false);
   const [autoPlanOpen, setAutoPlanOpen] = useState<boolean>(false);
+  const [guideOpen, setGuideOpen] = useState<boolean>(false);
 
   const [simResult, setSimResult] = useState<SimulationResponse | null>(null);
   const [baselineResult, setBaselineResult] = useState<SimulationResponse | null>(null);
@@ -218,6 +220,7 @@ export default function App() {
   const [isSimulating, setIsSimulating] = useState<boolean>(false);
   const [capacityProbe, setCapacityProbe] = useState<CapacityProbeResponse | null>(null);
   const [isProbingCapacity, setIsProbingCapacity] = useState<boolean>(false);
+  const [activeJobProgress, setActiveJobProgress] = useState<AsyncJobProgress | null>(null);
   const [highlightedField, setHighlightedField] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -242,6 +245,7 @@ export default function App() {
       baseBp: BlueprintConfig,
     ) => {
       setIsSimulating(true);
+      setActiveJobProgress(null);
       setErrorBanner(null);
       const bpWithDag: BlueprintConfig = { ...bp, dag_nodes: nodes, dag_edges: edges };
       try {
@@ -252,7 +256,7 @@ export default function App() {
           setDeltas(res.deltas);
           setDagValidation(res.candidate.dag_validation);
         } else {
-          const res = await runSimulation(bpWithDag, wl);
+          const res = await runSimulationWithProgress(bpWithDag, wl, (p) => setActiveJobProgress(p));
           setSimResult(res);
           setBaselineResult(null);
           setDeltas(null);
@@ -262,6 +266,7 @@ export default function App() {
         setErrorBanner(e instanceof Error ? e.message : String(e));
       } finally {
         setIsSimulating(false);
+        setActiveJobProgress(null);
       }
     },
     [],
@@ -311,32 +316,25 @@ export default function App() {
       if (!n.some((node) => node.id === selectedNodeId)) {
         setSelectedNodeId(n[1]?.id ?? 'control_plane');
       }
-      const autoCompare =
-        preset.id === 'preset_flash_sale_storm' ||
-        preset.id === 'preset_7b_hbm_cliff' ||
-        preset.id === 'preset_v2_sharded_dlrm_funnel' ||
-        preset.id === 'preset_v2_oom_ann_tail_stress' ||
-        preset.id === 'preset_v3_pure_recsys_multi_dlrm'
-          ? true
-          : compareMode;
-      setCompareMode(autoCompare);
       setCapacityProbe(null);
-      void executeSim(preset.blueprint, n, e, preset.workload, autoCompare, preset.compare_blueprint);
+      void executeSim(preset.blueprint, n, e, preset.workload, compareMode, preset.compare_blueprint);
     },
     [compareMode, executeSim, selectedNodeId],
   );
 
   const handleRunCapacityProbe = useCallback(async () => {
     setIsProbingCapacity(true);
+    setActiveJobProgress(null);
     setErrorBanner(null);
     const bpWithDag: BlueprintConfig = { ...blueprint, dag_nodes: dagNodes, dag_edges: dagEdges };
     try {
-      const res = await runCapacityProbe(bpWithDag, workload, 8.0);
+      const res = await runCapacityProbeWithProgress(bpWithDag, workload, (p) => setActiveJobProgress(p), 6.5);
       setCapacityProbe(res);
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     } finally {
       setIsProbingCapacity(false);
+      setActiveJobProgress(null);
     }
   }, [blueprint, dagEdges, dagNodes, workload]);
 
@@ -947,9 +945,11 @@ export default function App() {
         isSimulating={isSimulating}
         onRunCapacityProbe={() => void handleRunCapacityProbe()}
         isProbingCapacity={isProbingCapacity}
+        activeJobProgress={activeJobProgress}
         compareMode={compareMode}
         onToggleCompare={handleToggleCompare}
         onOpenAutoPlan={() => setAutoPlanOpen(true)}
+        onOpenGuide={() => setGuideOpen(true)}
         onExportYaml={handleExportYaml}
         hardware={blueprint.hardware}
         catalog={catalog}
@@ -1035,9 +1035,52 @@ export default function App() {
         compareMode={compareMode}
         capacityProbe={capacityProbe}
         isProbingCapacity={isProbingCapacity}
+        activeJobProgress={activeJobProgress}
         onRunCapacityProbe={() => void handleRunCapacityProbe()}
         onFocusNode={setSelectedNodeId}
       />
+
+      {/* Built-in Studio Quick Guide Modal */}
+      {guideOpen && (
+        <div className="fixed inset-0 z-50 bg-[#0F172A]/40 flex items-center justify-center p-4">
+          <div className="w-full max-w-3xl max-h-[85vh] rounded-lg bg-white border border-[#E2E6EC] shadow-lg flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#E2E6EC] flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-[#111827]">Rec-Vidur Studio Quick Guide &amp; Tutorial</h2>
+                <p className="text-[11px] text-[#64748B]">Full handbook: docs/STUDIO_GUIDE_AND_TUTORIAL.md</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGuideOpen(false)}
+                className="px-2 py-1 text-xs rounded border border-[#D1D5DB] text-[#334155] hover:bg-[#F7F8FA]"
+              >
+                Close
+              </button>
+            </div>
+            <div className="p-4 overflow-y-auto text-xs text-[#334155] space-y-3 leading-relaxed">
+              <div>
+                <h3 className="font-semibold text-[#111827] mb-1">1. Five Workspace Areas</h3>
+                <ul className="list-disc pl-5 space-y-1">
+                  <li><b>Top Toolbar &amp; Fleet Drawer</b>: Switch among 5 progressive presets (Small 4-GPU → Medium 12-GPU → Large 16-GPU GR+DLRM Split → XLarge 20-GPU Hetero → Future 24-GPU Agentic), configure physical GPU/CPU nodes or mixed GPU groups (A100 / L40S / RTX 4090 / V100S), inspect per-node 4D packing, toggle A/B compare, open <b>Right-Size</b>, or run <b>Find Max Capacity</b> / <b>Run Simulation</b> with live progress &amp; ETA.</li>
+                  <li><b>Left Sidebar</b>: Drag or click <code>+ Add</code> to insert multiple heterogeneous instances of any stage (delete <code>Small-LLM Pool</code> to enter <b>0-LLM Pure RecSys</b> mode). Tune arrival QPS &amp; SLA targets, upload CSV/JSONL real traces, or attach an optional offline <code>QualityProfile</code> JSON.</li>
+                  <li><b>Center DAG Canvas</b>: Connect/delete edges to build arbitrary parallel or serial pipelines. Node cards show live utilization, KV HBM watermark, host placement, Soft Timeout badges, and red/amber health alerts.</li>
+                  <li><b>Right Inspector</b>: Click any node to view pinned root-cause diagnostics + <b>1-click Quick-Fix</b> buttons, configure replicas/sharding (R×S), Embedding Hybrid HBM Cache, <b>Heterogeneous GPU Mix</b> for a single model, GR Traffic Fraction, physical host pinning, and Soft Timeout truncation.</li>
+                  <li><b>Bottom Diagnostics &amp; Capacity</b>: Inspect Performance-First KPIs, switch Latency Breakdown between <b>Stages</b> and <b>Physics Root Cause</b>, and view the <b>Capacity &amp; Bottlenecks</b> load-vs-p99 inflection curve + Top-3 bottlenecks.</li>
+                </ul>
+              </div>
+              <div>
+                <h3 className="font-semibold text-[#111827] mb-1">2. Typical 4-Step Capacity Planning Workflow</h3>
+                <ol className="list-decimal pl-5 space-y-1">
+                  <li>Pick a preset or assemble your DAG (Agentic or 0-LLM) and set your physical machines in <b>Fleet &amp; Nodes</b> (including mixed GPU node groups if applicable).</li>
+                  <li>Click <b>Run Simulation</b> to check baseline p50/p99, Goodput, 4D watermarks, and any red OOM / oversubscription alerts.</li>
+                  <li>Click <b>Find Max Capacity</b> to automatically bracket your cluster&apos;s true maximum sustainable QPS and identify the Top-3 physical bottlenecks. <i>(Tip: If you add GR-OneRec at beam=16, 1× V100S caps at ~6.1 QPS — lower Traffic Fraction, add GR GPUs, reduce beam, or place on RTX 4090 / A100.)</i></li>
+                  <li>Click <b>Right-Size</b> to auto-generate a Resource BOM Diff for your target QPS &amp; SLA, then click <b>Apply to Canvas</b>.</li>
+                </ol>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Capacity & Right-Sizing Modal */}
       <AutoPlannerModal

@@ -31,15 +31,51 @@ INTERCONNECT_BW_GBPS: Dict[str, float] = {
     "nvlink": 150.0,      # V100-SXM2 / A100 NVLink physical reference
 }
 
-# ── Transparent Dynamic Hourly Hardware Pricing ($/hr) ────────────────────────
+# ── Transparent Dynamic Hourly Hardware Pricing ($/hr) & Reference GPU Specs ──
 GPU_BASE_HOURLY_USD: Dict[str, float] = {
     "V100S-32GB": 2.48,
     "L40S-48GB": 1.85,
     "A100-80GB": 3.67,
     "RTX4090-24GB": 0.69,
 }
+GPU_DEFAULT_HBM_GB: Dict[str, float] = {
+    "V100S-32GB": 32.0,
+    "RTX4090-24GB": 24.0,
+    "L40S-48GB": 48.0,
+    "A100-80GB": 80.0,
+}
+GPU_DEFAULT_INTERCONNECT: Dict[str, str] = {
+    "V100S-32GB": "pcie_gen3",
+    "RTX4090-24GB": "pcie_gen4",
+    "L40S-48GB": "pcie_gen4",
+    "A100-80GB": "nvlink",
+}
+# Analytical reference speed multipliers relative to V100S-32GB (1.0x), overridden dynamically
+# by real hardware measurements from `data/profiles/hetero_gpu_speedup.csv` & `hetero_gpu_dlrm.csv`!
+GPU_REFERENCE_SPEEDUP: Dict[str, Dict[str, float]] = {
+    "V100S-32GB": {"llm_prefill": 1.0, "llm_decode": 1.0, "dlrm_hbm": 1.0, "dlrm_dram": 1.0, "gr_sid": 1.0},
+    "RTX4090-24GB": {"llm_prefill": 2.25, "llm_decode": 1.18, "dlrm_hbm": 2.55, "dlrm_dram": 1.85, "gr_sid": 1.85},
+    "L40S-48GB": {"llm_prefill": 2.40, "llm_decode": 1.05, "dlrm_hbm": 2.45, "dlrm_dram": 1.85, "gr_sid": 1.80},
+    "A100-80GB": {"llm_prefill": 2.35, "llm_decode": 1.75, "dlrm_hbm": 2.20, "dlrm_dram": 2.00, "gr_sid": 2.05},
+}
 CPU_CORE_HOURLY_USD: float = 0.030
 DRAM_GB_HOURLY_USD: float = 0.004
+
+
+@dataclass
+class GPUNodeGroupSpec:
+    """One homogeneous GPU host group inside a heterogeneous GPU cluster."""
+
+    group_id: str = "gpu_group_0"
+    gpu_type: str = "V100S-32GB"
+    num_nodes: int = 1
+    gpus_per_node: int = 4
+    gpu_hbm_gb: float = 32.0
+    cpu_cores_per_node: int = 48
+    host_dram_gb_per_node: float = 512.0
+    pcie_agg_bw_gbps: float = 36.0
+    intra_node_interconnect: str = "pcie_gen3"
+    nic_gbps: float = 20.0
 
 
 @dataclass
@@ -50,7 +86,7 @@ class ClusterHardwareConfig:
     fleet_mode: str = "auto_provision"      # "fixed_fleet" | "auto_provision"
     num_gpu_nodes: Optional[int] = None     # Explicit GPU node count (>= 0) when fixed_fleet
 
-    # GPU Node Specification
+    # Default Homogeneous GPU Node Specification (used when `gpu_node_groups` is empty)
     gpu_type: str = "V100S-32GB"
     gpus_per_node: int = 4
     gpu_hbm_gb: float = 32.0
@@ -60,11 +96,48 @@ class ClusterHardwareConfig:
     intra_node_interconnect: str = "pcie_gen3"  # "pcie_gen3" | "pcie_gen4" | "nvlink"
     gpu_node_nic_gbps: float = 20.0         # Cluster measured default: 20.0 Gbps
 
+    # v3.2 Heterogeneous GPU Node Groups (optional list of mixed GPU types: e.g. A100 + RTX4090 + V100S)
+    gpu_node_groups: List[GPUNodeGroupSpec] = field(default_factory=list)
+
     # Pure CPU / Large-Memory Node Specification (0 allowed -> CPU services colocate on GPU nodes!)
     num_cpu_nodes: int = 2
     cpu_node_cores: int = 64
     cpu_node_ram_gb: float = 256.0
     cpu_node_nic_gbps: float = 20.0
+
+    def is_heterogeneous_gpu(self) -> bool:
+        if not self.gpu_node_groups:
+            return False
+        types = {g.gpu_type for g in self.gpu_node_groups if g.num_nodes > 0}
+        return len(types) > 1 or (len(types) == 1 and next(iter(types)) != self.gpu_type)
+
+    def effective_gpu_groups(self, total_gpus: int = 0, min_gpu_nodes: int = 0) -> List[GPUNodeGroupSpec]:
+        active_groups = [g for g in self.gpu_node_groups if int(g.num_nodes) > 0 and int(g.gpus_per_node) > 0]
+        if active_groups:
+            return active_groups
+        gpn = max(1, int(self.gpus_per_node))
+        if self.fleet_mode == "fixed_fleet" and self.num_gpu_nodes is not None:
+            n_gpu_nodes = max(0, int(self.num_gpu_nodes))
+        elif total_gpus <= 0 and min_gpu_nodes <= 0:
+            n_gpu_nodes = 0
+        else:
+            n_gpu_nodes = max(int(min_gpu_nodes), math.ceil(max(total_gpus, 1) / gpn))
+        if n_gpu_nodes <= 0:
+            return []
+        return [
+            GPUNodeGroupSpec(
+                group_id="gpu_default",
+                gpu_type=self.gpu_type,
+                num_nodes=n_gpu_nodes,
+                gpus_per_node=gpn,
+                gpu_hbm_gb=float(self.gpu_hbm_gb),
+                cpu_cores_per_node=int(self.gpu_node_cpu_cores),
+                host_dram_gb_per_node=float(self.gpu_node_host_dram_gb),
+                pcie_agg_bw_gbps=float(self.pcie_agg_bw_gbps),
+                intra_node_interconnect=self.intra_node_interconnect,
+                nic_gbps=float(self.gpu_node_nic_gbps),
+            )
+        ]
 
     def nic_multiplier(self, nic_gbps: float) -> float:
         if nic_gbps >= 200.0:
@@ -74,32 +147,43 @@ class ClusterHardwareConfig:
         return 1.0
 
     def effective_inter_node_nic_gbps(self) -> float:
+        gpu_nics = [float(g.nic_gbps) for g in self.gpu_node_groups if g.num_nodes > 0]
+        g_nic = min(gpu_nics) if gpu_nics else float(self.gpu_node_nic_gbps)
         if self.num_cpu_nodes <= 0:
-            return max(1.0, float(self.gpu_node_nic_gbps))
-        return max(1.0, min(self.gpu_node_nic_gbps, self.cpu_node_nic_gbps))
+            return max(1.0, g_nic)
+        return max(1.0, min(g_nic, float(self.cpu_node_nic_gbps)))
 
     def compute_cluster_footprint(self, total_gpus: int, min_gpu_nodes: int = 0) -> Dict[str, Any]:
-        gpn = max(1, int(self.gpus_per_node))
-        if self.fleet_mode == "fixed_fleet" and self.num_gpu_nodes is not None:
-            n_gpu_nodes = max(0, int(self.num_gpu_nodes))
-        elif total_gpus <= 0 and min_gpu_nodes <= 0:
-            n_gpu_nodes = 0
-        else:
-            n_gpu_nodes = max(int(min_gpu_nodes), math.ceil(max(total_gpus, 1) / gpn))
+        groups = self.effective_gpu_groups(total_gpus=total_gpus, min_gpu_nodes=min_gpu_nodes)
         n_cpu_nodes = max(0, int(self.num_cpu_nodes))
 
-        gpu_unit_usd = GPU_BASE_HOURLY_USD.get(self.gpu_type, 2.48)
-        gpu_node_unit_usd = (
-            gpn * gpu_unit_usd
-            + self.gpu_node_cpu_cores * CPU_CORE_HOURLY_USD
-            + self.gpu_node_host_dram_gb * DRAM_GB_HOURLY_USD
-        ) * self.nic_multiplier(self.gpu_node_nic_gbps)
-        if self.fleet_mode == "fixed_fleet" and self.num_gpu_nodes is not None:
-            # Fixed fleet bills the actual provisioned physical GPU machines
-            gpu_pool_hourly = n_gpu_nodes * gpu_node_unit_usd
-            provisioned_gpus = n_gpu_nodes * gpn
+        n_gpu_nodes = sum(int(g.num_nodes) for g in groups)
+        provisioned_gpus = sum(int(g.num_nodes) * int(g.gpus_per_node) for g in groups)
+        gpu_node_total_cpus = sum(int(g.num_nodes) * int(g.cpu_cores_per_node) for g in groups)
+        gpu_node_total_dram_gb = sum(int(g.num_nodes) * float(g.host_dram_gb_per_node) for g in groups)
+        gpu_types_summary: Dict[str, int] = {}
+        for g in groups:
+            gpu_types_summary[g.gpu_type] = gpu_types_summary.get(g.gpu_type, 0) + int(g.num_nodes) * int(g.gpus_per_node)
+
+        if self.gpu_node_groups or (self.fleet_mode == "fixed_fleet" and self.num_gpu_nodes is not None):
+            gpu_pool_hourly = 0.0
+            for g in groups:
+                g_usd = GPU_BASE_HOURLY_USD.get(g.gpu_type, 2.48)
+                unit_usd = (
+                    int(g.gpus_per_node) * g_usd
+                    + int(g.cpu_cores_per_node) * CPU_CORE_HOURLY_USD
+                    + float(g.host_dram_gb_per_node) * DRAM_GB_HOURLY_USD
+                ) * self.nic_multiplier(float(g.nic_gbps))
+                gpu_pool_hourly += int(g.num_nodes) * unit_usd
+            gpu_node_unit_usd = gpu_pool_hourly / max(n_gpu_nodes, 1) if n_gpu_nodes > 0 else 0.0
         else:
-            provisioned_gpus = n_gpu_nodes * gpn
+            gpu_unit_usd = GPU_BASE_HOURLY_USD.get(self.gpu_type, 2.48)
+            gpn = max(1, int(self.gpus_per_node))
+            gpu_node_unit_usd = (
+                gpn * gpu_unit_usd
+                + self.gpu_node_cpu_cores * CPU_CORE_HOURLY_USD
+                + self.gpu_node_host_dram_gb * DRAM_GB_HOURLY_USD
+            ) * self.nic_multiplier(self.gpu_node_nic_gbps)
             gpu_pool_hourly = (
                 (
                     total_gpus * gpu_unit_usd
@@ -124,14 +208,14 @@ class ClusterHardwareConfig:
             "total_nodes": n_gpu_nodes + n_cpu_nodes,
             "total_gpus": int(total_gpus),
             "provisioned_gpus": int(provisioned_gpus),
-            "gpu_node_total_cpus": n_gpu_nodes * int(self.gpu_node_cpu_cores),
+            "gpu_types_summary": gpu_types_summary,
+            "heterogeneous_gpu": len(gpu_types_summary) > 1,
+            "gpu_node_total_cpus": gpu_node_total_cpus,
             "cpu_node_total_cpus": n_cpu_nodes * int(self.cpu_node_cores),
-            "total_cpu_cores": n_gpu_nodes * int(self.gpu_node_cpu_cores) + n_cpu_nodes * int(self.cpu_node_cores),
-            "gpu_node_total_dram_gb": round(n_gpu_nodes * float(self.gpu_node_host_dram_gb), 1),
+            "total_cpu_cores": gpu_node_total_cpus + n_cpu_nodes * int(self.cpu_node_cores),
+            "gpu_node_total_dram_gb": round(gpu_node_total_dram_gb, 1),
             "cpu_node_total_dram_gb": round(n_cpu_nodes * float(self.cpu_node_ram_gb), 1),
-            "total_host_dram_gb": round(
-                n_gpu_nodes * float(self.gpu_node_host_dram_gb) + n_cpu_nodes * float(self.cpu_node_ram_gb), 1
-            ),
+            "total_host_dram_gb": round(gpu_node_total_dram_gb + n_cpu_nodes * float(self.cpu_node_ram_gb), 1),
             "gpu_node_unit_hourly_usd": round(gpu_node_unit_usd, 2),
             "gpu_pool_hourly_usd": round(gpu_pool_hourly, 2),
             "cpu_pool_hourly_usd": round(cpu_pool_hourly, 2),
@@ -176,6 +260,25 @@ class SmallLLMInstanceSpec:
     traffic_weight: float = 1.0
     node_group: str = "gpu_pool"
     physical_node_id: Optional[str] = None
+    gpu_type: Optional[str] = None               # Optional single GPU type preference
+    gpu_mix: Dict[str, int] = field(default_factory=dict)  # e.g. {"V100S-32GB": 2, "RTX4090-24GB": 2}
+
+
+# GR-OneRec / Generative RecSys architecture compute multipliers relative to V100S-calibrated
+# `tiger_decoder_only` (Qwen2.5-0.5B, sid_depth=4, history=256, python_trie, batch=1).
+GR_ARCH_COMPUTE_MULT: Dict[str, float] = {
+    "tiger_decoder_only": 1.00,  # V100S-calibrated dense decoder-only SID anchor
+    "onerec_enc_dec": 0.72,      # Kuaishou OneRec: encoder-once + lightweight sparse-MoE SID decoder
+    "hstu_sequential": 0.58,     # Meta HSTU: fused sequential transducer without autoregressive beam search
+}
+
+# DLRM feature-interaction compute multipliers on dense MLP/interaction stage relative to dot-product DLRM.
+DLRM_INTERACTION_MULT: Dict[str, float] = {
+    "dot": 1.00,            # Classic Meta DLRM dot-product (V100S-calibrated anchor)
+    "dcn_v2": 1.28,         # Deep & Cross Network v2 low-rank cross layers
+    "din_attention": 1.55,  # DIN / DIEN target-attention over user history sequence
+    "wukong": 1.85,         # Meta Wukong / DHEN stacked factorization-machine blocks
+}
 
 
 @dataclass
@@ -188,10 +291,29 @@ class GRInstanceSpec:
     cpu_cores_per_replica: int = 4
     host_dram_gb_per_replica: float = 0.0   # Optional explicit host DRAM per replica (Python trie/table)
     beam_width: int = 16
+    # v3.3 Industrial Generative RecSys architecture knobs (defaults match V100S calibrated anchor 1.00x!)
+    gr_arch: str = "tiger_decoder_only"     # "tiger_decoder_only" | "onerec_enc_dec" | "hstu_sequential"
+    model_params_b: float = 0.5             # Model size in billions (0.05..7.0B; 0.5B = V100S calibrated anchor)
+    sid_depth: int = 4                      # Autoregressive SID codebook layers / decode steps (2..8; 4 = anchor)
+    user_history_len: int = 256             # User behavior sequence length (64..1024; 256 = anchor)
+    trie_mode: str = "python_trie"          # "python_trie" (measured) | "cpp_trie" | "none"
+    max_batch_size: int = 1                 # Dynamic GPU micro-batching (1..16)
+    traffic_fraction: float = 1.0           # Fraction/weight of requests routed to GR (0.05..1.0)
+    branch_mode: str = "parallel_fanout"    # "parallel_fanout" | "exclusive_split"
     node_group: str = "gpu_pool"
     physical_node_id: Optional[str] = None
+    gpu_type: Optional[str] = None
+    gpu_mix: Dict[str, int] = field(default_factory=dict)
     timeout_ms: Optional[float] = None
     on_timeout: str = "partial_degrade"
+
+    @property
+    def total_gpus(self) -> int:
+        if self.gpu_mix:
+            r = sum(max(0, int(v)) for v in self.gpu_mix.values())
+            if r > 0:
+                return r * max(1, int(self.gpus_per_replica))
+        return max(1, int(self.num_replicas)) * max(1, int(self.gpus_per_replica))
 
 
 @dataclass
@@ -202,15 +324,20 @@ class DLRMV2Spec:
     emb_dim: int = 64
     num_sparse_fields: int = 26
     mlp_size: str = "med"              # "small" | "med" | "large"
+    interaction_arch: str = "dot"      # "dot" | "dcn_v2" | "din_attention" | "wukong"
     k_candidates: int = 100
     emb_placement: str = "gpu_hbm"     # "gpu_hbm" | "host_dram" | "remote_ps"
     hbm_cache_gb: float = 0.0          # Industrial HBM hot-embedding cache per GPU (for host_dram / remote_ps)
     hbm_cache_hit_rate: float = 0.0    # Expected hot-ID cache hit ratio in [0.0, 0.99]
     max_batch_size: int = 32
+    traffic_fraction: float = 1.0      # Per-branch traffic share / split weight (0.05..1.0)
+    branch_mode: str = "parallel_fanout"  # "parallel_fanout" | "exclusive_split"
     cpu_cores_per_replica: int = 4     # Host CPU threads for embedding gather / marshalling
     host_dram_gb_per_replica: float = 0.0  # Optional extra host DRAM per replica (process/batch buffers)
     node_group: str = "gpu_pool"
     physical_node_id: Optional[str] = None
+    gpu_type: Optional[str] = None
+    gpu_mix: Dict[str, int] = field(default_factory=dict)  # dp_replicas split across GPU types
     timeout_ms: Optional[float] = None
     on_timeout: str = "partial_degrade"
     instance_id: str = "dlrm_ranker"
@@ -218,6 +345,10 @@ class DLRMV2Spec:
 
     @property
     def total_gpus(self) -> int:
+        if self.gpu_mix:
+            dp = sum(max(0, int(v)) for v in self.gpu_mix.values())
+            if dp > 0:
+                return dp * max(1, int(self.mp_shards))
         return max(1, int(self.dp_replicas)) * max(1, int(self.mp_shards))
 
     @property
@@ -518,6 +649,23 @@ def validate_and_compile_dag(
 
 
 # ── Real Stage 1 Profile-Backed Predictors ────────────────────────────────────
+def _fast_interp_v2(x: float, xs: Tuple[float, ...], ys: Tuple[float, ...]) -> float:
+    """Exact piecewise-linear scalar interpolation matching np.interp with ~30x lower overhead."""
+    if x <= xs[0]:
+        return ys[0]
+    n = len(xs)
+    if x >= xs[n - 1]:
+        return ys[n - 1]
+    for i in range(1, n):
+        if x <= xs[i]:
+            x0 = xs[i - 1]
+            x1 = xs[i]
+            if x1 == x0:
+                return ys[i]
+            return ys[i - 1] + ((x - x0) / (x1 - x0)) * (ys[i] - ys[i - 1])
+    return ys[n - 1]
+
+
 class V2HardwareModels:
     """Calibrated predictors for v2.0 DLRM grid, NCCL All-to-All, ANN Sharding,
     CPU scaling, Feature Store, Coarse Ranker, and NIC/PCIe bandwidth."""
@@ -546,6 +694,8 @@ class V2HardwareModels:
         # Relative efficiency vs measured reference link (gpu15 RTX 4090 Gen4 = 24.41 GB/s)
         ref_link_gbps = INTERCONNECT_BW_GBPS["pcie_gen4"]
         self._nccl_eta = np.clip(self._nccl_bw_gbps / ref_link_gbps, 0.05, 0.95)
+        self._nccl_payload_t = tuple(float(v) for v in self._nccl_payload_mb)
+        self._nccl_eta_t = tuple(float(v) for v in self._nccl_eta)
 
         # 2. CPU scaling factor curve for ANN (1M FAISS) and Feature Store relative to 16-core knee
         ann_cpu = self.cpu_df[
@@ -556,12 +706,16 @@ class V2HardwareModels:
         ref_qps = float(qps_grid[np.searchsorted(self._cpu_cores_grid, 16, side="left")]) if len(qps_grid) else 6400.0
         # Throughput multiplier relative to 16-core baseline (shows exact 16-core memory-BW saturation!)
         self._ann_cpu_throughput_mult = qps_grid / max(ref_qps, 1.0)
+        self._cpu_cores_t = tuple(float(v) for v in self._cpu_cores_grid)
+        self._ann_cpu_mult_t = tuple(float(v) for v in self._ann_cpu_throughput_mult)
 
         # 3. TCP serialization + loopback/socket RTT from cluster_network_bw.csv
         tcp = self.net_df[self.net_df["benchmark_type"] == "tcp_payload_rpc"]
         tcp_c1 = tcp[tcp["concurrency"] == 1].sort_values("payload_kb")
         self._tcp_kb = tcp_c1["payload_kb"].to_numpy(dtype=np.float64)
         self._tcp_p50_ms = tcp_c1["p50_ms"].to_numpy(dtype=np.float64)
+        self._tcp_kb_t = tuple(float(v) for v in self._tcp_kb)
+        self._tcp_p50_t = tuple(float(v) for v in self._tcp_p50_ms)
         self.detected_cluster_nic_gbps = float(tcp["detected_nic_gbps"].max()) if not tcp.empty else 20.0
 
         # 4. Pre-group DLRM v2 grid as pure NumPy arrays (zero per-call pandas overhead)
@@ -630,18 +784,102 @@ class V2HardwareModels:
             ),
         }
         self._dlrm_base_memo: Dict[Tuple[str, str, int, int, int, int], Tuple[float, float, float]] = {}
+        self._dlrm_comp_memo: Dict[Tuple[Any, ...], Dict[str, float]] = {}
         self._fs_param_memo: Dict[Tuple[int, int, int, int], Tuple[float, float]] = {}
         self._coarse_param_memo: Dict[Tuple[str, int, int, int, int], Tuple[float, float]] = {}
+        self._ann_param_memo: Dict[Tuple[int, int, int, float], Tuple[float, float, float]] = {}
+        self._cpu_sf_memo: Dict[float, float] = {}
+        self._nic_memo: Dict[Tuple[float, int, float, bool], float] = {}
+        self._a2a_memo: Dict[Tuple[int, float, str, int, float], float] = {}
+
+        # 7. Real cross-GPU speedup factors (calibrated from hetero_gpu_dlrm.csv & hetero_gpu_speedup.csv when available)
+        self._gpu_speedups: Dict[str, Dict[str, float]] = {
+            gt: dict(vals) for gt, vals in GPU_REFERENCE_SPEEDUP.items()
+        }
+        self._calibrated_gpu_types: Set[str] = {"V100S-32GB"}
+        self._load_hetero_gpu_profiles()
+
+    def _load_hetero_gpu_profiles(self) -> None:
+        dlrm_h_path = self.profile_dir / "hetero_gpu_dlrm.csv"
+        if dlrm_h_path.exists() and dlrm_h_path.stat().st_size > 0:
+            try:
+                hdf = pd.read_csv(dlrm_h_path)
+                v_ref = hdf[hdf["gpu_id"] == "V100S-32GB"]
+                if not v_ref.empty:
+                    for gt, gdf in hdf.groupby("gpu_id"):
+                        gt_s = str(gt)
+                        if gt_s == "V100S-32GB":
+                            continue
+                        self._calibrated_gpu_types.add(gt_s)
+                        self._gpu_speedups.setdefault(gt_s, dict(GPU_REFERENCE_SPEEDUP.get(gt_s, GPU_REFERENCE_SPEEDUP["V100S-32GB"])))
+                        for pl, key_name in (("gpu_hbm", "dlrm_hbm"), ("host_dram", "dlrm_dram")):
+                            m = pd.merge(
+                                v_ref[v_ref["placement"] == pl],
+                                gdf[gdf["placement"] == pl],
+                                on=["emb_dim", "num_sparse_fields", "k_candidates", "mlp_size", "batch_requests"],
+                                suffixes=("_v", "_g"),
+                            )
+                            if not m.empty:
+                                ratios = m["p50_ms_v"].to_numpy(dtype=np.float64) / np.maximum(m["p50_ms_g"].to_numpy(dtype=np.float64), 1e-4)
+                                self._gpu_speedups[gt_s][key_name] = round(float(np.median(ratios)), 3)
+            except Exception:
+                pass
+
+        sp_path = self.profile_dir / "hetero_gpu_speedup.csv"
+        if sp_path.exists() and sp_path.stat().st_size > 0:
+            try:
+                sdf = pd.read_csv(sp_path)
+                v_ref = sdf[sdf["gpu_id"] == "V100S-32GB"]
+                if not v_ref.empty:
+                    for gt, gdf in sdf.groupby("gpu_id"):
+                        gt_s = str(gt)
+                        if gt_s == "V100S-32GB":
+                            continue
+                        self._calibrated_gpu_types.add(gt_s)
+                        self._gpu_speedups.setdefault(gt_s, dict(GPU_REFERENCE_SPEEDUP.get(gt_s, GPU_REFERENCE_SPEEDUP["V100S-32GB"])))
+                        m = pd.merge(v_ref, gdf, on=["workload", "param"], suffixes=("_v", "_g"))
+                        pf_m = m[m["workload"].str.contains("prefill")]
+                        if not pf_m.empty:
+                            self._gpu_speedups[gt_s]["llm_prefill"] = round(
+                                float(np.median(pf_m["p50_ms_v"] / np.maximum(pf_m["p50_ms_g"], 1e-4))), 3
+                            )
+                        dc_m = m[m["workload"].str.contains("decode")]
+                        if not dc_m.empty:
+                            self._gpu_speedups[gt_s]["llm_decode"] = round(
+                                float(np.median(dc_m["p50_ms_v"] / np.maximum(dc_m["p50_ms_g"], 1e-4))), 3
+                            )
+                        gr_m = m[m["workload"].str.contains("gr_sid")]
+                        if not gr_m.empty:
+                            self._gpu_speedups[gt_s]["gr_sid"] = round(
+                                float(np.median(gr_m["p50_ms_v"] / np.maximum(gr_m["p50_ms_g"], 1e-4))), 3
+                            )
+            except Exception:
+                pass
+
+    def gpu_speed_factor(self, gpu_type: Optional[str], workload: str = "dlrm_hbm") -> float:
+        """Compute speedup multiplier (>1.0 = faster than V100S-32GB) for a GPU type & workload."""
+        gt = str(gpu_type or "V100S-32GB")
+        row = self._gpu_speedups.get(gt) or GPU_REFERENCE_SPEEDUP.get(gt) or GPU_REFERENCE_SPEEDUP["V100S-32GB"]
+        return max(0.25, float(row.get(workload, 1.0)))
 
     # ── CPU Scaling Multiplier (captures exact 16-core memory-BW saturation) ──
     def cpu_core_speed_factor(self, cpu_cores: float) -> float:
         """Returns throughput multiplier relative to 16 cores (1.0 at 16 cores, flat above 16,
         degrades down to ~0.20 at 2 cores per measured `cpu_scaling_profile.csv`)."""
-        c = max(1.0, float(cpu_cores))
-        if c < self._cpu_cores_grid[0]:
-            # Below 2 cores, scale linearly down from 2-core measurement
-            return float(self._ann_cpu_throughput_mult[0]) * (c / float(self._cpu_cores_grid[0]))
-        return float(np.interp(c, self._cpu_cores_grid, self._ann_cpu_throughput_mult))
+        c = float(cpu_cores)
+        if c < 1.0:
+            c = 1.0
+        ck = round(c, 3)
+        cached = self._cpu_sf_memo.get(ck)
+        if cached is not None:
+            return cached
+        if c < self._cpu_cores_t[0]:
+            res = self._ann_cpu_mult_t[0] * (c / self._cpu_cores_t[0])
+        else:
+            res = _fast_interp_v2(c, self._cpu_cores_t, self._ann_cpu_mult_t)
+        if len(self._cpu_sf_memo) < 2048:
+            self._cpu_sf_memo[ck] = res
+        return res
 
     def _lookup_dlrm_grid(
         self,
@@ -705,6 +943,25 @@ class V2HardwareModels:
         bs = max(1, int(batch_requests))
         mlp_key = spec.mlp_size if spec.mlp_size in ("small", "med", "large") else "med"
 
+        comp_key = (
+            spec.emb_dim,
+            spec.num_sparse_fields,
+            mlp_key,
+            getattr(spec, "interaction_arch", "dot"),
+            spec.mp_shards,
+            round(float(spec.hbm_cache_gb), 2),
+            round(float(spec.hbm_cache_hit_rate), 4),
+            effective_placement,
+            k_eff,
+            bs,
+            round(float(nic_gbps), 2),
+            round(float(pcie_contention_factor), 4),
+            round(float(cpu_speed_factor), 4),
+        )
+        cached_comp = self._dlrm_comp_memo.get(comp_key)
+        if cached_comp is not None:
+            return cached_comp
+
         lookup_pl = "host_dram" if effective_placement in ("host_dram", "remote_ps") else "gpu_hbm"
         emb_ms, h2d_ms, mlp_ms = self._lookup_dlrm_grid(
             lookup_pl, mlp_key, spec.emb_dim, spec.num_sparse_fields, k_eff, bs
@@ -718,14 +975,18 @@ class V2HardwareModels:
         )
         miss_ratio = 1.0
         if use_hybrid_cache:
-            hit_ratio = max(0.0, min(0.99, float(spec.hbm_cache_hit_rate)))
+            hit_ratio = max(0.0, min(1.0, float(spec.hbm_cache_hit_rate)))
             miss_ratio = 1.0 - hit_ratio
             emb_hbm_ms, _, _ = self._lookup_dlrm_grid(
                 "gpu_hbm", mlp_key, spec.emb_dim, spec.num_sparse_fields, k_eff, bs
             )
-            # Small fixed cache-probe & miss-scatter launch overhead (~0.12ms) + miss-proportional DRAM gather & H2D
-            emb_ms = hit_ratio * emb_hbm_ms + miss_ratio * emb_ms + 0.08
-            h2d_ms = 0.12 + miss_ratio * h2d_ms
+            # Calibrated from 72 real CUDA measurements (V100S Job 232017 & RTX 4090 Job 232016):
+            # V100S fixed cache-probe + async miss-dispatch overhead is ~0.045 ms (0.025 + 0.020),
+            # scaling down to ~0.018 ms on RTX 4090 via gpu_speed_factor; zero overhead at 100% hit.
+            probe_emb_ms = 0.025 if 0.0 < hit_ratio < 1.0 else 0.0
+            probe_h2d_ms = 0.020 if 0.0 < hit_ratio < 1.0 else 0.0
+            emb_ms = hit_ratio * emb_hbm_ms + miss_ratio * emb_ms + probe_emb_ms
+            h2d_ms = probe_h2d_ms + miss_ratio * h2d_ms
 
         # When sharded across S > 1 GPUs, each shard only looks up 1/S of sparse fields locally
         if spec.mp_shards > 1:
@@ -747,12 +1008,18 @@ class V2HardwareModels:
             emb_ms /= max(0.2, min(1.5, cpu_speed_factor))
             h2d_ms *= max(1.0, pcie_contention_factor)
 
-        return {
+        inter_mult = DLRM_INTERACTION_MULT.get(getattr(spec, "interaction_arch", "dot"), 1.0)
+        mlp_ms *= inter_mult
+
+        res = {
             "emb_lookup_ms": max(0.01, emb_ms),
             "h2d_transfer_ms": max(0.0, h2d_ms),
             "nic_transfer_ms": max(0.0, nic_ms),
             "mlp_compute_ms": max(0.05, mlp_ms),
         }
+        if len(self._dlrm_comp_memo) < 8192:
+            self._dlrm_comp_memo[comp_key] = res
+        return res
 
     # ── NCCL All-to-All (Cross-Hardware Calibrated: alpha + eta(payload) / BW) ─
     def predict_alltoall_ms(
@@ -769,14 +1036,14 @@ class V2HardwareModels:
         if s <= 1 or payload_mb_per_rank <= 0.0:
             return 0.0
 
+        ak = (s, round(float(payload_mb_per_rank), 4), intra_node_interconnect, int(gpus_per_node), round(float(nic_gbps), 2))
+        cached_a2a = self._a2a_memo.get(ak)
+        if cached_a2a is not None:
+            return cached_a2a
+
         # Interpolate empirical bandwidth efficiency eta(payload_mb) from measured NCCL profile
-        eta = float(
-            np.interp(
-                max(payload_mb_per_rank, float(self._nccl_payload_mb[0])),
-                self._nccl_payload_mb,
-                self._nccl_eta,
-            )
-        )
+        p_in = payload_mb_per_rank if payload_mb_per_rank > self._nccl_payload_t[0] else self._nccl_payload_t[0]
+        eta = _fast_interp_v2(p_in, self._nccl_payload_t, self._nccl_eta_t)
         cross_node = s > max(1, int(gpus_per_node))
         if cross_node:
             # Cross-node All-to-All bottlenecked by physical NIC bandwidth (GB/s) + inter-node RTT
@@ -790,7 +1057,10 @@ class V2HardwareModels:
         moved_gb = (payload_mb_per_rank / 1024.0) * (s - 1.0) / float(s)
         eff_bw = max(0.1, link_bw_gbps * eta)
         transfer_ms = (moved_gb / eff_bw) * 1000.0
-        return round(alpha_ms + transfer_ms, 4)
+        val = round(alpha_ms + transfer_ms, 4)
+        if len(self._a2a_memo) < 4096:
+            self._a2a_memo[ak] = val
+        return val
 
     # ── ANN Scatter-Gather Sharding (Tail-at-Scale max(t_1..t_S) + Merger) ───
     def sample_ann_scatter_gather_ms(
@@ -803,34 +1073,68 @@ class V2HardwareModels:
     ) -> Tuple[float, float, float]:
         """Sample `(base_compute_ms, scatter_tail_ms, merger_ms)` directly from
         `ann_sharding_scatter_gather.csv` and `cpu_scaling_profile.csv`."""
-        s = max(1, int(index_shards))
-        # Clamp lookup key to nearest measured shard count & concurrency
-        s_key = min((1, 2, 4, 8), key=lambda x: abs(x - s))
-        c_key = min((1, 4, 16, 32), key=lambda x: abs(x - max(1, int(concurrency))))
-        row = self._ann_shard_cache[(s_key, c_key)]
+        s = int(index_shards)
+        if s < 1:
+            s = 1
+        c_in = int(concurrency)
+        if c_in < 1:
+            c_in = 1
+        # Fast nearest measured concurrency without allocating a tuple + lambda per call
+        if c_in <= 2:
+            c_key = 1
+        elif c_in <= 10:
+            c_key = 4
+        elif c_in <= 24:
+            c_key = 16
+        else:
+            c_key = 32
 
-        # Apply measured CPU core scaling relative to the real 06a benchmark core budget per shard
-        # (32 host CPUs shared across S shards, capped at the 16-core memory-BW saturation knee)
-        ref_cores = min(16.0, max(4.0, 32.0 / float(s_key)))
-        ref_factor = self.cpu_core_speed_factor(ref_cores)
-        cur_factor = self.cpu_core_speed_factor(cpu_cores_per_shard)
-        cpu_mult = max(0.75, min(3.5, ref_factor / max(cur_factor, 0.12)))
-        # Catalog size scaling (IVF search scales ~linearly with vectors per shard)
-        cat_mult = max(0.2, float(catalog_million)) * (float(s_key) / float(s))
+        cat_r = round(float(catalog_million), 4)
+        mkey = (s, c_key, int(cpu_cores_per_shard), cat_r)
+        cached = self._ann_param_memo.get(mkey)
+        if cached is not None:
+            log_p50, sigma, merger_ms = cached
+        else:
+            if s <= 1:
+                s_key = 1
+            elif s <= 3:
+                s_key = 2
+            elif s <= 6:
+                s_key = 4
+            else:
+                s_key = 8
+            row = self._ann_shard_cache[(s_key, c_key)]
+            ref_cores = min(16.0, max(4.0, 32.0 / float(s_key)))
+            ref_factor = self.cpu_core_speed_factor(ref_cores)
+            cur_factor = self.cpu_core_speed_factor(cpu_cores_per_shard)
+            cpu_mult = max(0.75, min(3.5, ref_factor / max(cur_factor, 0.12)))
+            cat_mult = max(0.2, float(catalog_million)) * (float(s_key) / float(s))
+            p50 = row["per_shard_p50_ms"] * cpu_mult * cat_mult
+            target_p99 = max(row["per_shard_p99_ms"], row["scatter_max_p99_ms"]) if s > 1 else row["per_shard_p99_ms"]
+            p99 = max(p50 * 1.08, target_p99 * cpu_mult * cat_mult)
+            log_p50 = math.log(p50 if p50 > 0.05 else 0.05)
+            sigma = max(0.05, min(0.85, math.log(p99 / max(p50, 1e-4)) / 2.3263))
+            merger_ms = row["merger_topk_p50_ms"] * (s / max(s_key, 1)) if s > 1 else 0.001
+            if len(self._ann_param_memo) < 4096:
+                self._ann_param_memo[mkey] = (log_p50, sigma, merger_ms)
 
-        p50 = row["per_shard_p50_ms"] * cpu_mult * cat_mult
-        # Calibrate shard tail dispersion directly to measured scatter_max_p99_ms when S > 1
-        target_p99 = max(row["per_shard_p99_ms"], row["scatter_max_p99_ms"]) if s > 1 else row["per_shard_p99_ms"]
-        p99 = max(p50 * 1.08, target_p99 * cpu_mult * cat_mult)
-        sigma = max(0.05, min(0.85, math.log(p99 / max(p50, 1e-4)) / 2.3263))
-
-        # Draw S real independent shard samples to capture exact Tail-at-Scale max(t_1..t_S)
-        draws = rng.lognormal(mean=math.log(max(p50, 0.05)), sigma=sigma, size=s)
-        med_ms = float(np.median(draws))
-        max_ms = float(np.max(draws))
-        tail_extra_ms = max(0.0, max_ms - med_ms)
-        merger_ms = row["merger_topk_p50_ms"] * (s / max(s_key, 1)) if s > 1 else 0.001
-        return med_ms, tail_extra_ms, merger_ms
+        # Draw S independent shard samples (same rng.lognormal call -> identical RNG stream!)
+        # Avoid np.median() overhead (~400us) on tiny s=1..8 arrays via pure-Python sort (~1us).
+        draws = rng.lognormal(mean=log_p50, sigma=sigma, size=s).tolist()
+        if s == 1:
+            med_ms = draws[0]
+            return med_ms, 0.0, merger_ms
+        if s == 2:
+            a, b = draws[0], draws[1]
+            med_ms = 0.5 * (a + b)
+            max_ms = a if a >= b else b
+            return med_ms, max_ms - med_ms, merger_ms
+        draws.sort()
+        mid = s >> 1
+        med_ms = draws[mid] if (s & 1) else 0.5 * (draws[mid - 1] + draws[mid])
+        max_ms = draws[-1]
+        tail_extra_ms = max_ms - med_ms
+        return med_ms, (tail_extra_ms if tail_extra_ms > 0.0 else 0.0), merger_ms
 
     def sample_ann_scatter_gather_with_timeout(
         self,
@@ -945,6 +1249,36 @@ class V2HardwareModels:
                 self._coarse_param_memo[memo_key] = (log_p50, sigma)
         return float(rng.lognormal(log_p50, sigma))
 
+    def predict_gr_arch_multiplier(self, spec: GRInstanceSpec, batch_requests: int = 1) -> float:
+        """Physics-grounded latency multiplier for GR-OneRec / TIGER / HSTU variants relative to the
+        V100S-calibrated anchor `(tiger_decoder_only, 0.5B, sid_depth=4, history=256, python_trie, bs=1)`.
+
+        At default anchor parameters, returns strictly `1.0` (zero change to Phase 2 calibration!).
+        """
+        arch_m = GR_ARCH_COMPUTE_MULT.get(getattr(spec, "gr_arch", "tiger_decoder_only"), 1.0)
+        params_b = max(0.05, min(7.0, float(getattr(spec, "model_params_b", 0.5))))
+        size_m = (params_b / 0.5) ** 0.72
+        depth = max(1, min(16, int(getattr(spec, "sid_depth", 4))))
+        hist = max(32, min(2048, int(getattr(spec, "user_history_len", 256))))
+        # ~30% prefill/encoder (scales with history len) + ~70% autoregressive SID decode (scales with sid_depth)
+        seq_m = 0.30 * (hist / 256.0) ** 0.65 + 0.70 * (depth / 4.0)
+        # Measured Python GIL Trie share in tool_gr_onerec_sid.csv (~6% @ conc=1, growing at higher bs)
+        trie_mode = str(getattr(spec, "trie_mode", "python_trie"))
+        if trie_mode == "none":
+            trie_m = 0.94
+        elif trie_mode == "cpp_trie":
+            trie_m = 0.95
+        else:
+            trie_m = 1.00
+        bs = max(1, int(batch_requests))
+        if bs > 1:
+            # Batching amortizes HBM weight reads across requests; python_trie pays GIL serialization penalty
+            per_extra = 0.52 if trie_mode == "python_trie" else 0.28
+            batch_m = 1.0 + per_extra * (bs - 1)
+        else:
+            batch_m = 1.0
+        return max(0.15, arch_m * size_m * seq_m * trie_m * batch_m)
+
     # ── Inter-Node NIC Payload Transfer ──────────────────────────────────────
     def predict_nic_transfer_ms(
         self,
@@ -954,15 +1288,25 @@ class V2HardwareModels:
         same_node: bool = False,
     ) -> float:
         """Predict serialization + network transfer ms for cross-node calls."""
-        kb = max(0.1, float(payload_kb))
+        kb = float(payload_kb)
+        if kb < 0.1:
+            kb = 0.1
+        nkey = (round(kb, 2), int(concurrency), round(float(nic_gbps), 2), bool(same_node))
+        cached = self._nic_memo.get(nkey)
+        if cached is not None:
+            return cached
         # Base serialization + socket overhead from measured TCP profile
-        ser_ms = float(np.interp(kb, self._tcp_kb, self._tcp_p50_ms))
+        ser_ms = _fast_interp_v2(kb, self._tcp_kb_t, self._tcp_p50_t)
         if same_node:
-            return round(max(0.02, ser_ms * 0.6), 4)
-        # Cross-node: fixed switch hop RTT (0.12 ms) + serialization + wire transmission at nic_gbps
-        wire_ms = (kb * 1024.0 * 8.0) / max(float(nic_gbps) * 1e9, 1e6) * 1000.0
-        conc_factor = 1.0 + 0.04 * max(0, int(concurrency) - 1)
-        return round(0.12 + ser_ms * 0.5 + wire_ms * conc_factor, 4)
+            val = round(max(0.02, ser_ms * 0.6), 4)
+        else:
+            # Cross-node: fixed switch hop RTT (0.12 ms) + serialization + wire transmission at nic_gbps
+            wire_ms = (kb * 1024.0 * 8.0) / max(float(nic_gbps) * 1e9, 1e6) * 1000.0
+            conc_factor = 1.0 + 0.04 * max(0, int(concurrency) - 1)
+            val = round(0.12 + ser_ms * 0.5 + wire_ms * conc_factor, 4)
+        if len(self._nic_memo) < 8192:
+            self._nic_memo[nkey] = val
+        return val
 
 
 # ── 4D Heterogeneous Resource Accounting & Physical Enforcement ───────────────
@@ -985,11 +1329,15 @@ class PhysicalNodeReport:
     nic_util_pct: float = 0.0
     assigned_instances: List[str] = field(default_factory=list)
     dram_breakdown_gb: Dict[str, float] = field(default_factory=dict)
+    gpu_type: str = ""
+    gpu_hbm_gb: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "node_id": self.node_id,
             "node_type": self.node_type,
+            "gpu_type": self.gpu_type,
+            "gpu_hbm_gb": round(self.gpu_hbm_gb, 1),
             "gpus_used": self.gpus_used,
             "gpus_capacity": self.gpus_capacity,
             "cpu_cores_used": self.cpu_cores_used,
@@ -1052,6 +1400,9 @@ class ResourceAccountingReport:
     schedulable: bool = True
     resource_shortfalls: List[Dict[str, Any]] = field(default_factory=list)
     cross_node_sharded_instances: List[str] = field(default_factory=list)
+    # v3.2 Heterogeneous GPU Replica Mapping (per-replica GPU type & HBM for every GPU service!)
+    instance_gpu_types: Dict[str, List[str]] = field(default_factory=dict)
+    heterogeneous_gpu_pool: bool = False
 
 
 def audit_4d_resources(
@@ -1136,6 +1487,7 @@ class V2SimulationContext:
     coarse_instances: Dict[str, CoarseRankerSpec] = field(default_factory=dict)
     reranker_instances: Dict[str, SecondStageRerankerSpec] = field(default_factory=dict)
     node_timeouts: Dict[str, Tuple[Optional[float], str]] = field(default_factory=dict)
+    node_routing: Dict[str, Tuple[float, str]] = field(default_factory=dict)  # node_id -> (traffic_fraction, branch_mode)
     extra_llm_predictors: Dict[str, Any] = field(default_factory=dict)
     quality_profile: QualityProfileConfig = field(default_factory=QualityProfileConfig)
 

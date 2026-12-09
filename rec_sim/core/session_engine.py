@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import heapq
+import math
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
@@ -122,7 +123,7 @@ class SimulationResult:
 
 
 class _ToolPoolState:
-    """Multi-replica queueing pool for a single typed RecTool instance."""
+    """Multi-replica queueing pool for a single typed RecTool instance (supports heterogeneous GPU replicas)."""
 
     def __init__(
         self,
@@ -131,12 +132,38 @@ class _ToolPoolState:
         concurrency_per_replica: int = 1,
         max_batch_size: int = 32,
         node_kind: str = "custom_stage",
+        replica_gpu_types: Optional[List[str]] = None,
+        replica_speeds: Optional[List[float]] = None,
     ) -> None:
         self.tool_name = tool_name
         self.node_kind = node_kind
         self.capacity = max(1, int(num_replicas) * int(concurrency_per_replica))
         self.max_batch_size = max(1, int(max_batch_size))
         self.in_flight: int = 0
+        # Per-slot GPU type tracking (for heterogeneous multi-GPU-type tool pools!)
+        if replica_gpu_types:
+            expanded_types: List[str] = []
+            for gt in replica_gpu_types:
+                expanded_types.extend([gt] * max(1, int(concurrency_per_replica)))
+            self.slot_gpu_types: List[str] = expanded_types[: self.capacity]
+            while len(self.slot_gpu_types) < self.capacity:
+                self.slot_gpu_types.append(replica_gpu_types[-1])
+        else:
+            self.slot_gpu_types = []
+        if replica_speeds:
+            expanded_sp: List[float] = []
+            for sp in replica_speeds:
+                expanded_sp.extend([float(sp)] * max(1, int(concurrency_per_replica)))
+            self.slot_speeds: List[float] = expanded_sp[: self.capacity]
+            while len(self.slot_speeds) < self.capacity:
+                self.slot_speeds.append(float(replica_speeds[-1]))
+        else:
+            self.slot_speeds = [1.0] * self.capacity
+        self._busy_slots: List[bool] = [False] * self.capacity
+        # O(1) fast path for homogeneous pools (all CPU pools & single-GPU-type pools)
+        self._is_homogeneous: bool = (len(set(self.slot_speeds)) <= 1 and len(set(self.slot_gpu_types)) <= 1)
+        self._homog_gt: Optional[str] = self.slot_gpu_types[0] if self.slot_gpu_types else None
+        self._homog_speed: float = max(0.25, self.slot_speeds[0]) if self.slot_speeds else 1.0
         # Queue elements: (priority_rank, enqueue_ms, seq, payload)
         self.queue: List[Tuple[int, float, int, Any]] = []
         self._seq: int = 0
@@ -150,10 +177,34 @@ class _ToolPoolState:
     def enqueue(self, priority_rank: int, now_ms: float, payload: Any) -> None:
         self._seq += 1
         heapq.heappush(self.queue, (priority_rank, now_ms, self._seq, payload))
-        self.peak_queue_len = max(self.peak_queue_len, len(self.queue))
+        if len(self.queue) > self.peak_queue_len:
+            self.peak_queue_len = len(self.queue)
 
     def has_free_slot(self) -> bool:
         return self.in_flight < self.capacity
+
+    def acquire_fastest_slot(self) -> Tuple[int, Optional[str], float]:
+        if self._is_homogeneous:
+            return -1, self._homog_gt, self._homog_speed
+        best_i = -1
+        best_sp = -1.0
+        busy = self._busy_slots
+        speeds = self.slot_speeds
+        for i in range(self.capacity):
+            if not busy[i]:
+                sp = speeds[i]
+                if sp > best_sp:
+                    best_sp = sp
+                    best_i = i
+        if best_i >= 0:
+            busy[best_i] = True
+            gt = self.slot_gpu_types[best_i] if best_i < len(self.slot_gpu_types) else None
+            return best_i, gt, (best_sp if best_sp > 0.25 else 0.25)
+        return -1, None, 1.0
+
+    def release_slot(self, slot_idx: int) -> None:
+        if slot_idx >= 0 and not self._is_homogeneous and slot_idx < len(self._busy_slots):
+            self._busy_slots[slot_idx] = False
 
 
 class _SmallLLMReplicaState:
@@ -167,6 +218,9 @@ class _SmallLLMReplicaState:
         max_num_seqs: int = 32,
         llm_node_id: str = "small_llm_pool",
         llm_predictor: Optional[Any] = None,
+        gpu_type: str = "V100S-32GB",
+        prefill_speed_mult: float = 1.0,
+        decode_speed_mult: float = 1.0,
     ) -> None:
         self.replica_id = replica_id
         self.role = role
@@ -174,6 +228,9 @@ class _SmallLLMReplicaState:
         self.max_num_seqs = max_num_seqs
         self.llm_node_id = llm_node_id
         self.llm_predictor = llm_predictor
+        self.gpu_type = gpu_type
+        self.prefill_speed_mult = max(0.25, float(prefill_speed_mult))
+        self.decode_speed_mult = max(0.25, float(decode_speed_mult))
         self.lc_waiting: Deque[SessionState] = deque()
         self.be_waiting: Deque[SessionState] = deque()
         self.active_decode: List[SessionState] = []
@@ -237,12 +294,15 @@ class WholeSessionSimulator:
         if self.is_pure_recsys:
             pass  # Zero LLM replicas in Pure RecSys Mode
         elif self.v2 is not None and self.v2.llm_instances:
+            from rec_sim.core.v2_resources import GPU_DEFAULT_HBM_GB
+
             global_r_idx = 0
             for lid, lspec in self.v2.llm_instances.items():
-                n_rep = max(1, int(lspec.num_replicas))
+                rep_gpu_list = list(self.v2.report.instance_gpu_types.get(lid) or [])
+                mix_sum = sum(int(v) for v in (getattr(lspec, "gpu_mix", None) or {}).values() if int(v) > 0)
+                n_rep = max(1, mix_sum or int(lspec.num_replicas))
                 n_lc_static = max(1, (n_rep + 1) // 2) if n_rep > 1 else 1
                 pred = self.v2.extra_llm_predictors.get(lspec.model_name, calibration.llm)
-                dyn_hbm_mb = pred.usable_kv_mb_for_hbm(self.v2.hw.gpu_hbm_gb)
                 eff_dram_gb = self.v2.report.llm_effective_kv_offload_gb.get(
                     lid, lspec.dram_offload_gb_per_replica
                 )
@@ -252,6 +312,19 @@ class WholeSessionSimulator:
                         role = "lc_only" if local_idx < n_lc_static else "be_only"
                     else:
                         role = "shared"
+                    rep_gt = (
+                        rep_gpu_list[local_idx]
+                        if local_idx < len(rep_gpu_list)
+                        else (lspec.gpu_type or self.v2.hw.gpu_type)
+                    )
+                    rep_hbm_gb = (
+                        GPU_DEFAULT_HBM_GB.get(rep_gt, self.v2.hw.gpu_hbm_gb)
+                        if (self.v2.report.heterogeneous_gpu_pool or rep_gt != self.v2.hw.gpu_type)
+                        else self.v2.hw.gpu_hbm_gb
+                    )
+                    dyn_hbm_mb = pred.usable_kv_mb_for_hbm(rep_hbm_gb)
+                    pf_sp = self.v2.models.gpu_speed_factor(rep_gt, "llm_prefill")
+                    dc_sp = self.v2.models.gpu_speed_factor(rep_gt, "llm_decode")
                     kv_mgr = ReplicaKVManager(
                         replica_id=global_r_idx,
                         policy=lspec.kv_policy,
@@ -267,6 +340,9 @@ class WholeSessionSimulator:
                         max_num_seqs=int(lspec.max_num_seqs),
                         llm_node_id=lid,
                         llm_predictor=pred,
+                        gpu_type=rep_gt,
+                        prefill_speed_mult=pf_sp,
+                        decode_speed_mult=dc_sp,
                     )
                     self.replicas.append(rep_obj)
                     pool_reps.append(rep_obj)
@@ -347,15 +423,39 @@ class WholeSessionSimulator:
 
             dlrm_map = self.v2.dlrm_instances or {"dlrm_ranker": self.v2.dlrm}
             for did, dspec in dlrm_map.items():
+                d_gts = list(self.v2.report.instance_gpu_types.get(did) or [])
+                mix_dp = sum(int(v) for v in (getattr(dspec, "gpu_mix", None) or {}).values() if int(v) > 0)
+                eff_dp = max(1, mix_dp or int(dspec.dp_replicas))
+                eff_pl = self.v2.report.dlrm_effective_placements.get(did, dspec.emb_placement)
+                sp_key = "dlrm_hbm" if eff_pl == "gpu_hbm" else "dlrm_dram"
+                d_speeds = [self.v2.models.gpu_speed_factor(gt, sp_key) for gt in d_gts] if d_gts else None
                 self.tool_pools[did] = _ToolPoolState(
-                    did, dspec.dp_replicas, concurrency_per_replica=1, max_batch_size=max(1, int(dspec.max_batch_size)), node_kind="dlrm_ranker"
+                    did,
+                    eff_dp,
+                    concurrency_per_replica=1,
+                    max_batch_size=max(1, int(dspec.max_batch_size)),
+                    node_kind="dlrm_ranker",
+                    replica_gpu_types=d_gts or None,
+                    replica_speeds=d_speeds,
                 )
             self.dlrm_max_batch_size = max(1, int(self.v2.dlrm.max_batch_size))
 
             if self.v2.gr_instances:
                 for gid, gspec in self.v2.gr_instances.items():
-                    if gspec.enabled and gspec.num_replicas > 0:
-                        self.tool_pools[gid] = _ToolPoolState(gid, gspec.num_replicas, concurrency_per_replica=1, node_kind="gr_onerec")
+                    if gspec.enabled and (gspec.num_replicas > 0 or bool(getattr(gspec, "gpu_mix", None))):
+                        g_gts = list(self.v2.report.instance_gpu_types.get(gid) or [])
+                        mix_gr = sum(int(v) for v in (getattr(gspec, "gpu_mix", None) or {}).values() if int(v) > 0)
+                        eff_gr_r = max(1, mix_gr or int(gspec.num_replicas))
+                        g_speeds = [self.v2.models.gpu_speed_factor(gt, "gr_sid") for gt in g_gts] if g_gts else None
+                        self.tool_pools[gid] = _ToolPoolState(
+                            gid,
+                            eff_gr_r,
+                            concurrency_per_replica=1,
+                            max_batch_size=max(1, int(getattr(gspec, "max_batch_size", 1))),
+                            node_kind="gr_onerec",
+                            replica_gpu_types=g_gts or None,
+                            replica_speeds=g_speeds,
+                        )
             elif gr_cfg and gr_cfg.enabled:
                 self.tool_pools["gr_onerec"] = _ToolPoolState("gr_onerec", gr_cfg.num_replicas, concurrency_per_replica=1, node_kind="gr_onerec")
 
@@ -404,9 +504,93 @@ class WholeSessionSimulator:
             forced_fallback_on_miss=bool(fc.get("forced_fallback_on_miss", True)),
         )
 
-        # Inter-node NIC contention tracker (v2.0)
+        # Inter-node NIC contention tracker (v2.0) & precomputed static fast-lookup caches
         self._nic_busy_until_ms: float = 0.0
         self._nic_busy_time_ms: float = 0.0
+        self._v2_nic_gbps: float = 20.0
+        self._v2_nic_links: float = 1.0
+        self._same_node_cache: Dict[Tuple[Optional[str], str], bool] = {}
+        self._nic_hop_cache: Dict[Tuple[Optional[str], str, int], Tuple[bool, float, float]] = {}
+        self._node_kind_map: Dict[str, str] = {}
+        self._tool_fast_cfg: Dict[str, Dict[str, Any]] = {}
+        if self.v2 is not None:
+            from rec_sim.core.v2_resources import DLRMV2Spec
+
+            self._v2_nic_gbps = float(self.v2.hw.effective_inter_node_nic_gbps())
+            n_gpu = int(self.v2.report.cluster_footprint.get("num_gpu_nodes", 0))
+            n_cpu = int(self.v2.report.cluster_footprint.get("num_cpu_nodes", 1))
+            self._v2_nic_links = float(max(1, min(n_gpu, n_cpu) if n_gpu > 0 else n_cpu))
+            for tname in self.tool_pools:
+                nkind = self.v2.get_node_kind(tname)
+                self._node_kind_map[tname] = nkind
+                ic_ov = max(1.0, self.v2.report.instance_cpu_oversub.get(tname, self.v2.report.cpu_node_cpu_oversub_ratio))
+                gc_ov = max(1.0, self.v2.report.instance_cpu_oversub.get(tname, self.v2.report.gpu_node_cpu_oversub_ratio))
+                ipcie = max(1.0, self.v2.report.instance_pcie_factor.get(tname, self.v2.report.pcie_contention_factor))
+                tb, to_mode = self.v2.node_timeouts.get(tname, (None, "partial_degrade"))
+                cfg: Dict[str, Any] = {
+                    "kind": nkind,
+                    "inst_cpu_ov": ic_ov,
+                    "gpu_cpu_ov": gc_ov,
+                    "inst_pcie": ipcie,
+                    "t_budget_ms": tb,
+                    "on_timeout_mode": to_mode,
+                }
+                if nkind == "ann_search":
+                    aspec = self.v2.ann_instances.get(tname, self.v2.ann)
+                    cfg["spec"] = aspec
+                    cfg["eff_cores"] = max(1, int(round(aspec.cpu_cores_per_shard / ic_ov)))
+                elif nkind == "dlrm_ranker":
+                    dspec = self.v2.dlrm_instances.get(tname, self.v2.dlrm)
+                    cfg["spec"] = dspec
+                    cfg["eff_pl"] = self.v2.report.dlrm_effective_placements.get(tname, self.v2.report.dlrm_effective_placement)
+                    cfg["cpu_sf"] = self.v2.models.cpu_core_speed_factor(dspec.cpu_cores_per_replica / gc_ov)
+                elif nkind == "gr_onerec":
+                    gspec = self.v2.gr_instances.get(tname)
+                    cfg["spec"] = gspec
+                    cfg["bw"] = gspec.beam_width if gspec is not None else self._gr_beam_width
+                    cfg["cpu_penalty"] = 1.0 + 0.15 * max(0.0, gc_ov - 1.0)
+                    cfg["arch_mult_bs1"] = (
+                        self.v2.models.predict_gr_arch_multiplier(gspec, batch_requests=1)
+                        if gspec is not None
+                        else 1.0
+                    )
+                elif nkind == "feature_store":
+                    fspec = self.v2.fs_instances.get(tname, self.v2.fs)
+                    cfg["spec"] = fspec
+                    cfg["eff_cores"] = max(1, int(round(fspec.cpu_cores / ic_ov)))
+                elif nkind == "coarse_ranker":
+                    cspec = self.v2.coarse_instances.get(tname, self.v2.coarse)
+                    cfg["spec"] = cspec
+                    cfg["eff_cores"] = max(1, int(round(cspec.cpu_cores / ic_ov)))
+                elif nkind == "second_stage_reranker":
+                    rspec = self.v2.reranker_instances.get(tname, self.v2.reranker)
+                    rr_spec = DLRMV2Spec(
+                        dp_replicas=rspec.gpu_replicas,
+                        mp_shards=1,
+                        emb_dim=self.v2.dlrm.emb_dim,
+                        num_sparse_fields=self.v2.dlrm.num_sparse_fields,
+                        mlp_size=rspec.mlp_size,
+                        k_candidates=rspec.k_in,
+                        emb_placement="gpu_hbm",
+                    )
+                    parts = self.v2.models.predict_dlrm_v2_components_ms(
+                        spec=rr_spec,
+                        batch_requests=1,
+                        effective_placement="gpu_hbm",
+                        k_override=rspec.k_in,
+                    )
+                    rr_ms = parts["emb_lookup_ms"] + parts["mlp_compute_ms"]
+                    if rspec.device == "cpu":
+                        rr_ms *= 4.5 * ic_ov
+                    cfg["spec"] = rspec
+                    cfg["reranker_ms"] = rr_ms
+                elif tname in self.v2.custom_stages:
+                    cs = self.v2.custom_stages[tname]
+                    p50 = max(0.1, float(cs.p50_ms)) * ic_ov
+                    p99 = max(p50 * 1.05, float(cs.p99_ms) * ic_ov)
+                    cfg["log_p50"] = math.log(p50)
+                    cfg["sigma"] = max(0.03, min(0.75, math.log(p99 / p50) / 2.3263))
+                self._tool_fast_cfg[tname] = cfg
 
         # Event queue & tracking
         self._ev_q: List[Tuple[float, int, str, Any]] = []
@@ -449,7 +633,15 @@ class WholeSessionSimulator:
             cands = [r for r in pool if r.role == target_role] or pool
         else:
             cands = pool
-        return min(cands, key=lambda r: (r.total_load(), r.kv.hbm_utilization(), r.replica_id))
+        return min(
+            cands,
+            key=lambda r: (
+                r.total_load() / max(r.decode_speed_mult, 0.25),
+                r.kv.hbm_utilization(),
+                -r.decode_speed_mult,
+                r.replica_id,
+            ),
+        )
 
     def _slice_trajectory_for_early_exit(
         self,
@@ -510,75 +702,84 @@ class WholeSessionSimulator:
     def _start_replica_iteration(self, rep: _SmallLLMReplicaState, now_ms: float) -> None:
         # Cancel stale / doomed BE jobs under dual_mode_shared before wasting GPU tokens (waiting & mid-decode)
         if self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated"):
-            kept_be: Deque[SessionState] = deque()
-            # Minimum physical time remaining for a BE turn to complete before deadline (~10ms/tok decode floor)
-            while rep.be_waiting:
-                be_s = rep.be_waiting.popleft()
-                rem_toks = sum(be_s.turn_decode_tokens[be_s.cur_turn :]) if self.enable_staleness_expiry else 0
-                min_rem_ms = rem_toks * 10.0 if self.enable_staleness_expiry else 0.0
-                if now_ms + min_rem_ms > be_s.staleness_deadline_ms:
-                    be_s.cancelled = True
-                    rep.kv.release(be_s.session_id)
-                    self.feed_cache.cancel_be_refresh(be_s.user_id)
-                    self.be_cancelled_count += 1
-                    self.wasted_be_tokens += be_s.tokens_generated
-                else:
-                    kept_be.append(be_s)
-            rep.be_waiting = kept_be
+            if rep.be_waiting:
+                kept_be: Deque[SessionState] = deque()
+                # Minimum physical time remaining for a BE turn to complete before deadline (~10ms/tok decode floor)
+                while rep.be_waiting:
+                    be_s = rep.be_waiting.popleft()
+                    rem_toks = sum(be_s.turn_decode_tokens[be_s.cur_turn :]) if self.enable_staleness_expiry else 0
+                    min_rem_ms = rem_toks * 10.0 if self.enable_staleness_expiry else 0.0
+                    if now_ms + min_rem_ms > be_s.staleness_deadline_ms:
+                        be_s.cancelled = True
+                        rep.kv.release(be_s.session_id)
+                        self.feed_cache.cancel_be_refresh(be_s.user_id)
+                        self.be_cancelled_count += 1
+                        self.wasted_be_tokens += be_s.tokens_generated
+                    else:
+                        kept_be.append(be_s)
+                rep.be_waiting = kept_be
             if self.enable_staleness_expiry and rep.active_decode:
-                kept_active: List[SessionState] = []
+                has_expired_be = False
                 for s in rep.active_decode:
                     if s.priority == "be" and now_ms > s.staleness_deadline_ms:
-                        s.cancelled = True
-                        rep.kv.release(s.session_id)
-                        self.feed_cache.cancel_be_refresh(s.user_id)
-                        self.be_cancelled_count += 1
-                        self.wasted_be_tokens += s.tokens_generated
-                    else:
-                        kept_active.append(s)
-                rep.active_decode = kept_active
+                        has_expired_be = True
+                        break
+                if has_expired_be:
+                    kept_active: List[SessionState] = []
+                    for s in rep.active_decode:
+                        if s.priority == "be" and now_ms > s.staleness_deadline_ms:
+                            s.cancelled = True
+                            rep.kv.release(s.session_id)
+                            self.feed_cache.cancel_be_refresh(s.user_id)
+                            self.be_cancelled_count += 1
+                            self.wasted_be_tokens += s.tokens_generated
+                        else:
+                            kept_active.append(s)
+                    rep.active_decode = kept_active
 
         # Admit waiting prefill turns up to replica concurrency cap
         admitted_prefills: List[SessionState] = []
-        avail_slots = max(0, rep.max_num_seqs - len(rep.active_decode))
-        # Batch limit per prefill step (chunked prefill / max_num_batched_tokens budget)
-        max_pf_batch = min(avail_slots, 8)
-        token_budget = max(self.topology.small_llm_pool.chunked_prefill_size * 4, 2048)
-        used_pf_tokens = 0
+        if rep.lc_waiting or rep.be_waiting:
+            avail_slots = rep.max_num_seqs - len(rep.active_decode)
+            if avail_slots > 0:
+                # Batch limit per prefill step (chunked prefill / max_num_batched_tokens budget)
+                max_pf_batch = avail_slots if avail_slots < 8 else 8
+                token_budget = max(self.topology.small_llm_pool.chunked_prefill_size * 4, 2048)
+                used_pf_tokens = 0
+                is_naive = self.topology.cluster_mode == "naive_colocate"
+                is_lifo_be = self.enable_staleness_expiry and self.topology.cluster_mode in (
+                    "dual_mode_shared",
+                    "dual_mode_coordinated",
+                )
 
-        def _pop_next_waiting() -> Optional[SessionState]:
-            if self.topology.cluster_mode == "naive_colocate":
-                # FCFS across LC and BE
-                if rep.lc_waiting and rep.be_waiting:
-                    if rep.lc_waiting[0].last_llm_enqueue_ms <= rep.be_waiting[0].last_llm_enqueue_ms:
-                        return rep.lc_waiting.popleft()
-                    return rep.be_waiting.popleft()
-                return rep.lc_waiting.popleft() if rep.lc_waiting else (rep.be_waiting.popleft() if rep.be_waiting else None)
-            # Priority scheduling: LC always precedes BE (sota_prio, dual_mode_shared, static_split)
-            if rep.lc_waiting:
-                return rep.lc_waiting.popleft()
-            if rep.be_waiting:
-                # Under staleness-aware dual_mode_shared, serve freshest BE refresh first (LIFO)
-                # so fresh users get cache refills before churn while aging jobs expire cheaply at 0 tokens!
-                if self.enable_staleness_expiry and self.topology.cluster_mode in ("dual_mode_shared", "dual_mode_coordinated"):
-                    return rep.be_waiting.pop()
-                return rep.be_waiting.popleft()
-            return None
-
-        while len(admitted_prefills) < max_pf_batch:
-            nxt = _pop_next_waiting()
-            if nxt is None:
-                break
-            p_len = nxt.turn_prompt_tokens[nxt.cur_turn]
-            if admitted_prefills and used_pf_tokens + p_len > token_budget:
-                # Put back at front of its queue
-                if nxt.priority == "lc":
-                    rep.lc_waiting.appendleft(nxt)
-                else:
-                    rep.be_waiting.appendleft(nxt)
-                break
-            used_pf_tokens += p_len
-            admitted_prefills.append(nxt)
+                while len(admitted_prefills) < max_pf_batch:
+                    if is_naive:
+                        if rep.lc_waiting and rep.be_waiting:
+                            if rep.lc_waiting[0].last_llm_enqueue_ms <= rep.be_waiting[0].last_llm_enqueue_ms:
+                                nxt = rep.lc_waiting.popleft()
+                            else:
+                                nxt = rep.be_waiting.popleft()
+                        elif rep.lc_waiting:
+                            nxt = rep.lc_waiting.popleft()
+                        elif rep.be_waiting:
+                            nxt = rep.be_waiting.popleft()
+                        else:
+                            break
+                    elif rep.lc_waiting:
+                        nxt = rep.lc_waiting.popleft()
+                    elif rep.be_waiting:
+                        nxt = rep.be_waiting.pop() if is_lifo_be else rep.be_waiting.popleft()
+                    else:
+                        break
+                    p_len = nxt.turn_prompt_tokens[nxt.cur_turn]
+                    if admitted_prefills and used_pf_tokens + p_len > token_budget:
+                        if nxt.priority == "lc":
+                            rep.lc_waiting.appendleft(nxt)
+                        else:
+                            rep.be_waiting.appendleft(nxt)
+                        break
+                    used_pf_tokens += p_len
+                    admitted_prefills.append(nxt)
 
         if not admitted_prefills and not rep.active_decode:
             rep.busy = False
@@ -589,58 +790,100 @@ class WholeSessionSimulator:
         # Account for KV allocation / recompute / DRAM reload on admitted prefills
         extra_kv_ms = 0.0
         pf_token_counts: List[int] = []
-        for s in admitted_prefills:
-            wait_ms = max(0.0, now_ms - s.last_llm_enqueue_ms)
-            s.llm_queue_ms += wait_ms
-            p_len = s.turn_prompt_tokens[s.cur_turn]
-            recomp_ms, reload_ms = rep.kv.allocate_or_grow(
-                session_id=s.session_id,
-                priority=s.priority,
-                new_total_tokens=p_len,
-                now_ms=now_ms,
-            )
-            if self.v2 is not None and reload_ms > 0.0:
-                pcie_f = self.v2.report.instance_pcie_factor.get(rep.llm_node_id, self.v2.report.pcie_contention_factor)
-                reload_ms *= pcie_f
-            s.kv_recompute_ms += recomp_ms
-            s.kv_offload_reload_ms += reload_ms
-            extra_kv_ms += recomp_ms + reload_ms
-            s.cur_context_tokens = p_len
-            s.cur_decode_remaining = max(1, s.turn_decode_tokens[s.cur_turn])
-            # Prefill in vLLM computes incremental delta when prefix caching is active
-            # (any KV eviction recompute or DRAM PCIe H2D reload of `prev_len` is already accounted for in `extra_kv_ms`);
-            # when prefix caching is disabled (e.g., V100S sm_70), computes full turn prompt tokens.
-            if self.enable_prefix_caching and s.cur_turn > 0:
-                prev_len = s.turn_prompt_tokens[s.cur_turn - 1]
-                eff_pf = max(32, p_len - prev_len)
-            elif self.enable_prefix_caching and s.cur_turn == 0 and self.shared_system_prefix_tokens > 0:
-                eff_pf = max(64, p_len - self.shared_system_prefix_tokens)
-            else:
-                eff_pf = p_len
-            pf_token_counts.append(eff_pf)
+        if admitted_prefills:
+            for s in admitted_prefills:
+                wait_ms = now_ms - s.last_llm_enqueue_ms
+                if wait_ms > 0.0:
+                    s.llm_queue_ms += wait_ms
+                p_len = s.turn_prompt_tokens[s.cur_turn]
+                recomp_ms, reload_ms = rep.kv.allocate_or_grow(
+                    session_id=s.session_id,
+                    priority=s.priority,
+                    new_total_tokens=p_len,
+                    now_ms=now_ms,
+                )
+                if self.v2 is not None and reload_ms > 0.0:
+                    pcie_f = self.v2.report.instance_pcie_factor.get(rep.llm_node_id, self.v2.report.pcie_contention_factor)
+                    reload_ms *= pcie_f
+                s.kv_recompute_ms += recomp_ms
+                s.kv_offload_reload_ms += reload_ms
+                extra_kv_ms += recomp_ms + reload_ms
+                s.cur_context_tokens = p_len
+                rem_d = s.turn_decode_tokens[s.cur_turn]
+                s.cur_decode_remaining = rem_d if rem_d > 1 else 1
+                if self.enable_prefix_caching and s.cur_turn > 0:
+                    prev_len = s.turn_prompt_tokens[s.cur_turn - 1]
+                    eff_pf = p_len - prev_len
+                    if eff_pf < 32:
+                        eff_pf = 32
+                elif self.enable_prefix_caching and s.cur_turn == 0 and self.shared_system_prefix_tokens > 0:
+                    eff_pf = p_len - self.shared_system_prefix_tokens
+                    if eff_pf < 64:
+                        eff_pf = 64
+                else:
+                    eff_pf = p_len
+                pf_token_counts.append(eff_pf)
 
-        dc_contexts = [s.cur_context_tokens for s in rep.active_decode]
-
-        # Compute iteration duration (in continuous batching, pure decode advances multiple steps
-        # cleanly until the next arrival or completion if no prefills are waiting? No, stepping
-        # 1 token per event or adaptive multi-step chunk keeps DES exact & fast!).
-        # For exactness + fast CPU runtime, when NO prefills are in this iteration, advance
-        # `step_chunk = min(min_remaining, 8)` decode tokens in one DES event (re-checking waiting queues!).
         llm_pred = rep.llm_predictor if rep.llm_predictor is not None else self.cal.llm
         if admitted_prefills:
+            dc_contexts = [s.cur_context_tokens for s in rep.active_decode]
             if self.enable_chunked_prefill:
-                # Mixed chunked-prefill + decode step (Ampere+ sm_80+)
                 step_chunk = 1
-                step_ms = llm_pred.predict_iteration_ms(pf_token_counts, dc_contexts) + extra_kv_ms
+                pf_part = llm_pred.predict_iteration_ms(pf_token_counts, []) / rep.prefill_speed_mult
+                dc_part = (0.85 * llm_pred.predict_iteration_ms([], dc_contexts) / rep.decode_speed_mult) if dc_contexts else 0.0
+                step_ms = pf_part + dc_part + extra_kv_ms
             else:
-                # Pure-prefill step (vLLM V0 non-chunked mode on Volta sm_70):
-                # active_decode sequences pause for `pf_ms` without advancing a token.
                 step_chunk = 0
-                step_ms = llm_pred.predict_iteration_ms(pf_token_counts, []) + extra_kv_ms
+                step_ms = (llm_pred.predict_iteration_ms(pf_token_counts, []) / rep.prefill_speed_mult) + extra_kv_ms
         else:
-            # Exact 1-token continuous-batching decode step (matches live vLLM num_scheduler_steps=1)
+            # Pure decode step: exact 1-token duration, with zero-causality-violation affine multi-token jump
+            # whenever the global DES event heap has NO event before `now_ms + jump_ms`!
+            active_dc = rep.active_decode
+            bs_dc = len(active_dc)
+            sum_ctx = 0
+            min_rem = 1000000
+            min_be_dl = 1e18
+            for s in active_dc:
+                sum_ctx += s.cur_context_tokens
+                if s.cur_decode_remaining < min_rem:
+                    min_rem = s.cur_decode_remaining
+                if self.enable_staleness_expiry and s.priority == "be" and s.staleness_deadline_ms < min_be_dl:
+                    min_be_dl = s.staleness_deadline_ms
+            avg_ctx = sum_ctx / bs_dc
+            one_step_raw = llm_pred.predict_decode_step_ms(bs_dc, avg_ctx)
+            if one_step_raw < 0.5:
+                one_step_raw = 0.5
+            one_step_ms = one_step_raw / rep.decode_speed_mult
+
             step_chunk = 1
-            step_ms = llm_pred.predict_iteration_ms([], dc_contexts)
+            step_ms = one_step_ms
+            if (
+                min_rem > 1
+                and llm_pred.decode_step_reg._lin_coef_tuple is not None
+                and self._ev_q
+            ):
+                safe_until = self._ev_q[0][0]
+                if min_be_dl < safe_until:
+                    safe_until = min_be_dl
+                gap_ms = safe_until - now_ms
+                if gap_ms >= one_step_ms * 2.0:
+                    k = int(gap_ms / one_step_ms)
+                    if k > min_rem:
+                        k = min_rem
+                    if k > 32:
+                        k = 32
+                    # Because decode_step_reg is affine in avg_ctx, sum_{j=0}^{k-1} f(avg_ctx + j)
+                    # equals k * f(avg_ctx + 0.5*(k - 1)) to machine precision (1e-12 ms)!
+                    while k > 1:
+                        mid_step = llm_pred.predict_decode_step_ms(bs_dc, avg_ctx + 0.5 * (k - 1))
+                        if mid_step < 0.5:
+                            mid_step = 0.5
+                        cand_ms = (mid_step / rep.decode_speed_mult) * k
+                        if cand_ms <= gap_ms:
+                            step_chunk = k
+                            step_ms = cand_ms
+                            break
+                        k -= 1
 
         rep.busy_time_ms += step_ms
         self._schedule(
@@ -659,42 +902,60 @@ class WholeSessionSimulator:
         rep = self.replicas[replica_id]
         now_ms = self.now_ms
 
-        # 1) Admitted prefills produced their 1st token -> move to active_decode (or finish turn if 1 token)
         finished_turn: List[SessionState] = []
-        for s in admitted_prefills:
-            s.llm_prefill_ms += step_ms
-            if s.first_token_ms is None:
-                s.first_token_ms = now_ms
-            s.tokens_generated += 1
-            if s.priority == "be":
-                self.total_be_tokens += 1
-            s.cur_decode_remaining -= 1
-            s.cur_context_tokens += 1
-            if s.cur_decode_remaining <= 0:
-                finished_turn.append(s)
-            else:
-                rep.active_decode.append(s)
-
-        # 2) Existing active decode requests advanced by `step_chunk` tokens (or paused if pure-prefill step)
-        still_decoding: List[SessionState] = []
-        admitted_ids = {id(s) for s in admitted_prefills}
-        for s in rep.active_decode:
-            if id(s) in admitted_ids:
-                still_decoding.append(s)
-                continue
-            s.llm_decode_ms += step_ms
-            if step_chunk > 0:
-                adv = min(step_chunk, s.cur_decode_remaining)
-                s.tokens_generated += adv
+        if not admitted_prefills:
+            # Fast path for pure-decode steps (~93% of all LLM iterations): zero set/list alloc when none finish
+            any_done = False
+            for s in rep.active_decode:
+                s.llm_decode_ms += step_ms
+                if step_chunk > 0:
+                    adv = step_chunk if step_chunk < s.cur_decode_remaining else s.cur_decode_remaining
+                    s.tokens_generated += adv
+                    if s.priority == "be":
+                        self.total_be_tokens += adv
+                    s.cur_decode_remaining -= adv
+                    s.cur_context_tokens += adv
+                if s.cur_decode_remaining <= 0:
+                    any_done = True
+                    finished_turn.append(s)
+            if any_done:
+                rep.active_decode = [s for s in rep.active_decode if s.cur_decode_remaining > 0]
+        else:
+            # 1) Admitted prefills produced their 1st token -> move to active_decode (or finish turn if 1 token)
+            admitted_ids = {id(s) for s in admitted_prefills}
+            for s in admitted_prefills:
+                s.llm_prefill_ms += step_ms
+                if s.first_token_ms is None:
+                    s.first_token_ms = now_ms
+                s.tokens_generated += 1
                 if s.priority == "be":
-                    self.total_be_tokens += adv
-                s.cur_decode_remaining -= adv
-                s.cur_context_tokens += adv
-            if s.cur_decode_remaining <= 0:
-                finished_turn.append(s)
-            else:
-                still_decoding.append(s)
-        rep.active_decode = still_decoding
+                    self.total_be_tokens += 1
+                s.cur_decode_remaining -= 1
+                s.cur_context_tokens += 1
+                if s.cur_decode_remaining <= 0:
+                    finished_turn.append(s)
+                else:
+                    rep.active_decode.append(s)
+
+            # 2) Existing active decode requests advanced by `step_chunk` tokens (or paused if pure-prefill step)
+            still_decoding: List[SessionState] = []
+            for s in rep.active_decode:
+                if id(s) in admitted_ids:
+                    still_decoding.append(s)
+                    continue
+                s.llm_decode_ms += step_ms
+                if step_chunk > 0:
+                    adv = step_chunk if step_chunk < s.cur_decode_remaining else s.cur_decode_remaining
+                    s.tokens_generated += adv
+                    if s.priority == "be":
+                        self.total_be_tokens += adv
+                    s.cur_decode_remaining -= adv
+                    s.cur_context_tokens += adv
+                if s.cur_decode_remaining <= 0:
+                    finished_turn.append(s)
+                else:
+                    still_decoding.append(s)
+            rep.active_decode = still_decoding
 
         # 3) Dispatch finished turns -> either next tool call or session completion
         for s in finished_turn:
@@ -849,7 +1110,45 @@ class WholeSessionSimulator:
         prev_node_id: str,
         now_ms: float,
     ) -> None:
-        stage_nodes = [t for t in stages[stage_idx] if t in self.tool_pools]
+        raw_stage_nodes = [t for t in stages[stage_idx] if t in self.tool_pools]
+        # Universal per-node traffic routing:
+        #   - `exclusive_split` siblings form a mutually-exclusive weighted router (e.g., 10% GR / 40% DLRM-A / 50% DLRM-B)
+        #   - `parallel_fanout` siblings execute in parallel independently with probability `traffic_fraction`
+        stage_nodes: List[str] = []
+        split_nodes: List[Tuple[str, float]] = []
+        node_routing = self.v2.node_routing if self.v2 is not None else {}
+
+        for t in raw_stage_nodes:
+            r_info = node_routing.get(t)
+            if r_info is not None:
+                tf, bmode = r_info
+            elif self.v2 is not None and self._node_kind_map.get(t) == "gr_onerec":
+                gspec = self.v2.gr_instances.get(t)
+                tf = float(getattr(gspec, "traffic_fraction", 1.0)) if gspec is not None else 1.0
+                bmode = str(getattr(gspec, "branch_mode", "parallel_fanout")) if gspec is not None else "parallel_fanout"
+            else:
+                tf, bmode = 1.0, "parallel_fanout"
+
+            if bmode == "exclusive_split":
+                if tf > 0.0:
+                    split_nodes.append((t, tf))
+            else:
+                if tf >= 0.999 or float(self.rng.random()) <= tf:
+                    stage_nodes.append(t)
+
+        if split_nodes:
+            tot_w = sum(w for _, w in split_nodes)
+            if tot_w > 0.0:
+                u = float(self.rng.random()) * tot_w
+                acc = 0.0
+                chosen = split_nodes[-1][0]
+                for tn, w in split_nodes:
+                    acc += w
+                    if u <= acc:
+                        chosen = tn
+                        break
+                stage_nodes.append(chosen)
+
         if not stage_nodes:
             if stage_idx + 1 < len(stages):
                 self._dispatch_v2_dag_stage(sess, stages, stage_idx + 1, prev_node_id, now_ms)
@@ -874,6 +1173,43 @@ class WholeSessionSimulator:
             return
         self._resume_session_after_tool(sess, now_ms)
 
+    def _bill_v2_nic_hop_fast(
+        self,
+        prev_node_id: Optional[str],
+        cur_node_id: str,
+        k_eff: int,
+        now_ms: float,
+    ) -> Tuple[float, bool]:
+        """Single-lookup NIC hop billing cached by `(prev_node_id, cur_node_id, k_eff)`."""
+        ckey = (prev_node_id, cur_node_id, k_eff)
+        entry = self._nic_hop_cache.get(ckey)
+        if entry is None:
+            v2 = self.v2
+            assert v2 is not None
+            same_node = self._same_node_cache.get((prev_node_id, cur_node_id))
+            if same_node is None:
+                same_node = v2.same_physical_node(prev_node_id, cur_node_id)
+                self._same_node_cache[(prev_node_id, cur_node_id)] = same_node
+            payload_kb = self._estimate_v2_tool_payload_kb(cur_node_id, k_eff)
+            xfer_ms = v2.models.predict_nic_transfer_ms(
+                payload_kb=payload_kb,
+                concurrency=1,
+                nic_gbps=self._v2_nic_gbps,
+                same_node=same_node,
+            )
+            wire_service = 0.0 if same_node else (xfer_ms / self._v2_nic_links)
+            entry = (same_node, xfer_ms, wire_service)
+            if len(self._nic_hop_cache) < 4096:
+                self._nic_hop_cache[ckey] = entry
+        same_node, xfer_ms, wire_service = entry
+        if same_node:
+            return xfer_ms, True
+        start = now_ms if now_ms >= self._nic_busy_until_ms else self._nic_busy_until_ms
+        wait = start - now_ms
+        self._nic_busy_until_ms = start + wire_service
+        self._nic_busy_time_ms += wire_service
+        return wait + xfer_ms, False
+
     def _bill_v2_nic_hop_ms(
         self,
         prev_node_id: Optional[str],
@@ -882,24 +1218,25 @@ class WholeSessionSimulator:
         now_ms: float,
     ) -> Tuple[float, bool]:
         """Model exact physical node-to-node communication: intra-node loopback/PCIe vs cross-node NIC."""
-        assert self.v2 is not None
-        same_node = self.v2.same_physical_node(prev_node_id, cur_node_id)
-        nic_gbps = self.v2.hw.effective_inter_node_nic_gbps()
-        xfer_ms = self.v2.models.predict_nic_transfer_ms(
+        v2 = self.v2
+        assert v2 is not None
+        skey = (prev_node_id, cur_node_id)
+        same_node = self._same_node_cache.get(skey)
+        if same_node is None:
+            same_node = v2.same_physical_node(prev_node_id, cur_node_id)
+            self._same_node_cache[skey] = same_node
+        xfer_ms = v2.models.predict_nic_transfer_ms(
             payload_kb=payload_kb,
             concurrency=1,
-            nic_gbps=nic_gbps,
+            nic_gbps=self._v2_nic_gbps,
             same_node=same_node,
         )
         if same_node:
             return xfer_ms, True
         # Explicit shared inter-node NIC serialization queue across active physical nodes
-        n_gpu = int(self.v2.report.cluster_footprint.get("num_gpu_nodes", 0))
-        n_cpu = int(self.v2.report.cluster_footprint.get("num_cpu_nodes", 1))
-        n_links = max(1, min(n_gpu, n_cpu) if n_gpu > 0 else n_cpu)
-        wire_service = xfer_ms / float(n_links)
-        start = max(now_ms, self._nic_busy_until_ms)
-        wait = max(0.0, start - now_ms)
+        wire_service = xfer_ms / self._v2_nic_links
+        start = now_ms if now_ms >= self._nic_busy_until_ms else self._nic_busy_until_ms
+        wait = start - now_ms
         self._nic_busy_until_ms = start + wire_service
         self._nic_busy_time_ms += wire_service
         return wait + xfer_ms, False
@@ -933,6 +1270,15 @@ class WholeSessionSimulator:
         payload: Any,
     ) -> None:
         pool = self.tool_pools[tool_name]
+        # Fast path: when queue is empty and a slot is free in v2/v3 mode with no BE staleness drop needed,
+        # start directly without pushing & immediately popping from pool.queue heap!
+        if self.v2 is not None and not pool.queue and pool.in_flight < pool.capacity and not (
+            self.replicas and priority == "be" and self.enable_staleness_expiry
+        ):
+            pool.in_flight += 1
+            pool.total_calls += 1
+            self._start_v2_tool_service(pool, payload, enqueue_ms, enqueue_ms)
+            return
         if self.topology.cluster_mode == "naive_colocate":
             # Strictly FCFS across LC, Feed Fallback, and BE (matches unprioritized gRPC servers)
             prio_rank = 0
@@ -1033,6 +1379,17 @@ class WholeSessionSimulator:
                 (pool.tool_name, [payload], [enq_ms], now_ms, service_ms),
             )
 
+    @staticmethod
+    def _extract_k_fast(pl: Any, default_k: int) -> int:
+        k_kind, k_obj = pl
+        if k_kind == "v2_dag_stage" and isinstance(k_obj, dict):
+            s = k_obj.get("sess")
+            if isinstance(s, SessionState):
+                return s.effective_k
+        if k_kind == "feed_dag_stage" and isinstance(k_obj, dict):
+            return int(k_obj.get("effective_k", default_k))
+        return default_k
+
     def _start_v2_tool_service(
         self,
         pool: _ToolPoolState,
@@ -1040,44 +1397,40 @@ class WholeSessionSimulator:
         enq_ms: float,
         now_ms: float,
     ) -> None:
-        assert self.v2 is not None
+        v2 = self.v2
+        assert v2 is not None
         tname = pool.tool_name
-        node_kind = self.v2.get_node_kind(tname)
-        inst_cpu_ov = max(1.0, self.v2.report.instance_cpu_oversub.get(tname, self.v2.report.cpu_node_cpu_oversub_ratio))
-        gpu_cpu_ov = max(1.0, self.v2.report.instance_cpu_oversub.get(tname, self.v2.report.gpu_node_cpu_oversub_ratio))
-        inst_pcie = max(1.0, self.v2.report.instance_pcie_factor.get(tname, self.v2.report.pcie_contention_factor))
-        nic_gbps = self.v2.hw.effective_inter_node_nic_gbps()
-        t_budget_ms, on_timeout_mode = self.v2.node_timeouts.get(tname, (None, "partial_degrade"))
-
-        def _extract_k(pl: Any, default_k: int) -> int:
-            k_kind, k_obj = pl
-            if k_kind == "v2_dag_stage" and isinstance(k_obj, dict):
-                s = k_obj.get("sess")
-                if isinstance(s, SessionState):
-                    return s.effective_k
-            if k_kind == "feed_dag_stage" and isinstance(k_obj, dict):
-                return int(k_obj.get("effective_k", default_k))
-            return default_k
+        cfg = self._tool_fast_cfg.get(tname)
+        if cfg is not None:
+            node_kind = cfg["kind"]
+            inst_pcie = cfg["inst_pcie"]
+            t_budget_ms = cfg["t_budget_ms"]
+            on_timeout_mode = cfg["on_timeout_mode"]
+        else:
+            node_kind = v2.get_node_kind(tname)
+            inst_pcie = max(1.0, v2.report.instance_pcie_factor.get(tname, v2.report.pcie_contention_factor))
+            t_budget_ms, on_timeout_mode = v2.node_timeouts.get(tname, (None, "partial_degrade"))
+        nic_gbps = self._v2_nic_gbps
 
         batch_items = [payload]
         enq_times = [enq_ms]
-        meta_extras: Dict[str, Any] = {
-            "alltoall_ms": 0.0,
-            "scatter_tail_ms": 0.0,
-            "emb_dram_ms": 0.0,
-            "extra_nic_ms": 0.0,
-            "ann_timed_out_degraded": False,
-            "ann_timed_out_failed": False,
-            "ann_saved_ms": 0.0,
-            "already_delivered_indices": set(),
-        }
+        slot_idx, slot_gt, slot_speed = pool.acquire_fastest_slot()
+        alltoall_ms = 0.0
+        scatter_tail_ms = 0.0
+        emb_dram_ms = 0.0
+        extra_nic_ms = 0.0
+        ann_to_deg = False
+        ann_to_fail = False
+        ann_saved_ms = 0.0
+        already_delivered: Optional[set] = None
+        in_fl = pool.in_flight if pool.in_flight < 32 else 32
 
         if node_kind == "ann_search":
-            aspec = self.v2.ann_instances.get(tname, self.v2.ann)
-            eff_cores = max(1, int(round(aspec.cpu_cores_per_shard / inst_cpu_ov)))
-            base_ms, tail_ms, merge_ms, to_deg, to_fail, saved_ms = self.v2.models.sample_ann_scatter_gather_with_timeout(
+            aspec = cfg["spec"] if cfg is not None else v2.ann_instances.get(tname, v2.ann)
+            eff_cores = cfg["eff_cores"] if cfg is not None else max(1, int(round(aspec.cpu_cores_per_shard)))
+            base_ms, tail_ms, merge_ms, to_deg, to_fail, saved_ms = v2.models.sample_ann_scatter_gather_with_timeout(
                 index_shards=aspec.index_shards,
-                concurrency=min(pool.in_flight, 32),
+                concurrency=in_fl,
                 cpu_cores_per_shard=eff_cores,
                 catalog_million=aspec.catalog_million,
                 rng=self.rng,
@@ -1085,10 +1438,10 @@ class WholeSessionSimulator:
                 on_timeout=on_timeout_mode,
             )
             service_ms = base_ms + tail_ms + merge_ms
-            meta_extras["scatter_tail_ms"] = tail_ms + merge_ms
-            meta_extras["ann_timed_out_degraded"] = to_deg
-            meta_extras["ann_timed_out_failed"] = to_fail
-            meta_extras["ann_saved_ms"] = saved_ms
+            scatter_tail_ms = tail_ms + merge_ms
+            ann_to_deg = to_deg
+            ann_to_fail = to_fail
+            ann_saved_ms = saved_ms
             if to_deg:
                 pool.timeout_count += 1
                 pool.timeout_saved_ms += saved_ms
@@ -1096,15 +1449,15 @@ class WholeSessionSimulator:
                 pool.timeout_fail_count += 1
                 pool.timeout_saved_ms += saved_ms
         elif node_kind == "dlrm_ranker":
-            dspec = self.v2.dlrm_instances.get(tname, self.v2.dlrm)
-            eff_pl = self.v2.report.dlrm_effective_placements.get(tname, self.v2.report.dlrm_effective_placement)
+            dspec = cfg["spec"] if cfg is not None else v2.dlrm_instances.get(tname, v2.dlrm)
+            eff_pl = cfg["eff_pl"] if cfg is not None else v2.report.dlrm_effective_placements.get(tname, v2.report.dlrm_effective_placement)
             while pool.queue and len(batch_items) < pool.max_batch_size:
                 _, e2, _, p2 = heapq.heappop(pool.queue)
                 batch_items.append(p2)
                 enq_times.append(e2)
-            k_eff = _extract_k(payload, dspec.k_candidates)
-            cpu_sf = self.v2.models.cpu_core_speed_factor(dspec.cpu_cores_per_replica / gpu_cpu_ov)
-            parts = self.v2.models.predict_dlrm_v2_components_ms(
+            k_eff = self._extract_k_fast(payload, dspec.k_candidates)
+            cpu_sf = cfg["cpu_sf"] if cfg is not None else v2.models.cpu_core_speed_factor(dspec.cpu_cores_per_replica)
+            parts = v2.models.predict_dlrm_v2_components_ms(
                 spec=dspec,
                 batch_requests=len(batch_items),
                 effective_placement=eff_pl,
@@ -1121,121 +1474,126 @@ class WholeSessionSimulator:
                     * dspec.num_sparse_fields
                     * dspec.emb_dim
                     * 2.0
-                ) / (1024.0 * 1024.0 * float(dspec.mp_shards))
-                a2a_ms = self.v2.models.predict_alltoall_ms(
+                ) / (1048576.0 * float(dspec.mp_shards))
+                a2a_ms = v2.models.predict_alltoall_ms(
                     mp_shards=dspec.mp_shards,
                     payload_mb_per_rank=payload_mb,
-                    intra_node_interconnect=self.v2.hw.intra_node_interconnect,
-                    gpus_per_node=self.v2.hw.gpus_per_node,
+                    intra_node_interconnect=v2.hw.intra_node_interconnect,
+                    gpus_per_node=v2.hw.gpus_per_node,
                     nic_gbps=nic_gbps,
                 )
             service_ms = (
-                parts["emb_lookup_ms"]
-                + parts["h2d_transfer_ms"]
+                (parts["emb_lookup_ms"] + parts["h2d_transfer_ms"] + parts["mlp_compute_ms"]) / slot_speed
                 + parts["nic_transfer_ms"]
-                + parts["mlp_compute_ms"]
                 + a2a_ms
             )
-            meta_extras["alltoall_ms"] = a2a_ms
-            meta_extras["emb_dram_ms"] = (
-                parts["emb_lookup_ms"] + parts["h2d_transfer_ms"]
-                if eff_pl in ("host_dram", "remote_ps")
-                else 0.0
-            )
-            meta_extras["extra_nic_ms"] = parts["nic_transfer_ms"]
+            alltoall_ms = a2a_ms
+            if eff_pl in ("host_dram", "remote_ps"):
+                emb_dram_ms = (parts["emb_lookup_ms"] + parts["h2d_transfer_ms"]) / slot_speed
+            extra_nic_ms = parts["nic_transfer_ms"]
         elif node_kind == "gr_onerec":
-            gspec = self.v2.gr_instances.get(tname)
-            bw = gspec.beam_width if gspec is not None else self._gr_beam_width
+            bw = cfg["bw"] if cfg is not None else self._gr_beam_width
+            cpu_pen = cfg["cpu_penalty"] if cfg is not None else 1.0
+            gspec = cfg["spec"] if cfg is not None else v2.gr_instances.get(tname)
+            if pool.max_batch_size > 1:
+                while pool.queue and len(batch_items) < pool.max_batch_size:
+                    _, e2, _, p2 = heapq.heappop(pool.queue)
+                    batch_items.append(p2)
+                    enq_times.append(e2)
             base_gr = self.cal.tools.sample_gr_service_ms(self.rng, beam_width=bw)
-            service_ms = base_gr * (1.0 + 0.15 * max(0.0, gpu_cpu_ov - 1.0))
+            if len(batch_items) == 1 and cfg is not None:
+                arch_m = cfg["arch_mult_bs1"]
+            elif gspec is not None:
+                arch_m = v2.models.predict_gr_arch_multiplier(gspec, batch_requests=len(batch_items))
+            else:
+                arch_m = 1.0
+            service_ms = (base_gr * arch_m / slot_speed) * cpu_pen
         elif node_kind == "feature_store":
-            fspec = self.v2.fs_instances.get(tname, self.v2.fs)
-            eff_cores = max(1, int(round(fspec.cpu_cores / inst_cpu_ov)))
-            k_eff = _extract_k(payload, fspec.k_candidates)
-            service_ms = self.v2.models.sample_feature_store_ms(
+            fspec = cfg["spec"] if cfg is not None else v2.fs_instances.get(tname, v2.fs)
+            eff_cores = cfg["eff_cores"] if cfg is not None else max(1, int(round(fspec.cpu_cores)))
+            k_eff = self._extract_k_fast(payload, fspec.k_candidates)
+            service_ms = v2.models.sample_feature_store_ms(
                 k_candidates=k_eff,
                 bytes_per_item=fspec.bytes_per_item,
-                concurrency=min(pool.in_flight, 32),
+                concurrency=in_fl,
                 cpu_cores=eff_cores,
                 rng=self.rng,
             )
         elif node_kind == "coarse_ranker":
-            cspec = self.v2.coarse_instances.get(tname, self.v2.coarse)
-            eff_cores = max(1, int(round(cspec.cpu_cores / inst_cpu_ov)))
-            service_ms = self.v2.models.sample_coarse_ranker_ms(
+            cspec = cfg["spec"] if cfg is not None else v2.coarse_instances.get(tname, v2.coarse)
+            eff_cores = cfg["eff_cores"] if cfg is not None else max(1, int(round(cspec.cpu_cores)))
+            service_ms = v2.models.sample_coarse_ranker_ms(
                 device=cspec.device,
                 k_in=cspec.k_in,
                 emb_dim=cspec.emb_dim,
-                concurrency=min(pool.in_flight, 32),
+                concurrency=in_fl,
                 cpu_cores=eff_cores,
                 rng=self.rng,
             )
         elif node_kind == "second_stage_reranker":
-            from rec_sim.core.v2_resources import DLRMV2Spec
-
-            rspec = self.v2.reranker_instances.get(tname, self.v2.reranker)
-            rr_spec = DLRMV2Spec(
-                dp_replicas=rspec.gpu_replicas,
-                mp_shards=1,
-                emb_dim=self.v2.dlrm.emb_dim,
-                num_sparse_fields=self.v2.dlrm.num_sparse_fields,
-                mlp_size=rspec.mlp_size,
-                k_candidates=rspec.k_in,
-                emb_placement="gpu_hbm",
-            )
-            parts = self.v2.models.predict_dlrm_v2_components_ms(
-                spec=rr_spec,
-                batch_requests=1,
-                effective_placement="gpu_hbm",
-                k_override=rspec.k_in,
-            )
-            service_ms = parts["emb_lookup_ms"] + parts["mlp_compute_ms"]
-            if rspec.device == "cpu":
-                service_ms *= 4.5 * inst_cpu_ov
-        elif tname in self.v2.custom_stages:
-            cs = self.v2.custom_stages[tname]
-            p50 = max(0.1, float(cs.p50_ms)) * inst_cpu_ov
-            p99 = max(p50 * 1.05, float(cs.p99_ms) * inst_cpu_ov)
-            sigma = max(0.03, min(0.75, float(np.log(p99 / p50)) / 2.3263))
-            service_ms = float(self.rng.lognormal(np.log(p50), sigma))
+            service_ms = cfg["reranker_ms"] if (cfg is not None and "reranker_ms" in cfg) else 1.5
+        elif tname in v2.custom_stages:
+            if cfg is not None and "log_p50" in cfg:
+                service_ms = float(self.rng.lognormal(cfg["log_p50"], cfg["sigma"]))
+            else:
+                cs = v2.custom_stages[tname]
+                p50 = max(0.1, float(cs.p50_ms))
+                p99 = max(p50 * 1.05, float(cs.p99_ms))
+                sigma = max(0.03, min(0.75, math.log(p99 / p50) / 2.3263))
+                service_ms = float(self.rng.lognormal(math.log(p50), sigma))
         else:
             service_ms = 2.0
 
         # v3.0 Stage-level Soft Timeout early client delivery (while server remains busy for real `service_ms`!)
         if t_budget_ms is not None and t_budget_ms > 0.0 and node_kind != "ann_search":
+            est_done_ms = now_ms + service_ms
             for b_idx, (pl_item, e_ms) in enumerate(zip(batch_items, enq_times)):
                 deadline_ms = e_ms + t_budget_ms
-                est_done_ms = now_ms + service_ms
                 if est_done_ms > deadline_ms:
-                    deliver_at = max(now_ms, deadline_ms)
-                    saved_ms = max(0.0, est_done_ms - deliver_at)
-                    meta_extras["already_delivered_indices"].add(b_idx)
+                    deliver_at = now_ms if now_ms >= deadline_ms else deadline_ms
+                    saved_ms = est_done_ms - deliver_at
+                    if saved_ms < 0.0:
+                        saved_ms = 0.0
+                    if already_delivered is None:
+                        already_delivered = set()
+                    already_delivered.add(b_idx)
                     if on_timeout_mode == "fail":
                         pool.timeout_fail_count += 1
                     else:
                         pool.timeout_count += 1
                     pool.timeout_saved_ms += saved_ms
-                    to_meta = {
-                        "queue_ms": max(0.0, now_ms - e_ms),
-                        "alltoall_ms": float(meta_extras.get("alltoall_ms", 0.0)),
-                        "scatter_tail_ms": float(meta_extras.get("scatter_tail_ms", 0.0)),
-                        "emb_dram_ms": float(meta_extras.get("emb_dram_ms", 0.0)),
-                        "nic_ms": float(meta_extras.get("extra_nic_ms", 0.0)),
-                        "cur_node_id": tname,
-                        "timed_out_degraded": (on_timeout_mode != "fail"),
-                        "timed_out_failed": (on_timeout_mode == "fail"),
-                        "timeout_saved_ms": saved_ms,
-                    }
+                    q_ms = now_ms - e_ms
+                    to_meta = (
+                        q_ms if q_ms > 0.0 else 0.0,
+                        alltoall_ms,
+                        scatter_tail_ms,
+                        emb_dram_ms,
+                        extra_nic_ms,
+                        on_timeout_mode != "fail",
+                        on_timeout_mode == "fail",
+                        saved_ms,
+                    )
                     self._schedule(
                         deliver_at,
                         "TOOL_CLIENT_RECV",
                         (tname, pl_item, e_ms, to_meta),
                     )
 
+        meta_tuple = (
+            slot_idx,
+            alltoall_ms,
+            scatter_tail_ms,
+            emb_dram_ms,
+            extra_nic_ms,
+            ann_to_deg,
+            ann_to_fail,
+            ann_saved_ms,
+            already_delivered,
+        )
         self._schedule(
             now_ms + service_ms,
             "TOOL_BATCH_DONE",
-            (tname, batch_items, enq_times, now_ms, service_ms, meta_extras),
+            (tname, batch_items, enq_times, now_ms, service_ms, meta_tuple),
         )
 
     def _handle_tool_batch_done(
@@ -1245,46 +1603,63 @@ class WholeSessionSimulator:
         enq_times: List[float],
         start_ms: float,
         service_ms: float,
-        meta_extras: Optional[Dict[str, Any]] = None,
+        meta_extras: Any = None,
     ) -> None:
         pool = self.tool_pools[tool_name]
-        pool.in_flight = max(0, pool.in_flight - 1)
-        pool.busy_time_ms += float(service_ms)
+        pool.in_flight = pool.in_flight - 1 if pool.in_flight > 0 else 0
+        if meta_extras is not None:
+            s_idx = meta_extras[0] if isinstance(meta_extras, tuple) else meta_extras.get("slot_idx", -1)
+            if s_idx >= 0:
+                pool.release_slot(int(s_idx))
+        pool.busy_time_ms += service_ms
         now_ms = self.now_ms
         # Free GPU/CPU tool slot immediately before client RPC delivery so server throughput = pure service_ms
-        self._try_start_tool(pool, now_ms)
+        if pool.queue:
+            self._try_start_tool(pool, now_ms)
 
         if self.v2 is not None:
-            extras = meta_extras or {}
-            already_delivered = extras.get("already_delivered_indices", set())
+            if isinstance(meta_extras, tuple):
+                _, a2a_ms, sg_tail_ms, emb_d_ms, ex_nic_ms, ann_deg, ann_fail, ann_sav, already_delivered = meta_extras
+            else:
+                ex = meta_extras or {}
+                a2a_ms = float(ex.get("alltoall_ms", 0.0))
+                sg_tail_ms = float(ex.get("scatter_tail_ms", 0.0))
+                emb_d_ms = float(ex.get("emb_dram_ms", 0.0))
+                ex_nic_ms = float(ex.get("extra_nic_ms", 0.0))
+                ann_deg = bool(ex.get("ann_timed_out_degraded", False))
+                ann_fail = bool(ex.get("ann_timed_out_failed", False))
+                ann_sav = float(ex.get("ann_saved_ms", 0.0))
+                already_delivered = ex.get("already_delivered_indices")
+
+            default_k = self.v2.dlrm.k_candidates
             for b_idx, (payload, enq_ms) in enumerate(zip(batch_items, enq_times)):
-                if b_idx in already_delivered:
+                if already_delivered is not None and b_idx in already_delivered:
                     continue
-                q_wait = max(0.0, start_ms - enq_ms)
+                q_wait = start_ms - enq_ms
+                if q_wait < 0.0:
+                    q_wait = 0.0
                 kind, obj = payload
                 prev_node_id = "control_plane"
-                k_eff = self.v2.dlrm.k_candidates
+                k_eff = default_k
                 if kind == "v2_dag_stage" and isinstance(obj, dict):
-                    prev_node_id = str(obj.get("prev_node_id", "small_llm_pool"))
+                    prev_node_id = obj.get("prev_node_id", "small_llm_pool")
                     s_obj = obj.get("sess")
                     if isinstance(s_obj, SessionState):
                         k_eff = s_obj.effective_k
                 elif kind == "feed_dag_stage" and isinstance(obj, dict):
-                    prev_node_id = str(obj.get("prev_node_id", "feed_cache"))
-                    k_eff = int(obj.get("effective_k", self.v2.dlrm.k_candidates))
-                payload_kb = self._estimate_v2_tool_payload_kb(tool_name, k_eff)
-                nic_hop_ms, same_node = self._bill_v2_nic_hop_ms(prev_node_id, tool_name, payload_kb, now_ms)
-                item_meta = {
-                    "queue_ms": q_wait,
-                    "alltoall_ms": float(extras.get("alltoall_ms", 0.0)),
-                    "scatter_tail_ms": float(extras.get("scatter_tail_ms", 0.0)),
-                    "emb_dram_ms": float(extras.get("emb_dram_ms", 0.0)),
-                    "nic_ms": (0.0 if same_node else nic_hop_ms) + float(extras.get("extra_nic_ms", 0.0)),
-                    "cur_node_id": tool_name,
-                    "timed_out_degraded": bool(extras.get("ann_timed_out_degraded", False)),
-                    "timed_out_failed": bool(extras.get("ann_timed_out_failed", False)),
-                    "timeout_saved_ms": float(extras.get("ann_saved_ms", 0.0)),
-                }
+                    prev_node_id = obj.get("prev_node_id", "feed_cache")
+                    k_eff = int(obj.get("effective_k", default_k))
+                nic_hop_ms, same_node = self._bill_v2_nic_hop_fast(prev_node_id, tool_name, k_eff, now_ms)
+                item_meta = (
+                    q_wait,
+                    a2a_ms,
+                    sg_tail_ms,
+                    emb_d_ms,
+                    (0.0 if same_node else nic_hop_ms) + ex_nic_ms,
+                    ann_deg,
+                    ann_fail,
+                    ann_sav,
+                )
                 if nic_hop_ms > 0.0:
                     self._schedule(
                         now_ms + nic_hop_ms,
@@ -1350,8 +1725,8 @@ class WholeSessionSimulator:
                 cspec = self.v2.coarse_instances.get(tool_name, self.v2.coarse)
                 obj["effective_k"] = cspec.k_out
             obj["remaining"] -= 1
-            if item_meta and "cur_node_id" in item_meta:
-                obj["prev_node_id"] = item_meta["cur_node_id"]
+            if item_meta is not None:
+                obj["prev_node_id"] = tool_name if isinstance(item_meta, tuple) else item_meta.get("cur_node_id", tool_name)
             if obj["remaining"] <= 0:
                 nxt_idx = int(obj["stage_idx"]) + 1
                 stages = obj["stages"]
@@ -1384,12 +1759,15 @@ class WholeSessionSimulator:
             barrier: Dict[str, Any] = obj
             sess: SessionState = barrier["sess"]
             self._record_session_tool_ms(sess, tool_name, total_tool_ms, item_meta)
-            node_kind = self.v2.get_node_kind(tool_name) if self.v2 is not None else tool_name
+            node_kind = self._node_kind_map.get(tool_name)
+            if node_kind is None:
+                node_kind = self.v2.get_node_kind(tool_name) if self.v2 is not None else tool_name
+                self._node_kind_map[tool_name] = node_kind
             if node_kind == "coarse_ranker" and self.v2 is not None:
                 cspec = self.v2.coarse_instances.get(tool_name, self.v2.coarse)
                 sess.effective_k = cspec.k_out
-            if item_meta and "cur_node_id" in item_meta:
-                barrier["next_prev_node_id"] = item_meta["cur_node_id"]
+            if item_meta is not None:
+                barrier["next_prev_node_id"] = tool_name if isinstance(item_meta, tuple) else item_meta.get("cur_node_id", tool_name)
             barrier["remaining"] -= 1
             if barrier["remaining"] <= 0:
                 nxt_idx = int(barrier["stage_idx"]) + 1
@@ -1421,9 +1799,12 @@ class WholeSessionSimulator:
         sess: SessionState,
         tool_name: str,
         ms: float,
-        item_meta: Optional[Dict[str, Any]] = None,
+        item_meta: Any = None,
     ) -> None:
-        node_kind = self.v2.get_node_kind(tool_name) if self.v2 is not None else tool_name
+        node_kind = self._node_kind_map.get(tool_name)
+        if node_kind is None:
+            node_kind = self.v2.get_node_kind(tool_name) if self.v2 is not None else tool_name
+            self._node_kind_map[tool_name] = node_kind
         if tool_name not in sess.visited_nodes:
             sess.visited_nodes.append(tool_name)
         if node_kind == "ann_search":
@@ -1441,17 +1822,30 @@ class WholeSessionSimulator:
         else:
             sess.tool_custom_ms += ms
 
-        if item_meta:
-            sess.tool_queue_ms += float(item_meta.get("queue_ms", 0.0))
-            sess.alltoall_comm_ms += float(item_meta.get("alltoall_ms", 0.0))
-            sess.scatter_gather_tail_ms += float(item_meta.get("scatter_tail_ms", 0.0))
-            sess.inter_node_nic_ms += float(item_meta.get("nic_ms", 0.0))
-            sess.emb_dram_lookup_ms += float(item_meta.get("emb_dram_ms", 0.0))
-            if item_meta.get("timed_out_degraded"):
-                sess.timeout_degraded = True
-            if item_meta.get("timed_out_failed"):
-                sess.timeout_failed = True
-            sess.timeout_saved_ms += float(item_meta.get("timeout_saved_ms", 0.0))
+        if item_meta is not None:
+            if isinstance(item_meta, tuple):
+                q_ms, a2a_ms, sg_ms, emb_ms, nic_ms, to_deg, to_fail, to_sav = item_meta
+                sess.tool_queue_ms += q_ms
+                sess.alltoall_comm_ms += a2a_ms
+                sess.scatter_gather_tail_ms += sg_ms
+                sess.inter_node_nic_ms += nic_ms
+                sess.emb_dram_lookup_ms += emb_ms
+                if to_deg:
+                    sess.timeout_degraded = True
+                if to_fail:
+                    sess.timeout_failed = True
+                sess.timeout_saved_ms += to_sav
+            else:
+                sess.tool_queue_ms += float(item_meta.get("queue_ms", 0.0))
+                sess.alltoall_comm_ms += float(item_meta.get("alltoall_ms", 0.0))
+                sess.scatter_gather_tail_ms += float(item_meta.get("scatter_tail_ms", 0.0))
+                sess.inter_node_nic_ms += float(item_meta.get("nic_ms", 0.0))
+                sess.emb_dram_lookup_ms += float(item_meta.get("emb_dram_ms", 0.0))
+                if item_meta.get("timed_out_degraded"):
+                    sess.timeout_degraded = True
+                if item_meta.get("timed_out_failed"):
+                    sess.timeout_failed = True
+                sess.timeout_saved_ms += float(item_meta.get("timeout_saved_ms", 0.0))
 
     def _resume_session_after_tool(self, sess: SessionState, now_ms: float) -> None:
         rep = self.replicas[sess.replica_id]

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  BookOpen,
   ChevronDown,
   ChevronUp,
   Download,
@@ -7,18 +8,30 @@ import {
   GitCompare,
   Loader2,
   Play,
+  Plus,
   Server,
   SlidersHorizontal,
+  Trash2,
 } from 'lucide-react';
 import { NumericBox } from './NumericInput';
 import type {
+  AsyncJobProgress,
   CatalogResponse,
   ClusterHardwareConfig,
   FleetMode,
+  GPUModelId,
+  GPUNodeGroupConfig,
   InterconnectType,
   PresetScenario,
   Resources4DSummary,
 } from '../types';
+
+const GPU_GROUP_DEFAULTS: Record<GPUModelId, { hbm: number; ic: InterconnectType; pcie: number; nic: number }> = {
+  'V100S-32GB': { hbm: 32, ic: 'pcie_gen3', pcie: 36, nic: 20 },
+  'RTX4090-24GB': { hbm: 24, ic: 'pcie_gen4', pcie: 48, nic: 20 },
+  'L40S-48GB': { hbm: 48, ic: 'pcie_gen4', pcie: 48, nic: 100 },
+  'A100-80GB': { hbm: 80, ic: 'nvlink', pcie: 64, nic: 100 },
+};
 
 interface TopToolbarProps {
   presets: PresetScenario[];
@@ -28,9 +41,11 @@ interface TopToolbarProps {
   isSimulating: boolean;
   onRunCapacityProbe: () => void;
   isProbingCapacity: boolean;
+  activeJobProgress?: AsyncJobProgress | null;
   compareMode: boolean;
   onToggleCompare: () => void;
   onOpenAutoPlan: () => void;
+  onOpenGuide: () => void;
   onExportYaml: () => void;
   hardware: ClusterHardwareConfig;
   catalog: CatalogResponse | null;
@@ -49,9 +64,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   isSimulating,
   onRunCapacityProbe,
   isProbingCapacity,
+  activeJobProgress,
   compareMode,
   onToggleCompare,
   onOpenAutoPlan,
+  onOpenGuide,
   onExportYaml,
   hardware,
   catalog,
@@ -170,6 +187,16 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
           <button
             type="button"
+            onClick={onOpenGuide}
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-white hover:bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]"
+            title="Open Studio UI Guide & Step-by-Step Tutorial"
+          >
+            <BookOpen className="w-3.5 h-3.5 text-[#475569]" />
+            <span className="hidden xl:inline">Guide</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onExportYaml}
             className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-white hover:bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]"
             title="Export v3.0 topology YAML"
@@ -182,7 +209,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={onRunCapacityProbe}
             disabled={isProbingCapacity || isSimulating}
             className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#EFF6FF] hover:bg-[#DBEAFE] disabled:opacity-60 border border-[#BFDBFE] text-[#1D4ED8] transition-colors"
-            title="Probe Max Sustainable QPS, Load-Latency Inflection Curve, and Top-3 Bottlenecks"
+            title="Gradually raise the offered QPS on the current topology until p99 latency exceeds the SLA. Reports the highest QPS that still meets the SLA (max sustainable throughput), the load-latency curve, and the top bottlenecks."
           >
             {isProbingCapacity ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -258,6 +285,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
+          {resources4d?.heterogeneous_gpu_pool && (
+            <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] text-[10px]">
+              Hetero GPU
+            </span>
+          )}
           {hourlyCost !== null && (
             <span>
               <span className="text-[#64748B]">TCO </span>
@@ -269,6 +301,50 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           )}
         </div>
       </div>
+
+      {/* Live Progress & ETA Ribbon for Simulation / Capacity Probe */}
+      {(isSimulating || isProbingCapacity) && (
+        <div className="px-3.5 py-1.5 border-t border-[#BFDBFE] bg-[#EFF6FF] flex flex-col gap-1">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[#1E3A8A]">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="w-3 h-3 animate-spin text-[#1D4ED8] shrink-0" />
+              <span className="font-semibold shrink-0">
+                {isProbingCapacity ? 'Capacity Probe' : 'Simulation'}
+              </span>
+              <span className="truncate text-[#1D4ED8]">
+                {activeJobProgress?.phase ?? (isProbingCapacity ? 'Probing load curve...' : 'Running discrete-event simulation...')}
+              </span>
+              {activeJobProgress?.latest_qps != null && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-[#BFDBFE] text-[#1E40AF] shrink-0">
+                  Last: {activeJobProgress.latest_qps.toFixed(1)} QPS → {activeJobProgress.latest_p99_ms?.toFixed(0)}ms{' '}
+                  {activeJobProgress.latest_meets_sla ? '✓' : '✗'}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-3 shrink-0 tabular-nums text-[10px]">
+              {activeJobProgress && (
+                <>
+                  <span>
+                    {activeJobProgress.kind === 'capacity_probe'
+                      ? `${activeJobProgress.completed_steps}/${activeJobProgress.total_steps} pts (${activeJobProgress.remaining_steps} left)`
+                      : `${activeJobProgress.progress_pct.toFixed(0)}%`}
+                  </span>
+                  <span>elapsed {(activeJobProgress.elapsed_ms / 1000).toFixed(1)}s</span>
+                  <span className="font-semibold text-[#1D4ED8]">
+                    ETA ~{Math.max(0.2, activeJobProgress.eta_ms / 1000).toFixed(1)}s
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-[#DBEAFE] overflow-hidden">
+            <div
+              className="h-full bg-[#1D4ED8] transition-all duration-200"
+              style={{ width: `${Math.max(6, Math.min(100, activeJobProgress?.progress_pct ?? 12))}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Expandable Physical Fleet Hardware & Per-Node 4D Packing Drawer */}
       {hwDrawerOpen && (
@@ -380,6 +456,135 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             </div>
           </div>
 
+          {/* Heterogeneous GPU Node Groups Editor */}
+          <div className="border border-[#E2E6EC] rounded-md p-2.5 bg-[#F8FAFC] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-[11px] text-[#111827] uppercase tracking-wider">
+                  Heterogeneous GPU Node Groups (Optional · Mix A100 / L40S / RTX 4090 / V100S)
+                </div>
+                <div className="text-[10px] text-[#64748B]">
+                  Add multiple GPU node groups to model mixed-GPU clusters or deploy ONE model across heterogeneous GPUs.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const cur = hardware.gpu_node_groups ?? [];
+                  const nextType: GPUModelId =
+                    cur.length === 0 ? 'V100S-32GB' : cur.length === 1 ? 'RTX4090-24GB' : cur.length === 2 ? 'A100-80GB' : 'L40S-48GB';
+                  const d = GPU_GROUP_DEFAULTS[nextType];
+                  const nextGroup: GPUNodeGroupConfig = {
+                    group_id: `gpu_group_${cur.length}`,
+                    gpu_type: nextType,
+                    num_nodes: 1,
+                    gpus_per_node: nextType === 'V100S-32GB' ? 4 : 2,
+                    gpu_hbm_gb: d.hbm,
+                    cpu_cores_per_node: 64,
+                    host_dram_gb_per_node: 512,
+                    pcie_agg_bw_gbps: d.pcie,
+                    intra_node_interconnect: d.ic,
+                    nic_gbps: d.nic,
+                  };
+                  onChangeHardware({ fleet_mode: 'fixed_fleet', gpu_node_groups: [...cur, nextGroup] });
+                }}
+                className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-white border border-[#D1D5DB] text-[#111827] hover:bg-[#18181B] hover:text-white shrink-0"
+              >
+                <Plus className="w-3 h-3" />
+                Add GPU Group
+              </button>
+            </div>
+            {(hardware.gpu_node_groups ?? []).length > 0 && (
+              <div className="space-y-1.5">
+                {(hardware.gpu_node_groups ?? []).map((grp, gIdx) => (
+                  <div
+                    key={`${grp.group_id}-${gIdx}`}
+                    className="grid grid-cols-12 gap-1.5 items-center bg-white border border-[#E2E6EC] rounded px-2 py-1.5 text-[11px]"
+                  >
+                    <select
+                      value={grp.gpu_type}
+                      onChange={(e) => {
+                        const gt = e.target.value as GPUModelId;
+                        const d = GPU_GROUP_DEFAULTS[gt];
+                        const next = [...(hardware.gpu_node_groups ?? [])];
+                        next[gIdx] = { ...grp, gpu_type: gt, gpu_hbm_gb: d.hbm, intra_node_interconnect: d.ic, pcie_agg_bw_gbps: d.pcie, nic_gbps: d.nic };
+                        onChangeHardware({ gpu_node_groups: next });
+                      }}
+                      className="col-span-3 bg-white border border-[#D1D5DB] rounded px-1.5 py-1 font-mono text-[11px]"
+                    >
+                      <option value="V100S-32GB">V100S-32GB</option>
+                      <option value="RTX4090-24GB">RTX4090-24GB</option>
+                      <option value="L40S-48GB">L40S-48GB</option>
+                      <option value="A100-80GB">A100-80GB</option>
+                    </select>
+                    <div className="col-span-2 flex items-center gap-1">
+                      <span className="text-[10px] text-[#64748B]">Nodes</span>
+                      <NumericBox
+                        value={grp.num_nodes}
+                        min={0}
+                        max={32}
+                        integer
+                        className="w-14"
+                        onChange={(v) => {
+                          const next = [...(hardware.gpu_node_groups ?? [])];
+                          next[gIdx] = { ...grp, num_nodes: v };
+                          onChangeHardware({ gpu_node_groups: next });
+                        }}
+                      />
+                    </div>
+                    <div className="col-span-2 flex items-center gap-1">
+                      <span className="text-[10px] text-[#64748B]">GPUs/n</span>
+                      <NumericBox
+                        value={grp.gpus_per_node}
+                        min={1}
+                        max={16}
+                        integer
+                        className="w-14"
+                        onChange={(v) => {
+                          const next = [...(hardware.gpu_node_groups ?? [])];
+                          next[gIdx] = { ...grp, gpus_per_node: v };
+                          onChangeHardware({ gpu_node_groups: next });
+                        }}
+                      />
+                    </div>
+                    <div className="col-span-2 flex items-center gap-1">
+                      <span className="text-[10px] text-[#64748B]">HBM</span>
+                      <NumericBox
+                        value={grp.gpu_hbm_gb}
+                        min={16}
+                        max={192}
+                        step={8}
+                        integer
+                        className="w-14"
+                        onChange={(v) => {
+                          const next = [...(hardware.gpu_node_groups ?? [])];
+                          next[gIdx] = { ...grp, gpu_hbm_gb: v };
+                          onChangeHardware({ gpu_node_groups: next });
+                        }}
+                      />
+                    </div>
+                    <div className="col-span-2 font-mono text-[10px] text-[#475569] truncate">
+                      {grp.num_nodes * grp.gpus_per_node} GPUs · {grp.intra_node_interconnect}
+                    </div>
+                    <div className="col-span-1 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = (hardware.gpu_node_groups ?? []).filter((_, i) => i !== gIdx);
+                          onChangeHardware({ gpu_node_groups: next });
+                        }}
+                        className="p-1 text-[#94A3B8] hover:text-[#B91C1C]"
+                        title="Remove GPU group"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Per-Node Physical 4D Packing Table */}
           {physicalNodes.length > 0 && (
             <div className="border border-[#E2E6EC] rounded-md overflow-hidden">
@@ -412,7 +617,12 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                     const gpuOver = pn.gpus_used > pn.gpus_capacity;
                     return (
                       <tr key={pn.node_id} className={pn.dram_oom || gpuOver ? 'bg-[#FEF2F2]' : 'bg-white'}>
-                        <td className="px-2.5 py-1.5 font-semibold text-[#111827]">{pn.node_id}</td>
+                        <td className="px-2.5 py-1.5 font-semibold text-[#111827]">
+                          <div>{pn.node_id}</div>
+                          {pn.node_type === 'gpu' && pn.gpu_type && (
+                            <div className="text-[9px] font-normal text-[#1D4ED8]">{pn.gpu_type}</div>
+                          )}
+                        </td>
                         <td className="px-2 py-1.5">
                           {pn.node_type === 'gpu' ? (
                             <MiniBar label={`${pn.gpus_used}/${pn.gpus_capacity}`} pct={gpuPct} alert={gpuOver} />

@@ -1,0 +1,4 @@
+[Rank-Worker] Host=gpu12 avail_cpus=32 initializing 100K Feature Store blobs + CPU Coarse Ranker MLP...
+[Rank-Worker] Ready.
+[Rank-Worker] Binary RPC listening on 0.0.0.0:48523
+[Rank-Worker] HTTP/JSON listening on 0.0.0.0:49023

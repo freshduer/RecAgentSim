@@ -13,6 +13,7 @@ Covers all 5 v3.0 pillars:
 
 from __future__ import annotations
 
+import copy
 import pytest
 from fastapi.testclient import TestClient
 
@@ -45,11 +46,11 @@ def _get_preset(client: TestClient, preset_id: str) -> dict:
 
 
 def test_v3_pure_recsys_0llm_multi_dlrm_end_to_end():
-    """Preset 7: 0-LLM Pure RecSys with 2x ANN + Feature Store + Coarse + parallel CTR/CVR DLRM + Reranker."""
+    """Preset #2: 0-LLM Pure RecSys with 3-way Recall + Feature Store + GPU Coarse + CTR/CVR + Fusion + Reranker."""
     client = TestClient(app)
-    p7 = _get_preset(client, "preset_v3_pure_recsys_multi_dlrm")
-    bp = p7["blueprint"]
-    wl = dict(p7["workload"])
+    p2 = _get_preset(client, "preset_t2_medium_multitask_funnel")
+    bp = p2["blueprint"]
+    wl = dict(p2["workload"])
     wl["duration_seconds"] = 12.0
     wl["warmup_seconds"] = 2.0
 
@@ -73,11 +74,12 @@ def test_v3_pure_recsys_0llm_multi_dlrm_end_to_end():
     assert "small_llm_pool" not in tel
     assert "dlrm_ctr" in tel
     assert "dlrm_cvr" in tel
+    assert "dlrm_fusion" in tel
     assert "ann_vector" in tel
     assert "ann_item_cf" in tel
-    assert tel["dlrm_ctr"]["gpus"] == 8   # R=2 * S=4
+    assert tel["dlrm_ctr"]["gpus"] == 4   # R=2 * S=2
     assert tel["dlrm_cvr"]["gpus"] == 2   # R=2 * S=1
-    assert data["resources_4d"]["cluster_footprint"]["total_gpus"] == 12  # 8 + 2 + 2 reranker
+    assert data["resources_4d"]["cluster_footprint"]["total_gpus"] == 12  # 2 coarse + 4 ctr + 2 cvr + 2 fusion + 2 rerank
     assert len(data["resources_4d"]["physical_nodes"]) >= 5
 
 
@@ -215,7 +217,7 @@ def test_v3_dlrm_hybrid_hbm_hot_cache_speedup():
 def test_v3_soft_timeout_truncation_reduces_p99():
     """Soft timeout on a slow stage must truncate long tail latency and report timeout_degrade_rate."""
     client = TestClient(app)
-    p7 = _get_preset(client, "preset_v3_pure_recsys_multi_dlrm")
+    p7 = _get_preset(client, "preset_t2_medium_multitask_funnel")
 
     def _run_with_slow_stage(timeout_ms, on_timeout="partial_degrade"):
         bp = dict(p7["blueprint"])
@@ -294,12 +296,17 @@ def test_v3_llm_dynamic_hbm_linkage():
 
     # Verify via full API simulation
     client = TestClient(app)
-    p0 = _get_preset(client, "preset_hybrid_gr_ee")
-    bp32 = dict(p0["blueprint"])
+    p0 = _get_preset(client, "preset_t5_future_agentic_fullstack")
+    bp32 = copy.deepcopy(p0["blueprint"])
     bp32["llm_model"] = "Qwen2.5-7B-Instruct"
-    bp32["hardware"] = dict(bp32["hardware"], gpu_hbm_gb=32.0)
-    bp80 = dict(bp32)
-    bp80["hardware"] = dict(bp32["hardware"], gpu_hbm_gb=80.0)
+    bp32["hardware"] = {**bp32["hardware"], "gpu_hbm_gb": 32.0, "gpu_node_groups": []}
+    for n in bp32["dag_nodes"]:
+        if n["kind"] == "small_llm_pool":
+            n["params"] = {**{k: v for k, v in n["params"].items() if k != "gpu_mix"}, "llm_model": "Qwen2.5-7B-Instruct"}
+        elif n.get("params") and "gpu_mix" in n["params"]:
+            n["params"] = {k: v for k, v in n["params"].items() if k != "gpu_mix"}
+    bp80 = copy.deepcopy(bp32)
+    bp80["hardware"] = {**bp32["hardware"], "gpu_hbm_gb": 80.0}
 
     wl = dict(p0["workload"], duration_seconds=10.0, warmup_seconds=2.0, lc_qps=4.0, feed_qps=10.0)
     r32 = client.post("/api/simulate", json={"blueprint": bp32, "workload": wl}).json()
@@ -333,7 +340,7 @@ def test_v3_real_trace_replay_csv_jsonl_and_sample_endpoint():
     sample_payload = sr.json()
     assert sample_payload["meta"]["total_requests"] > 100
 
-    p7 = _get_preset(client, "preset_v3_pure_recsys_multi_dlrm")
+    p7 = _get_preset(client, "preset_t2_medium_multitask_funnel")
     wl = dict(
         p7["workload"],
         duration_seconds=12.0,
@@ -353,7 +360,7 @@ def test_v3_real_trace_replay_csv_jsonl_and_sample_endpoint():
 def test_v3_optional_quality_profile_plugin_vs_pure_perf():
     """Default Pure Perf mode disables quality; attaching custom QualityProfileConfig computes weighted score."""
     client = TestClient(app)
-    p7 = _get_preset(client, "preset_v3_pure_recsys_multi_dlrm")
+    p7 = _get_preset(client, "preset_t2_medium_multitask_funnel")
     wl = dict(p7["workload"], duration_seconds=10.0, warmup_seconds=2.0)
 
     # 1) Default Pure Performance Mode

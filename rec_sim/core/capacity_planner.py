@@ -31,6 +31,16 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 _PROBE_POOL: Optional[ProcessPoolExecutor] = None
+_PROBE_POOL_WORKERS: int = 0
+
+
+def _init_probe_worker() -> None:
+    """Pre-warm process-local calibration tables once when a worker boots."""
+    try:
+        from rec_sim.api.server import REGISTRY
+        REGISTRY.get_v2_models()
+    except Exception:
+        pass
 
 
 def _probe_worker(task: Tuple[Dict[str, Any], Dict[str, Any]]) -> Dict[str, Any]:
@@ -41,16 +51,99 @@ def _probe_worker(task: Tuple[Dict[str, Any], Dict[str, Any]]) -> Dict[str, Any]
 
 
 def _get_probe_pool(max_workers: int) -> Optional[ProcessPoolExecutor]:
-    global _PROBE_POOL
+    global _PROBE_POOL, _PROBE_POOL_WORKERS
     if max_workers <= 1:
         return None
     if _PROBE_POOL is None:
         try:
+            # Always initialize the shared pool with enough workers for parallel waves
+            # (so a small 2-point batch never locks the global pool to 2 workers).
+            pool_size = max(max_workers, min(8, max(2, os.cpu_count() or 4)))
             ctx = mp.get_context("spawn")
-            _PROBE_POOL = ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx)
+            _PROBE_POOL = ProcessPoolExecutor(
+                max_workers=pool_size,
+                mp_context=ctx,
+                initializer=_init_probe_worker,
+            )
+            _PROBE_POOL_WORKERS = pool_size
         except Exception:
             return None
     return _PROBE_POOL
+
+
+def _estimate_capacity_hint_qps(v2_chk: Any, has_llm: bool) -> Optional[float]:
+    """Instant O(1) physical service-rate upper-bound hint (for Round-1 bracketing ONLY;
+    never replaces DES — every reported curve point & max QPS is strictly DES-simulated)."""
+    caps: List[float] = []
+    models = v2_chk.models
+    rep = v2_chk.report
+    gr_beam_ms = {4: 74.0, 8: 101.0, 16: 163.0, 32: 295.0}
+
+    # 1. GR-OneRec physical ceiling (exact V100S beam ms scaled by GPU speed & traffic_fraction)
+    for gid, gspec in v2_chk.gr_instances.items():
+        if not gspec.enabled:
+            continue
+        gts = list(rep.instance_gpu_types.get(gid) or [])
+        n_rep = max(1, len(gts) or int(gspec.num_replicas))
+        avg_sp = (
+            sum(models.gpu_speed_factor(gt, "gr_sid") for gt in gts) / len(gts)
+            if gts
+            else models.gpu_speed_factor(getattr(gspec, "gpu_type", None), "gr_sid")
+        )
+        bs_max = max(1, int(getattr(gspec, "max_batch_size", 1)))
+        arch_m = models.predict_gr_arch_multiplier(gspec, batch_requests=bs_max)
+        bw_ms = (gr_beam_ms.get(int(gspec.beam_width), 163.0) * arch_m) / max(avg_sp, 0.25)
+        tf = max(0.05, min(1.0, float(getattr(gspec, "traffic_fraction", 1.0))))
+        caps.append((n_rep * bs_max * 1000.0 / max(bw_ms, 1.0)) / tf)
+
+    # 2. Small-LLM aggregate ceiling when present (roughly 1.5-4.5 LC QPS per GPU scaled by decode speed)
+    if has_llm and v2_chk.llm_instances:
+        tot_llm_qps = 0.0
+        for lid, lspec in v2_chk.llm_instances.items():
+            gts = list(rep.instance_gpu_types.get(lid) or [])
+            n_rep = max(1, len(gts) or int(lspec.num_replicas))
+            avg_sp = (
+                sum(models.gpu_speed_factor(gt, "llm_decode") for gt in gts) / len(gts)
+                if gts
+                else models.gpu_speed_factor(getattr(lspec, "gpu_type", None), "llm_decode")
+            )
+            tot_llm_qps += n_rep * 2.5 * avg_sp
+        if tot_llm_qps > 0.0:
+            caps.append(tot_llm_qps)
+
+    # 3. 0-LLM Pure RecSys bottleneck caps (DLRM + ANN + Feature Store + Coarse)
+    if not has_llm:
+        if v2_chk.dlrm_instances:
+            nic_gbps = float(v2_chk.hw.effective_inter_node_nic_gbps())
+            for did, dspec in v2_chk.dlrm_instances.items():
+                eff_pl = rep.dlrm_effective_placements.get(did, rep.dlrm_effective_placement)
+                gts = list(rep.instance_gpu_types.get(did) or [])
+                sp_key = "dlrm_hbm" if eff_pl == "gpu_hbm" else "dlrm_dram"
+                avg_sp = (
+                    sum(models.gpu_speed_factor(gt, sp_key) for gt in gts) / len(gts)
+                    if gts
+                    else models.gpu_speed_factor(getattr(dspec, "gpu_type", None), sp_key)
+                )
+                bs_probe = max(1, min(16, int(dspec.max_batch_size)))
+                parts = models.predict_dlrm_v2_components_ms(
+                    spec=dspec,
+                    batch_requests=bs_probe,
+                    effective_placement=eff_pl,
+                    nic_gbps=nic_gbps,
+                    pcie_contention_factor=rep.instance_pcie_factor.get(did, rep.pcie_contention_factor),
+                )
+                svc_ms = (parts["emb_lookup_ms"] + parts["h2d_transfer_ms"] + parts["mlp_compute_ms"]) / max(avg_sp, 0.25) + parts["nic_transfer_ms"]
+                dp = max(1, int(dspec.dp_replicas))
+                caps.append(dp * bs_probe * 1000.0 / max(svc_ms, 0.2))
+        for aid, aspec in v2_chk.ann_instances.items():
+            # Conservative CPU ANN throughput hint per replica group (~1800 QPS / group for 1M catalog)
+            cat_div = max(0.3, float(aspec.catalog_million))
+            caps.append(max(1, int(aspec.replica_groups)) * (1800.0 / cat_div))
+        for cid, cspec in v2_chk.coarse_instances.items():
+            if cspec.enabled and cspec.device == "cpu":
+                caps.append(max(1, int(cspec.cpu_cores)) * 180.0)
+
+    return min(caps) if caps else None
 
 
 # ── Unified Bottleneck Ranking Engine ─────────────────────────────────────────
@@ -474,17 +567,23 @@ def run_capacity_probe(
     workload_dict: Dict[str, Any],
     run_sim_fn: Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]],
     probe_duration_s: float = 6.5,
-    max_scale_multiplier: float = 8.0,
+    max_scale_multiplier: float = 64.0,
     use_parallel: bool = True,
+    progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Find maximum sustainable QPS & Top-3 bottlenecks for ANY user DAG & physical fleet.
 
-    Uses a 2-round multi-core parallel load sweep (6-point initial ladder + 2-point trisection
-    refinement -> 6-8 ordered curve points in ~3-8 seconds on multi-core CPU).
+    Uses adaptive multi-round parallel load bracketing:
+      1) Initial 6-point geometric ladder
+      2) Adaptive upward expansion (up to 4 rounds, up to `max_scale_multiplier` / 20k QPS)
+         whenever SLA has not yet broken — never stops prematurely while cluster still has headroom!
+      3) Adaptive downward contraction (up to 4 rounds, down to 0.5 QPS) whenever all initial points
+         violate SLA (e.g., low-QPS GR-OneRec bottleneck under high initial offered QPS)
+      4) Parallel bisection/trisection refinement around `[low_pass, high_fail]` knee
+    Emits live progress & ETA updates via `progress_cb` as each probe point completes.
     """
     t0 = time.perf_counter()
     wl_base = copy.deepcopy(workload_dict)
-    # Use synthetic Poisson proportional load for probe (clear custom trace during sweep)
     wl_base["custom_trace_content"] = None
     wl_base["custom_trace_name"] = None
     wl_base["duration_seconds"] = max(5.0, min(10.0, float(probe_duration_s)))
@@ -509,50 +608,102 @@ def run_capacity_probe(
         wl_base["sla_feed_e2e_p99_ms"] = sla_target_ms
         wl_base["sla_lc_e2e_p99_ms"] = sla_target_ms
 
-    # Fast pre-check at 1.0x if unschedulable/infeasible -> instant return!
+    max_qps_cap = 20000.0 if not has_llm else 8000.0
+
     def _make_wl(mult: float) -> Dict[str, Any]:
         wl = copy.deepcopy(wl_base)
-        wl["lc_qps"] = round(min(2800.0, base_lc * mult), 2)
-        wl["feed_qps"] = round(min(3000.0, base_feed * mult), 2)
+        wl["lc_qps"] = round(min(max_qps_cap, base_lc * mult), 2)
+        wl["feed_qps"] = round(min(max_qps_cap, base_feed * mult), 2)
         if wl["lc_qps"] <= 0.0 and wl["feed_qps"] <= 0.0:
-            wl["lc_qps"] = 1.0
+            wl["lc_qps"] = 0.5
+        # For very high-QPS 0-LLM probe points (>750 QPS), 4500 requests (with >=5.0s schema min)
+        # already yields >3600 post-warmup samples (>35 samples in top 1% tail -> <0.3% p99 SE),
+        # avoiding unnecessary 15,000+ request runs during capacity bracketing!
+        tot_q = wl["lc_qps"] + wl["feed_qps"]
+        if (not has_llm) and tot_q * float(wl["duration_seconds"]) > 4500.0:
+            eff_dur = max(5.0, min(float(wl["duration_seconds"]), 4500.0 / max(tot_q, 1.0)))
+            wl["duration_seconds"] = round(eff_dur, 2)
+            wl["warmup_seconds"] = round(min(float(wl["warmup_seconds"]), eff_dur * 0.2), 2)
         return wl
 
     evaluated: Dict[float, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
+    est_total_points = 8
+    completed_points = 0
 
-    def _eval_batch(mults: List[float]) -> None:
+    def _emit_progress(phase: str, latest_pt: Optional[Dict[str, Any]] = None) -> None:
+        if progress_cb is None:
+            return
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        rem = max(0, est_total_points - completed_points)
+        if completed_points > 0:
+            avg_per_pt = elapsed_ms / completed_points
+            eta_ms = rem * avg_per_pt
+        else:
+            eta_ms = est_total_points * 650.0
+        progress_cb(
+            {
+                "phase": phase,
+                "completed_steps": completed_points,
+                "total_steps": max(est_total_points, completed_points),
+                "remaining_steps": rem,
+                "progress_pct": round(min(98.0, (completed_points / max(est_total_points, 1)) * 100.0), 1),
+                "elapsed_ms": round(elapsed_ms, 0),
+                "eta_ms": round(eta_ms, 0),
+                "latest_qps": latest_pt["offered_qps"] if latest_pt else None,
+                "latest_p99_ms": latest_pt["p99_ms"] if latest_pt else None,
+                "latest_meets_sla": latest_pt["meets_sla"] if latest_pt else None,
+            }
+        )
+
+    def _eval_batch(mults: List[float], phase: str) -> None:
+        nonlocal completed_points, est_total_points
         todo: List[Tuple[float, Dict[str, Any]]] = []
         for mult in mults:
-            m = round(max(0.05, float(mult)), 4)
+            m = round(max(0.002, float(mult)), 4)
             if m not in evaluated and not any(x[0] == m for x in todo):
                 todo.append((m, _make_wl(m)))
         if not todo:
             return
-        n_workers = min(len(todo), 6, max(1, os.cpu_count() or 2)) if use_parallel else 1
+        if completed_points + len(todo) > est_total_points:
+            est_total_points = completed_points + len(todo)
+        _emit_progress(phase)
+
+        n_workers = min(len(todo), 8, max(1, os.cpu_count() or 2)) if use_parallel else 1
         pool = _get_probe_pool(n_workers) if n_workers > 1 else None
         if pool is not None:
-            tasks = [(blueprint_dict, wl) for _, wl in todo]
-            sims = list(pool.map(_probe_worker, tasks))
-        else:
-            sims = [run_sim_fn(blueprint_dict, wl) for _, wl in todo]
-        for (m, wl), sim in zip(todo, sims):
-            pt = _extract_curve_point(wl["lc_qps"], wl["feed_qps"], sim)
-            evaluated[m] = (pt, sim)
+            from concurrent.futures import as_completed
 
-    # Cap max scale cleanly within Pydantic QPS bounds
+            fut_map = {pool.submit(_probe_worker, (blueprint_dict, wl)): (m, wl) for m, wl in todo}
+            for fut in as_completed(fut_map):
+                m, wl = fut_map[fut]
+                sim = fut.result()
+                pt = _extract_curve_point(wl["lc_qps"], wl["feed_qps"], sim)
+                evaluated[m] = (pt, sim)
+                completed_points += 1
+                _emit_progress(phase, pt)
+        else:
+            for m, wl in todo:
+                sim = run_sim_fn(blueprint_dict, wl)
+                pt = _extract_curve_point(wl["lc_qps"], wl["feed_qps"], sim)
+                evaluated[m] = (pt, sim)
+                completed_points += 1
+                _emit_progress(phase, pt)
+
     cap_mult = float(max_scale_multiplier)
     if base_lc > 0:
-        cap_mult = min(cap_mult, 2600.0 / base_lc)
+        cap_mult = min(cap_mult, (max_qps_cap * 0.95) / base_lc)
     if base_feed > 0:
-        cap_mult = min(cap_mult, 2800.0 / base_feed)
+        cap_mult = min(cap_mult, (max_qps_cap * 0.95) / base_feed)
     cap_mult = max(1.0, cap_mult)
+    min_mult = max(0.002, 0.5 / max(base_lc + base_feed, 1.0))
 
-    # Quick static placement pre-check via 1 lightweight check if fixed_fleet might be unschedulable
+    _emit_progress("Checking physical fleet schedulability")
     from rec_sim.api.server import BlueprintConfig, _build_v2_context
     bp_obj_chk = BlueprintConfig.model_validate(blueprint_dict)
     v2_chk, _ = _build_v2_context(bp_obj_chk)
     if not v2_chk.report.schedulable or not v2_chk.report.is_physically_feasible:
-        _eval_batch([1.0])
+        est_total_points = 1
+        _eval_batch([1.0], "Auditing unschedulable fleet")
         pt_1, sim_1 = evaluated[1.0]
         r4_1 = sim_1["resources_4d"]
         return {
@@ -572,37 +723,95 @@ def run_capacity_probe(
             "node_telemetry": sim_1.get("node_telemetry", {}),
             "physical_nodes": r4_1.get("physical_nodes", []),
             "resource_shortfalls": r4_1.get("resource_shortfalls", []),
+            "probe_ceiling_reached": False,
+            "saturation_diagnosis": "Fleet is physically unschedulable or has local OOM; resolve shortfalls first.",
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
 
-    # Round 1: Parallel 6-point geometric load ladder
-    raw_ladder = [0.35, 0.70, 1.0, 1.6, 2.5, 4.0] if has_llm else [0.40, 0.80, 1.0, 1.8, 3.0, 4.8]
-    ladder = sorted(set(round(min(cap_mult, m), 3) for m in raw_ladder))
-    _eval_batch(ladder)
+    def _bracket() -> Tuple[Optional[float], Optional[float]]:
+        ordered_now = sorted(evaluated.items(), key=lambda kv: kv[0])
+        p_list = [m for m, (pt, _) in ordered_now if pt["meets_sla"]]
+        f_list = [m for m, (pt, _) in ordered_now if not pt["meets_sla"]]
+        lp = max(p_list) if p_list else None
+        hf = min((m for m in f_list if (lp is None or m > lp)), default=(min(f_list) if f_list else None))
+        return lp, hf
 
-    # Identify bracket [low_pass, high_fail] from Round 1
-    ordered_1 = sorted(evaluated.items(), key=lambda kv: kv[0])
-    passing = [m for m, (pt, _) in ordered_1 if pt["meets_sla"]]
-    failing = [m for m, (pt, _) in ordered_1 if not pt["meets_sla"]]
-    low_pass = max(passing) if passing else None
-    high_fail = min((m for m in failing if (low_pass is None or m > low_pass)), default=(min(failing) if failing else None))
+    # Round 1: Smart 6-point geometric ladder guided by O(1) physical service-rate hint.
+    # Avoids wasting time simulating 20x-oversaturated queues (e.g. GR-OneRec) AND jumps straight
+    # toward high-QPS knees in 1 parallel wave when current QPS is far below true capacity!
+    base_total_qps = max(base_lc + base_feed, 0.5)
+    hint_qps = _estimate_capacity_hint_qps(v2_chk, has_llm=has_llm)
+    if hint_qps is not None and hint_qps > 0.0:
+        hint_mult = max(min_mult, min(cap_mult, hint_qps / base_total_qps))
+        if hint_mult < 0.35:
+            # Current load is ALREADY far above a hard physical bottleneck (e.g., GR-OneRec @ 100% traffic):
+            # bracket right around the true bottleneck instead of exploding queues at 4x..7.5x!
+            raw_ladder = [
+                max(min_mult, hint_mult * 0.35),
+                max(min_mult, hint_mult * 0.65),
+                max(min_mult, hint_mult * 0.95),
+                max(min_mult, hint_mult * 1.40),
+                min(1.0, max(min_mult, hint_mult * 2.50)),
+                1.0,
+            ]
+        elif hint_mult > 6.5 and not has_llm:
+            # Current load is below 0-LLM capacity: stretch Round 1 safely up to min(cap_mult, 14x)
+            # (never launching an extreme 64x queue explosion in Round 1; Round 2a still expands further if needed!)
+            hi = min(cap_mult, min(14.0, max(7.5, hint_mult * 1.15)))
+            raw_ladder = [
+                0.5,
+                1.0,
+                min(cap_mult, max(2.0, hi ** 0.35)),
+                min(cap_mult, max(4.0, hi ** 0.62)),
+                min(cap_mult, max(6.5, hi ** 0.84)),
+                hi,
+            ]
+        else:
+            raw_ladder = [0.35, 0.70, 1.0, 1.8, 3.2, 5.5] if has_llm else [0.35, 0.75, 1.0, 2.0, 4.0, 7.5]
+    else:
+        raw_ladder = [0.35, 0.70, 1.0, 1.8, 3.2, 5.5] if has_llm else [0.35, 0.75, 1.0, 2.0, 4.0, 7.5]
+    ladder = sorted(set(round(max(min_mult, min(cap_mult, m)), 4) for m in raw_ladder))
+    est_total_points = len(ladder) + 2
+    _eval_batch(ladder, f"Initial load sweep ({len(ladder)} QPS points)")
 
-    # Round 2: Parallel 2-point trisection refinement (or downward/upward extension if unbracketed)
-    if low_pass is not None and high_fail is not None and (high_fail - low_pass) / max(low_pass, 1e-6) > 0.12:
-        m1 = round(low_pass + (high_fail - low_pass) / 3.0, 3)
-        m2 = round(low_pass + 2.0 * (high_fail - low_pass) / 3.0, 3)
-        _eval_batch([m1, m2])
-    elif low_pass is None and high_fail is not None:
-        _eval_batch([max(0.06, round(high_fail * 0.25, 3)), max(0.10, round(high_fail * 0.50, 3))])
-    elif high_fail is None and low_pass is not None and low_pass < cap_mult - 0.1:
-        _eval_batch([min(cap_mult, round(low_pass * 1.6, 3)), min(cap_mult, round(low_pass * 2.4, 3))])
+    low_pass, high_fail = _bracket()
+
+    # Round 2a: Adaptive UPWARD exponential expansion until SLA breaks or cap_mult reached!
+    expand_round = 0
+    while high_fail is None and low_pass is not None and low_pass < cap_mult * 0.98 and expand_round < 4:
+        expand_round += 1
+        m_a = min(cap_mult, round(low_pass * 2.0, 3))
+        m_b = min(cap_mult, round(low_pass * 4.0, 3))
+        batch = sorted(set([m_a, m_b]))
+        est_total_points = completed_points + len(batch) + 2
+        _eval_batch(batch, f"Expanding upward (round {expand_round}: up to {round((base_lc+base_feed)*m_b,0):.0f} QPS)")
+        low_pass, high_fail = _bracket()
+
+    # Round 2b: Adaptive DOWNWARD halving until passing knee found (crucial for GR-OneRec low-QPS ceiling!)
+    contract_round = 0
+    while low_pass is None and high_fail is not None and high_fail > min_mult * 1.25 and contract_round < 4:
+        contract_round += 1
+        m_a = max(min_mult, round(high_fail * 0.45, 4))
+        m_b = max(min_mult, round(high_fail * 0.18, 4))
+        batch = sorted(set([m_b, m_a]))
+        est_total_points = completed_points + len(batch) + 2
+        _eval_batch(batch, f"Probing lower QPS for SLA knee (round {contract_round})")
+        low_pass, high_fail = _bracket()
+
+    # Round 3: Parallel trisection refinement around [low_pass, high_fail]
+    for ref_round in range(2):
+        if low_pass is not None and high_fail is not None and (high_fail - low_pass) / max(low_pass, 1e-6) > 0.10:
+            m1 = round(low_pass + (high_fail - low_pass) / 3.0, 4)
+            m2 = round(low_pass + 2.0 * (high_fail - low_pass) / 3.0, 4)
+            est_total_points = completed_points + 2
+            _eval_batch([m1, m2], f"Refining SLA knee (pass {ref_round + 1})")
+            low_pass, high_fail = _bracket()
+        else:
+            break
 
     ordered = sorted(evaluated.items(), key=lambda kv: kv[1][0]["offered_qps"])
     load_curve = [pt for _, (pt, _) in ordered]
-    passing_all = [m for m, (pt, _) in ordered if pt["meets_sla"]]
-    failing_all = [m for m, (pt, _) in ordered if not pt["meets_sla"]]
-    low_pass = max(passing_all) if passing_all else None
-    high_fail = min((m for m in failing_all if (low_pass is None or m > low_pass)), default=(min(failing_all) if failing_all else None))
+    low_pass, high_fail = _bracket()
 
     pt_1, sim_1 = evaluated.get(1.0, ordered[0][1])
     is_pure = bool(sim_1["kpis"].get("is_pure_recsys", False))
@@ -628,6 +837,29 @@ def run_capacity_probe(
         cost_1k = 0.0
 
     bns = analyze_bottlenecks(knee_sim, top_k=3)
+    probe_ceiling_reached = high_fail is None and low_pass is not None and low_pass >= cap_mult * 0.95
+
+    # Build human-readable saturation explanation (especially helpful when GR-OneRec flattens Goodput!)
+    sat_diag: Optional[str] = None
+    if probe_ceiling_reached:
+        sat_diag = (
+            f"All probed loads up to {max_qps:.0f} QPS still met SLA ({sla_target_ms:.0f} ms). "
+            f"True cluster capacity exceeds probe ceiling ({cap_mult:.0f}x)."
+        )
+    elif bns and bns[0].get("component_kind") == "gr_onerec":
+        gr_nodes = [n for n in dag_nodes if n.get("kind") == "gr_onerec" and n.get("enabled", True)]
+        gr_reps = sum(int((n.get("params") or {}).get("num_replicas", blueprint_dict.get("num_gr_replicas", 1))) for n in gr_nodes)
+        gr_bw = int(((gr_nodes[0].get("params") or {}).get("beam_width", blueprint_dict.get("gr_beam_width", 16)))) if gr_nodes else 16
+        sat_diag = (
+            f"GR-OneRec ({gr_reps} GPU, beam={gr_bw}) caps throughput (~{max(max_qps, 6.0 * max(gr_reps, 1)):.1f} QPS ceiling): "
+            f"above this ceiling, completed Goodput plateaus/drops while queue latency rises linearly. "
+            f"Fix: add GR replicas, lower beam width (8/4), set GR traffic_fraction < 100%, add Soft Timeout, or place GR on faster GPUs (RTX 4090 / A100)."
+        )
+    elif max_qps <= 0.0:
+        sat_diag = (
+            f"Even minimum probed load ({ordered[0][1][0]['offered_qps']:.1f} QPS, p99={ordered[0][1][0]['p99_ms']:.1f} ms) "
+            f"exceeded SLA ({sla_target_ms:.0f} ms) — single-request compute latency already exceeds SLA target."
+        )
 
     return {
         "is_pure_recsys": is_pure,
@@ -646,6 +878,8 @@ def run_capacity_probe(
         "node_telemetry": knee_sim.get("node_telemetry", {}),
         "physical_nodes": knee_sim["resources_4d"].get("physical_nodes", []),
         "resource_shortfalls": knee_sim["resources_4d"].get("resource_shortfalls", []),
+        "probe_ceiling_reached": probe_ceiling_reached,
+        "saturation_diagnosis": sat_diag,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
 

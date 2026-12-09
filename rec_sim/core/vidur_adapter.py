@@ -36,6 +36,24 @@ def _slugify_model(model_name: str) -> str:
     return slug
 
 
+def _fast_interp(x: float, xs: Tuple[float, ...], ys: Tuple[float, ...]) -> float:
+    """Exact piecewise-linear scalar interpolation matching np.interp with ~30x lower overhead."""
+    if x <= xs[0]:
+        return ys[0]
+    n = len(xs)
+    if x >= xs[n - 1]:
+        return ys[n - 1]
+    for i in range(1, n):
+        if x <= xs[i]:
+            x0 = xs[i - 1]
+            x1 = xs[i]
+            if x1 == x0:
+                return ys[i]
+            t = (x - x0) / (x1 - x0)
+            return ys[i - 1] + t * (ys[i] - ys[i - 1])
+    return ys[n - 1]
+
+
 def _mape(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     denom = np.maximum(np.abs(y_true), 1e-6)
     return float(np.mean(np.abs(y_true - y_pred) / denom) * 100.0)
@@ -258,18 +276,42 @@ class SmallLLMPredictor:
         recomp_df = self.kv_df.drop_duplicates(subset=["context_len"]).sort_values("context_len")
         self._recomp_ctx = recomp_df["context_len"].to_numpy(dtype=np.float64)
         self._recomp_ms = recomp_df["recompute_p50_ms"].to_numpy(dtype=np.float64)
+        self._recomp_ctx_t = tuple(float(v) for v in self._recomp_ctx)
+        self._recomp_ms_t = tuple(float(v) for v in self._recomp_ms)
         self._prefix_hit_ms = float(recomp_df["prefix_hit_resume_p50_ms"].median())
 
     def predict_prefill_ms(self, batch_size: int, prompt_len: int) -> float:
-        bs = max(int(batch_size), 1)
-        plen = max(int(prompt_len), 1)
-        return self.prefill_reg.predict_one(self._prefill_features(float(bs), float(plen)))
+        bs = float(batch_size if batch_size > 1 else 1)
+        plen = float(prompt_len if prompt_len > 1 else 1)
+        c = self.prefill_reg._lin_coef_tuple
+        if c is not None:
+            val = (
+                self.prefill_reg._lin_intercept
+                + c[0] * bs
+                + c[1] * plen
+                + c[2] * (bs * plen)
+                + c[3] * (bs * plen * plen * 1e-6)
+            )
+            return val if val > 0.05 else 0.05
+        return self.prefill_reg.predict_one(self._prefill_features(bs, plen))
 
     def predict_decode_step_ms(self, batch_size: int, avg_context_len: float) -> float:
         """Predict wall-clock duration of one continuous-batching decode step across `batch_size` sequences."""
-        bs = max(int(batch_size), 1)
-        clen = max(float(avg_context_len), 16.0)
-        return self.decode_step_reg.predict_one(self._decode_features(float(bs), clen))
+        bs = float(batch_size if batch_size > 1 else 1)
+        clen = float(avg_context_len)
+        if clen < 16.0:
+            clen = 16.0
+        c = self.decode_step_reg._lin_coef_tuple
+        if c is not None:
+            val = (
+                self.decode_step_reg._lin_intercept
+                + c[0] * bs
+                + c[1] * clen
+                + c[2] * (bs * clen)
+                + c[3] * math.log1p(bs)
+            )
+            return val if val > 0.05 else 0.05
+        return self.decode_step_reg.predict_one(self._decode_features(bs, clen))
 
     def predict_iteration_ms(
         self,
@@ -302,8 +344,8 @@ class SmallLLMPredictor:
         if context_len <= 0:
             return 0.0
         # Interpolate/extrapolate smoothly using fitted prefill predictor anchored on KV recompute grid
-        if self._recomp_ctx[0] <= context_len <= self._recomp_ctx[-1]:
-            return float(np.interp(float(context_len), self._recomp_ctx, self._recomp_ms))
+        if self._recomp_ctx_t[0] <= context_len <= self._recomp_ctx_t[-1]:
+            return _fast_interp(float(context_len), self._recomp_ctx_t, self._recomp_ms_t)
         return self.predict_prefill_ms(batch_size=1, prompt_len=context_len)
 
     def predict_kv_offload_d2h_ms(self, num_tokens: int) -> float:
@@ -520,67 +562,109 @@ class OrchestratorLatencyModel:
         )
         self._rtt_p50 = self.slice["rpc_roundtrip_p50_ms"].to_numpy(dtype=np.float64)
         self._rtt_p99 = self.slice["rpc_roundtrip_p99_ms"].to_numpy(dtype=np.float64)
+        # Pure-Python tuples for ~30x faster scalar interpolation in the DES hot loop
+        self._xs_t = tuple(float(v) for v in self._xs)
+        self._tot_p50_t = tuple(float(v) for v in self._tot_p50)
+        self._tot_p90_t = tuple(float(v) for v in self._tot_p90)
+        self._tot_p99_t = tuple(float(v) for v in self._tot_p99)
+        self._loc_p50_t = tuple(float(v) for v in self._loc_p50)
+        self._loc_p99_t = tuple(float(v) for v in self._loc_p99)
+        self._rtt_p50_t = tuple(float(v) for v in self._rtt_p50)
+        self._rtt_p99_t = tuple(float(v) for v in self._rtt_p99)
 
     def predict_stats_ms(self, current_qps: float) -> Tuple[float, float, float]:
-        q = float(max(current_qps, 1.0))
-        xs, p50s, p90s, p99s = self._xs, self._tot_p50, self._tot_p90, self._tot_p99
+        q = float(current_qps) if current_qps > 1.0 else 1.0
+        xs = self._xs_t
         if q <= xs[-1]:
             return (
-                float(np.interp(q, xs, p50s)),
-                float(np.interp(q, xs, p90s)),
-                float(np.interp(q, xs, p99s)),
+                _fast_interp(q, xs, self._tot_p50_t),
+                _fast_interp(q, xs, self._tot_p90_t),
+                _fast_interp(q, xs, self._tot_p99_t),
             )
         # Beyond 500 QPS, control-plane queueing grows superlinearly on a single Python event loop
         overload = q / xs[-1]
-        return float(p50s[-1] * overload), float(p90s[-1] * overload**1.5), float(p99s[-1] * overload**2)
+        return (
+            self._tot_p50_t[-1] * overload,
+            self._tot_p90_t[-1] * (overload**1.5),
+            self._tot_p99_t[-1] * (overload**2),
+        )
 
     def sample_overhead_ms(self, current_qps: float, rng: np.random.Generator) -> float:
         p50, p90, p99 = self.predict_stats_ms(current_qps)
         u = float(rng.random())
         if u < 0.90:
-            ratio = max(p90 / max(p50, 1e-6), 1.02)
-            sigma = float(np.clip(np.log(ratio) / 1.28155, 0.02, 0.8))
-            return float(np.clip(p50 * np.exp(rng.normal(0.0, sigma)), 0.2, p99 * 1.5))
+            ratio = p90 / (p50 if p50 > 1e-6 else 1e-6)
+            if ratio < 1.02:
+                ratio = 1.02
+            sigma = math.log(ratio) / 1.28155
+            if sigma < 0.02:
+                sigma = 0.02
+            elif sigma > 0.8:
+                sigma = 0.8
+            val = p50 * math.exp(float(rng.normal(0.0, sigma)))
+            hi = p99 * 1.5
+            return 0.2 if val < 0.2 else (hi if val > hi else val)
         # Capture upper-tail event loop spikes (e.g., http_json @ 500 QPS p99=50.85ms)
-        return float(rng.uniform(p90, max(p99, p90 + 0.1)))
+        return float(rng.uniform(p90, p99 if p99 > p90 + 0.1 else p90 + 0.1))
 
     def predict_local_control_stats_ms(self, current_qps: float) -> Tuple[float, float]:
         """Predict local JSON parse + prompt assembly latency (p50, p99) strictly excluding RPC RTT."""
-        q = float(max(current_qps, 1.0))
-        xs, p50s, p99s = self._xs, self._loc_p50, self._loc_p99
+        q = float(current_qps) if current_qps > 1.0 else 1.0
+        xs = self._xs_t
         if q <= xs[-1]:
-            return float(np.interp(q, xs, p50s)), float(np.interp(q, xs, p99s))
+            return _fast_interp(q, xs, self._loc_p50_t), _fast_interp(q, xs, self._loc_p99_t)
         overload = q / xs[-1]
-        return float(p50s[-1] * overload), float(p99s[-1] * overload)
+        return self._loc_p50_t[-1] * overload, self._loc_p99_t[-1] * overload
 
     def sample_local_control_ms(self, current_qps: float, rng: np.random.Generator) -> float:
         """Sample local JSON encode/decode + prompt assembly time (symmetric with live orchestrator)."""
         p50, p99 = self.predict_local_control_stats_ms(current_qps)
-        ratio = max(p99 / max(p50, 1e-6), 1.05)
-        sigma = float(np.clip(np.log(ratio) / 2.326347874, 0.02, 0.8))
-        val = float(p50 * np.exp(rng.normal(0.0, sigma)))
-        return float(np.clip(val, 0.005, max(p99 * 1.5, p50 * 2.0)))
+        ratio = p99 / (p50 if p50 > 1e-6 else 1e-6)
+        if ratio < 1.05:
+            ratio = 1.05
+        sigma = math.log(ratio) / 2.326347874
+        if sigma < 0.02:
+            sigma = 0.02
+        elif sigma > 0.8:
+            sigma = 0.8
+        val = p50 * math.exp(float(rng.normal(0.0, sigma)))
+        hi = p99 * 1.5
+        alt_hi = p50 * 2.0
+        if alt_hi > hi:
+            hi = alt_hi
+        return 0.005 if val < 0.005 else (hi if val > hi else val)
 
     def predict_rpc_rtt_stats_ms(self, current_qps: float) -> Tuple[float, float]:
         """Predict single-hop RPC round-trip overhead (p50, p99) for remote tool servers."""
-        q = float(max(current_qps, 1.0))
-        xs, p50s, p99s = self._xs, self._rtt_p50, self._rtt_p99
+        q = float(current_qps) if current_qps > 1.0 else 1.0
+        xs = self._xs_t
         if q <= xs[-1]:
-            return float(np.interp(q, xs, p50s)), float(np.interp(q, xs, p99s))
+            return _fast_interp(q, xs, self._rtt_p50_t), _fast_interp(q, xs, self._rtt_p99_t)
         overload = q / xs[-1]
-        return float(p50s[-1] * overload), float(p99s[-1] * (overload**1.5))
+        return self._rtt_p50_t[-1] * overload, self._rtt_p99_t[-1] * (overload**1.5)
 
     def sample_rpc_rtt_ms(self, current_qps: float, rng: np.random.Generator) -> float:
         """Sample client-observed single-hop RPC RTT (attributed symmetrically to remote tool latency)."""
         p50, p99 = self.predict_rpc_rtt_stats_ms(current_qps)
         u = float(rng.random())
         if u < 0.95:
-            ratio = max(p99 / max(p50, 1e-6), 1.05)
-            sigma = float(np.clip(np.log(ratio) / 2.326347874, 0.02, 0.7))
-            return float(np.clip(p50 * np.exp(rng.normal(0.0, sigma)), 0.15, max(p99 * 1.2, p50 * 2.0)))
+            ratio = p99 / (p50 if p50 > 1e-6 else 1e-6)
+            if ratio < 1.05:
+                ratio = 1.05
+            sigma = math.log(ratio) / 2.326347874
+            if sigma < 0.02:
+                sigma = 0.02
+            elif sigma > 0.7:
+                sigma = 0.7
+            val = p50 * math.exp(float(rng.normal(0.0, sigma)))
+            hi = p99 * 1.2
+            alt_hi = p50 * 2.0
+            if alt_hi > hi:
+                hi = alt_hi
+            return 0.15 if val < 0.15 else (hi if val > hi else val)
         # Upper 5% tail faithfully captures HTTP/JSON event-loop/socket spikes at high QPS (e.g., 50.7ms @ 500 QPS)
-        low_tail = max(p50, 0.55 * p99) if p99 > 3.0 * p50 else p50
-        return float(rng.uniform(low_tail, max(p99, low_tail + 0.2)))
+        low_tail = (p50 if p50 > 0.55 * p99 else 0.55 * p99) if p99 > 3.0 * p50 else p50
+        return float(rng.uniform(low_tail, p99 if p99 > low_tail + 0.2 else low_tail + 0.2))
 
 
 class HardwareCalibrationBundle:

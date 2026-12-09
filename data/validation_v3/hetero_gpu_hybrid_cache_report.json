@@ -1,0 +1,140 @@
+{
+  "calibrated_speedups_vs_v100s": {
+    "RTX4090-24GB": {
+      "llm_prefill": 2.165,
+      "llm_decode": 2.323,
+      "dlrm_hbm": 2.734,
+      "dlrm_dram": 2.3
+    }
+  },
+  "hybrid_hbm_cache_validation": {
+    "RTX4090-24GB": {
+      "n_points_total": 36,
+      "n_intermediate_points": 24,
+      "law_spearman_rho": 0.9939,
+      "law_pearson_r": 0.9923,
+      "law_median_abs_diff_ms": 0.0267,
+      "law_median_rel_err_pct": 9.0,
+      "grid_cross_harness_pearson_r": 0.9784,
+      "bs32_0to95_speedup_real": 14.69,
+      "bs32_0to95_speedup_law": 13.21
+    },
+    "V100S-32GB": {
+      "n_points_total": 36,
+      "n_intermediate_points": 24,
+      "law_spearman_rho": 0.9948,
+      "law_pearson_r": 0.9938,
+      "law_median_abs_diff_ms": 0.0453,
+      "law_median_rel_err_pct": 8.04,
+      "grid_cross_harness_pearson_r": 0.995,
+      "bs32_0to95_speedup_real": 14.4,
+      "bs32_0to95_speedup_law": 11.42
+    }
+  },
+  "rtx4090_216pt_dlrm_cross_gpu_validation": {
+    "n_points": 216,
+    "spearman_rho": 0.9933,
+    "pearson_r": 0.9946,
+    "overall_median_rel_err_pct": 5.68,
+    "hbm_108pt_median_rel_err_pct": 4.77,
+    "host_dram_108pt_median_rel_err_pct": 6.48
+  },
+  "llm_3b_cross_gpu_measured": [
+    {
+      "timestamp_utc": "2026-12-09T08:46:25Z",
+      "slurm_job_id": 232017,
+      "host": "gpu23",
+      "gpu_id": "V100S-32GB",
+      "gpu_name": "Tesla V100S-PCIE-32GB",
+      "workload": "llm_3b_prefill_512",
+      "param": 512,
+      "p50_ms": 60.917,
+      "p99_ms": 61.904,
+      "achieved_qps": 16.42
+    },
+    {
+      "timestamp_utc": "2026-12-09T08:46:26Z",
+      "slurm_job_id": 232017,
+      "host": "gpu23",
+      "gpu_id": "V100S-32GB",
+      "gpu_name": "Tesla V100S-PCIE-32GB",
+      "workload": "llm_3b_decode_bs1",
+      "param": 1,
+      "p50_ms": 32.028,
+      "p99_ms": 34.406,
+      "achieved_qps": 31.22
+    },
+    {
+      "timestamp_utc": "2026-12-09T08:46:26Z",
+      "slurm_job_id": 232017,
+      "host": "gpu23",
+      "gpu_id": "V100S-32GB",
+      "gpu_name": "Tesla V100S-PCIE-32GB",
+      "workload": "llm_3b_decode_bs8",
+      "param": 8,
+      "p50_ms": 33.009,
+      "p99_ms": 33.169,
+      "achieved_qps": 242.36
+    },
+    {
+      "timestamp_utc": "2026-12-09T08:46:27Z",
+      "slurm_job_id": 232017,
+      "host": "gpu23",
+      "gpu_id": "V100S-32GB",
+      "gpu_name": "Tesla V100S-PCIE-32GB",
+      "workload": "llm_3b_decode_bs16",
+      "param": 16,
+      "p50_ms": 33.065,
+      "p99_ms": 33.165,
+      "achieved_qps": 483.9
+    },
+    {
+      "timestamp_utc": "2026-12-09T09:02:23Z",
+      "slurm_job_id": 232016,
+      "host": "gpu17",
+      "gpu_id": "RTX4090-24GB",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "workload": "llm_3b_prefill_512",
+      "param": 512,
+      "p50_ms": 28.134,
+      "p99_ms": 29.189,
+      "achieved_qps": 35.54
+    },
+    {
+      "timestamp_utc": "2026-12-09T09:02:23Z",
+      "slurm_job_id": 232016,
+      "host": "gpu17",
+      "gpu_id": "RTX4090-24GB",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "workload": "llm_3b_decode_bs1",
+      "param": 1,
+      "p50_ms": 13.788,
+      "p99_ms": 13.907,
+      "achieved_qps": 72.53
+    },
+    {
+      "timestamp_utc": "2026-12-09T09:02:25Z",
+      "slurm_job_id": 232016,
+      "host": "gpu17",
+      "gpu_id": "RTX4090-24GB",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "workload": "llm_3b_decode_bs8",
+      "param": 8,
+      "p50_ms": 14.062,
+      "p99_ms": 16.057,
+      "achieved_qps": 568.91
+    },
+    {
+      "timestamp_utc": "2026-12-09T09:02:25Z",
+      "slurm_job_id": 232016,
+      "host": "gpu17",
+      "gpu_id": "RTX4090-24GB",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "workload": "llm_3b_decode_bs16",
+      "param": 16,
+      "p50_ms": 14.538,
+      "p99_ms": 15.369,
+      "achieved_qps": 1100.55
+    }
+  ]
+}

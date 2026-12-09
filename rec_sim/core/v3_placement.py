@@ -117,7 +117,9 @@ def audit_4d_resources_v3(
                         "action": f"Increase gpus_per_node >= {gpr} or reduce gpus_per_replica.",
                     }
                 )
-            gpu_alloc[lid] = int(lspec.num_replicas) * gpr
+            mix = getattr(lspec, "gpu_mix", None) or {}
+            eff_reps = sum(int(v) for v in mix.values() if int(v) > 0) or int(lspec.num_replicas)
+            gpu_alloc[lid] = eff_reps * gpr
             est_w = 14.24 if "7b" in lspec.model_name.lower() else 5.79
             if float(hw.gpu_hbm_gb) * 0.92 < (est_w + 1.45):
                 shortfalls.append(
@@ -153,7 +155,9 @@ def audit_4d_resources_v3(
                         "message": f"{gid} requests {gpr} GPUs/replica > gpus_per_node ({gpn}).",
                     }
                 )
-            gpu_alloc[gid] = int(gspec.num_replicas) * gpr
+            mix = getattr(gspec, "gpu_mix", None) or {}
+            eff_reps = sum(int(v) for v in mix.values() if int(v) > 0) or int(gspec.num_replicas)
+            gpu_alloc[gid] = eff_reps * gpr
 
     for did, dspec in dlrm_instances.items():
         gpu_alloc[did] = dspec.total_gpus
@@ -310,11 +314,73 @@ def audit_4d_resources_v3(
             fp = hw_adj.compute_cluster_footprint(total_gpus, min_gpu_nodes=min_gpu_nodes)
             n_gpu_nodes = int(fp["num_gpu_nodes"])
 
-    # Check fleet-level GPU deficit in fixed_fleet mode
-    provisioned_gpus = n_gpu_nodes * gpn
-    fleet_gpu_deficit = max(0, total_gpus - provisioned_gpus) if is_fixed else 0
+    # Check fleet-level GPU deficit in fixed_fleet mode (supports heterogeneous GPU node groups!)
+    eff_gpu_groups = hw.effective_gpu_groups(total_gpus=total_gpus, min_gpu_nodes=(max_gpu_pin + 1 if not is_fixed and max_gpu_pin >= 0 else 0))
+    # In auto_provision mode with no explicit gpu_node_groups, auto-provision nodes matching component-requested GPU types!
+    if (not is_fixed) and (not hw.gpu_node_groups) and total_gpus > 0:
+        from rec_sim.core.v2_resources import GPU_DEFAULT_HBM_GB, GPU_DEFAULT_INTERCONNECT, GPUNodeGroupSpec
+
+        req_by_gt: Dict[str, int] = {}
+        default_gt = str(hw.gpu_type or "V100S-32GB")
+        for lid, lspec in llm_instances.items():
+            if lspec.gpu_mix:
+                for gt, cnt in lspec.gpu_mix.items():
+                    if int(cnt) > 0:
+                        req_by_gt[str(gt)] = req_by_gt.get(str(gt), 0) + int(cnt) * max(1, int(lspec.gpus_per_replica))
+            else:
+                gt = str(lspec.gpu_type or default_gt)
+                req_by_gt[gt] = req_by_gt.get(gt, 0) + int(lspec.num_replicas) * max(1, int(lspec.gpus_per_replica))
+        for gid, gspec in gr_instances.items():
+            if not gspec.enabled:
+                continue
+            if gspec.gpu_mix:
+                for gt, cnt in gspec.gpu_mix.items():
+                    if int(cnt) > 0:
+                        req_by_gt[str(gt)] = req_by_gt.get(str(gt), 0) + int(cnt) * max(1, int(gspec.gpus_per_replica))
+            else:
+                gt = str(gspec.gpu_type or default_gt)
+                req_by_gt[gt] = req_by_gt.get(gt, 0) + int(gspec.num_replicas) * max(1, int(gspec.gpus_per_replica))
+        for did, dspec in dlrm_instances.items():
+            if dspec.gpu_mix:
+                for gt, cnt in dspec.gpu_mix.items():
+                    if int(cnt) > 0:
+                        req_by_gt[str(gt)] = req_by_gt.get(str(gt), 0) + int(cnt) * max(1, int(dspec.mp_shards))
+            else:
+                gt = str(dspec.gpu_type or default_gt)
+                req_by_gt[gt] = req_by_gt.get(gt, 0) + int(dspec.total_gpus)
+        for cid, cspec in coarse_instances.items():
+            if cspec.enabled and cspec.device == "gpu":
+                req_by_gt[default_gt] = req_by_gt.get(default_gt, 0) + max(1, int(cspec.gpu_replicas))
+        for rid, rspec in reranker_instances.items():
+            if rspec.enabled and rspec.device == "gpu":
+                req_by_gt[default_gt] = req_by_gt.get(default_gt, 0) + max(1, int(rspec.gpu_replicas))
+
+        if req_by_gt and (len(req_by_gt) > 1 or default_gt not in req_by_gt):
+            auto_groups: List[GPUNodeGroupSpec] = []
+            for gt, g_need in req_by_gt.items():
+                n_nd = max(1, math.ceil(g_need / max(1, gpn)))
+                auto_groups.append(
+                    GPUNodeGroupSpec(
+                        group_id=f"auto_{gt.lower().replace('-', '_')}",
+                        gpu_type=gt,
+                        num_nodes=n_nd,
+                        gpus_per_node=gpn,
+                        gpu_hbm_gb=float(hw.gpu_hbm_gb if gt == default_gt else GPU_DEFAULT_HBM_GB.get(gt, 32.0)),
+                        cpu_cores_per_node=int(hw.gpu_node_cpu_cores),
+                        host_dram_gb_per_node=float(hw.gpu_node_host_dram_gb),
+                        pcie_agg_bw_gbps=float(hw.pcie_agg_bw_gbps),
+                        intra_node_interconnect=str(hw.intra_node_interconnect if gt == default_gt else GPU_DEFAULT_INTERCONNECT.get(gt, "pcie_gen4")),
+                        nic_gbps=float(hw.gpu_node_nic_gbps),
+                    )
+                )
+            eff_gpu_groups = auto_groups
+
+    provisioned_gpus = sum(int(g.num_nodes) * int(g.gpus_per_node) for g in eff_gpu_groups)
+    n_gpu_nodes = sum(int(g.num_nodes) for g in eff_gpu_groups)
+    is_hetero_gpu = len({g.gpu_type for g in eff_gpu_groups}) > 1 or bool(hw.gpu_node_groups)
+    fleet_gpu_deficit = max(0, total_gpus - provisioned_gpus) if (is_fixed or bool(hw.gpu_node_groups)) else 0
     if fleet_gpu_deficit > 0:
-        extra_gpu_nodes = math.ceil(fleet_gpu_deficit / gpn)
+        extra_gpu_nodes = math.ceil(fleet_gpu_deficit / max(1, gpn))
         shortfalls.append(
             {
                 "type": "gpu_deficit",
@@ -322,7 +388,7 @@ def audit_4d_resources_v3(
                 "extra_gpu_nodes_needed": extra_gpu_nodes,
                 "message": (
                     f"GPU 缺 {fleet_gpu_deficit} 张 (需求 {total_gpus} > 现有 {provisioned_gpus} 张)，"
-                    f"至少需增配 +{extra_gpu_nodes} 台 {gpn}×GPU Node。"
+                    f"至少需增配 +{extra_gpu_nodes} 台 GPU Node。"
                 ),
             }
         )
@@ -332,44 +398,53 @@ def audit_4d_resources_v3(
                 "node": "control_plane",
                 "title": f"Fixed Fleet GPU Shortfall: Need {total_gpus} GPUs, Have {provisioned_gpus} (Deficit {fleet_gpu_deficit})",
                 "detail": (
-                    f"Current fixed fleet ({n_gpu_nodes} GPU nodes × {gpn} GPUs/node = {provisioned_gpus} GPUs) "
+                    f"Current fixed fleet ({n_gpu_nodes} GPU nodes = {provisioned_gpus} GPUs) "
                     f"cannot fit {total_gpus} requested GPUs."
                 ),
                 "action": f"Add +{extra_gpu_nodes} GPU Node(s) in Cluster HW, reduce replicas/shards, or switch to Auto-Provision.",
             }
         )
 
-    # 3. Initialize explicit physical host states
-    gpu_nodes: List[Dict[str, Any]] = [
-        {
-            "node_id": f"gpu_node_{i}",
-            "node_type": "gpu",
-            "gpus_used": 0,
-            "gpus_cap": gpn,
-            "cpu_used": 0,
-            "cpu_cap": int(hw.gpu_node_cpu_cores),
-            "dram_cap": float(hw.gpu_node_host_dram_gb),
-            "os_dram": 16.0,
-            "mandatory_dram": 16.0,
-            "kv_req_dram": 0.0,
-            "kv_req_by_llm": {},
-            "pcie_active_gpus": 0,
-            "instances": [],
-            "dram_breakdown": {
-                "os_reserve": 16.0,
-                "dlrm_host_emb": 0.0,
-                "gpu_proc_dram": 0.0,
-                "kv_offload_pool": 0.0,
-                "ann_index": 0.0,
-                "feature_store": 0.0,
-                "remote_ps": 0.0,
-                "coarse_and_rerank": 0.0,
-                "custom_stages": 0.0,
-                "feed_cache": 0.0,
-            },
-        }
-        for i in range(n_gpu_nodes)
-    ]
+    # 3. Initialize explicit physical host states (homogeneous OR heterogeneous GPU node groups!)
+    gpu_nodes: List[Dict[str, Any]] = []
+    g_global_idx = 0
+    for grp in eff_gpu_groups:
+        for _ in range(int(grp.num_nodes)):
+            gpu_nodes.append(
+                {
+                    "node_id": f"gpu_node_{g_global_idx}",
+                    "node_type": "gpu",
+                    "gpu_type": str(grp.gpu_type),
+                    "gpu_hbm_gb": float(grp.gpu_hbm_gb),
+                    "group_id": str(grp.group_id),
+                    "interconnect": str(grp.intra_node_interconnect),
+                    "pcie_agg_bw_gbps": float(grp.pcie_agg_bw_gbps),
+                    "gpus_used": 0,
+                    "gpus_cap": int(grp.gpus_per_node),
+                    "cpu_used": 0,
+                    "cpu_cap": int(grp.cpu_cores_per_node),
+                    "dram_cap": float(grp.host_dram_gb_per_node),
+                    "os_dram": 16.0,
+                    "mandatory_dram": 16.0,
+                    "kv_req_dram": 0.0,
+                    "kv_req_by_llm": {},
+                    "pcie_active_gpus": 0,
+                    "instances": [],
+                    "dram_breakdown": {
+                        "os_reserve": 16.0,
+                        "dlrm_host_emb": 0.0,
+                        "gpu_proc_dram": 0.0,
+                        "kv_offload_pool": 0.0,
+                        "ann_index": 0.0,
+                        "feature_store": 0.0,
+                        "remote_ps": 0.0,
+                        "coarse_and_rerank": 0.0,
+                        "custom_stages": 0.0,
+                        "feed_cache": 0.0,
+                    },
+                }
+            )
+            g_global_idx += 1
     cpu_nodes: List[Dict[str, Any]] = [
         {
             "node_id": f"cpu_node_{i}",
@@ -400,6 +475,7 @@ def audit_4d_resources_v3(
 
     all_hosts: List[Dict[str, Any]] = gpu_nodes + cpu_nodes
     instance_node_map: Dict[str, List[str]] = {}
+    instance_gpu_types: Dict[str, List[str]] = {}
     unplaced_instances: List[str] = []
 
     def _add_dram_bucket(nd: Dict[str, Any], bucket: str, gb: float) -> None:
@@ -417,6 +493,9 @@ def audit_4d_resources_v3(
         pinned_node_id: Optional[str],
         kv_llm_req: Optional[Tuple[int, float]] = None,
         extra_proc_dram_gb: float = 0.0,
+        preferred_gpu_type: Optional[str] = None,
+        gpu_mix: Optional[Dict[str, int]] = None,
+        gpus_per_replica: int = 1,
     ) -> List[str]:
         if gpus_needed <= 0:
             return []
@@ -424,8 +503,9 @@ def audit_4d_resources_v3(
             unplaced_instances.append(inst_id)
             return []
         assigned: List[str] = []
+        rep_gpu_types: List[str] = []
         pin_idx = _parse_node_index(pinned_node_id, "gpu_node_")
-        if pin_idx is not None and 0 <= pin_idx < n_gpu_nodes:
+        if pin_idx is not None and 0 <= pin_idx < n_gpu_nodes and not gpu_mix:
             nd = gpu_nodes[pin_idx]
             nd["gpus_used"] += gpus_needed
             nd["cpu_used"] += cpu_needed
@@ -440,29 +520,69 @@ def audit_4d_resources_v3(
             if inst_id not in nd["instances"]:
                 nd["instances"].append(inst_id)
             assigned.append(nd["node_id"])
+            rep_gpu_types.extend([nd["gpu_type"]] * max(1, gpus_needed // max(1, gpus_per_replica)))
             instance_node_map[inst_id] = assigned
+            instance_gpu_types[inst_id] = rep_gpu_types
             return assigned
 
-        rem_gpus = gpus_needed
+        # Build list of (target_gpu_type_or_None, gpus_for_slice)
+        slices: List[Tuple[Optional[str], int]] = []
+        if gpu_mix:
+            clean_mix = {str(k): int(v) for k, v in gpu_mix.items() if int(v) > 0}
+            if clean_mix:
+                for gt, n_rep in clean_mix.items():
+                    slices.append((gt, n_rep * max(1, gpus_per_replica)))
+        if not slices:
+            slices.append((preferred_gpu_type if preferred_gpu_type else None, gpus_needed))
+
+        total_slice_gpus = max(1, sum(g for _, g in slices))
         alloc_per_node: List[Tuple[int, int]] = []
-        while rem_gpus > 0:
-            best_idx = min(
-                range(n_gpu_nodes),
-                key=lambda i: (
-                    0 if gpu_nodes[i]["gpus_used"] < gpu_nodes[i]["gpus_cap"] else 1,
-                    gpu_nodes[i]["gpus_used"] / max(1, gpu_nodes[i]["gpus_cap"]),
-                    gpu_nodes[i]["mandatory_dram"] / max(1.0, gpu_nodes[i]["dram_cap"]),
-                    i,
-                ),
-            )
-            free_slots = max(1, gpu_nodes[best_idx]["gpus_cap"] - gpu_nodes[best_idx]["gpus_used"])
-            take = min(rem_gpus, free_slots) if gpu_nodes[best_idx]["gpus_used"] < gpu_nodes[best_idx]["gpus_cap"] else rem_gpus
-            gpu_nodes[best_idx]["gpus_used"] += take
-            alloc_per_node.append((best_idx, take))
-            rem_gpus -= take
+
+        for req_gt, slice_gpus in slices:
+            if req_gt:
+                cand_indices = [i for i in range(n_gpu_nodes) if gpu_nodes[i]["gpu_type"] == req_gt]
+                if not cand_indices:
+                    shortfalls.append(
+                        {
+                            "type": "gpu_type_missing",
+                            "node_id": inst_id,
+                            "component_id": inst_id,
+                            "deficit": slice_gpus,
+                            "message": f"{inst_id} 需要 {slice_gpus} 张 {req_gt}，但机群中没有该型号 GPU 节点。",
+                        }
+                    )
+                    alerts.append(
+                        {
+                            "severity": "critical",
+                            "node": inst_id,
+                            "title": f"Missing GPU Type {req_gt} for {inst_id}",
+                            "detail": f"{inst_id} requested {slice_gpus}× {req_gt}, but no {req_gt} node group exists in Fleet & Nodes.",
+                            "action": f"Add a {req_gt} GPU Node Group in Fleet & Nodes or change {inst_id} GPU assignment.",
+                        }
+                    )
+                    cand_indices = list(range(n_gpu_nodes))
+            else:
+                cand_indices = list(range(n_gpu_nodes))
+
+            rem_gpus = slice_gpus
+            while rem_gpus > 0:
+                best_idx = min(
+                    cand_indices,
+                    key=lambda i: (
+                        0 if gpu_nodes[i]["gpus_used"] < gpu_nodes[i]["gpus_cap"] else 1,
+                        gpu_nodes[i]["gpus_used"] / max(1, gpu_nodes[i]["gpus_cap"]),
+                        gpu_nodes[i]["mandatory_dram"] / max(1.0, gpu_nodes[i]["dram_cap"]),
+                        i,
+                    ),
+                )
+                free_slots = max(1, gpu_nodes[best_idx]["gpus_cap"] - gpu_nodes[best_idx]["gpus_used"])
+                take = min(rem_gpus, free_slots) if gpu_nodes[best_idx]["gpus_used"] < gpu_nodes[best_idx]["gpus_cap"] else rem_gpus
+                gpu_nodes[best_idx]["gpus_used"] += take
+                alloc_per_node.append((best_idx, take))
+                rem_gpus -= take
 
         for idx, g_take in alloc_per_node:
-            frac = g_take / float(gpus_needed)
+            frac = g_take / float(total_slice_gpus)
             nd = gpu_nodes[idx]
             nd["cpu_used"] += max(1, int(round(cpu_needed * frac))) if cpu_needed > 0 else 0
             dram_part = host_dram_gb * frac
@@ -481,7 +601,10 @@ def audit_4d_resources_v3(
                 nd["instances"].append(inst_id)
             if nd["node_id"] not in assigned:
                 assigned.append(nd["node_id"])
+            n_reps_here = max(1, g_take // max(1, gpus_per_replica))
+            rep_gpu_types.extend([nd["gpu_type"]] * n_reps_here)
         instance_node_map[inst_id] = assigned
+        instance_gpu_types[inst_id] = rep_gpu_types
         return assigned
 
     def _place_cpu_workload(
@@ -638,6 +761,9 @@ def audit_4d_resources_v3(
                 pcie_active=(eff_pl == "host_dram"),
                 pinned_node_id=spec.physical_node_id,
                 extra_proc_dram_gb=extra_proc,
+                preferred_gpu_type=getattr(spec, "gpu_type", None),
+                gpu_mix=getattr(spec, "gpu_mix", None),
+                gpus_per_replica=max(1, int(spec.mp_shards)),
             )
             if eff_pl == "remote_ps":
                 _place_cpu_workload(
@@ -664,6 +790,9 @@ def audit_4d_resources_v3(
                 pinned_node_id=spec.physical_node_id,
                 kv_llm_req=(int(spec.num_replicas), req_kv) if req_kv > 0 else None,
                 extra_proc_dram_gb=extra_proc,
+                preferred_gpu_type=getattr(spec, "gpu_type", None),
+                gpu_mix=getattr(spec, "gpu_mix", None),
+                gpus_per_replica=gpr,
             )
         elif kind == "gr":
             gpr = max(1, int(getattr(spec, "gpus_per_replica", 1)))
@@ -678,6 +807,9 @@ def audit_4d_resources_v3(
                 pcie_active=False,
                 pinned_node_id=spec.physical_node_id,
                 extra_proc_dram_gb=extra_proc,
+                preferred_gpu_type=getattr(spec, "gpu_type", None),
+                gpu_mix=getattr(spec, "gpu_mix", None),
+                gpus_per_replica=gpr,
             )
         elif kind == "coarse":
             _place_gpu_workload(
@@ -963,6 +1095,8 @@ def audit_4d_resources_v3(
             PhysicalNodeReport(
                 node_id=nid,
                 node_type="gpu",
+                gpu_type=str(nd.get("gpu_type", hw.gpu_type)),
+                gpu_hbm_gb=float(nd.get("gpu_hbm_gb", hw.gpu_hbm_gb)),
                 gpus_used=int(nd["gpus_used"]),
                 gpus_capacity=int(nd["gpus_cap"]),
                 cpu_cores_used=int(nd["cpu_used"]),
@@ -1108,6 +1242,7 @@ def audit_4d_resources_v3(
     any_gpu_slot_oom = any(r.gpus_used > r.gpus_capacity for r in physical_reports if r.node_type == "gpu")
     any_llm_hbm_oom = any("LLM GPU HBM OOM" in a["title"] for a in alerts)
 
+    any_missing_gpu_type = any(sf.get("type") == "gpu_type_missing" for sf in shortfalls)
     schedulable = not (
         fleet_gpu_deficit > 0
         or single_replica_gpu_violation
@@ -1117,6 +1252,7 @@ def audit_4d_resources_v3(
         or any_gpu_dram_oom
         or any_cpu_dram_oom
         or any_llm_hbm_oom
+        or any_missing_gpu_type
     )
     is_feasible = schedulable and len(dlrm_oom_ids) == 0
 
@@ -1158,4 +1294,6 @@ def audit_4d_resources_v3(
         schedulable=schedulable,
         resource_shortfalls=shortfalls,
         cross_node_sharded_instances=cross_node_sharded,
+        instance_gpu_types=instance_gpu_types,
+        heterogeneous_gpu_pool=is_hetero_gpu,
     )

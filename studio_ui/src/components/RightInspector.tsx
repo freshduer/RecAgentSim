@@ -632,6 +632,41 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </Field>
             </div>
 
+            <Field label="DLRM Architecture Preset">
+              <div className="grid grid-cols-2 gap-1">
+                {[
+                  { label: 'DLRM-Base', patch: { interaction_arch: 'dot', emb_dim: 64, num_sparse_fields: 26, mlp_size: 'med', emb_table_gb: 16 } },
+                  { label: 'DCN-v2 Cross', patch: { interaction_arch: 'dcn_v2', emb_dim: 64, num_sparse_fields: 64, mlp_size: 'med', emb_table_gb: 48 } },
+                  { label: 'DIN-Seq (256G)', patch: { interaction_arch: 'din_attention', emb_dim: 128, num_sparse_fields: 64, mlp_size: 'large', emb_table_gb: 256, emb_placement: 'host_dram', hbm_cache_gb: 16, hbm_cache_hit_rate: 0.9 } },
+                  { label: 'Wukong / DHEN', patch: { interaction_arch: 'wukong', emb_dim: 128, num_sparse_fields: 128, mlp_size: 'large', emb_table_gb: 128 } },
+                ].map((pr) => (
+                  <button
+                    key={pr.label}
+                    type="button"
+                    onClick={() => {
+                      if (nodeObj) onUpdateNode(nodeObj.id, { params: { ...(nodeObj.params ?? {}), ...pr.patch } });
+                    }}
+                    className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-[#F7F8FA] hover:border-[#1D4ED8] text-[10px] font-medium text-[#111827] text-left truncate"
+                  >
+                    {pr.label}
+                  </button>
+                ))}
+              </div>
+            </Field>
+
+            <Field label="Feature Interaction Arch">
+              <select
+                value={String(params.interaction_arch ?? 'dot')}
+                onChange={(e) => setParam('interaction_arch', e.target.value)}
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs"
+              >
+                <option value="dot">Dot-Product DLRM (1.00× V100S Calibrated)</option>
+                <option value="dcn_v2">DCN-v2 Low-Rank CrossNet (1.28× dense)</option>
+                <option value="din_attention">DIN / DIEN Target-Attention (1.55× dense)</option>
+                <option value="wukong">Meta Wukong / DHEN Stacked FM (1.85× dense)</option>
+              </select>
+            </Field>
+
             <Field label="MLP Size">
               <select
                 value={dlrmMlp}
@@ -781,10 +816,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               label="GR-SID GPU Replicas"
               value={grReplicas}
               min={1}
-              max={24}
+              max={128}
               unit="GPUs"
               onChange={(v) => {
-                setParam('num_replicas', v);
+                if (nodeObj) {
+                  onUpdateNode(nodeObj.id, {
+                    params: { ...(nodeObj.params ?? {}), num_replicas: v, gpu_mix: {} },
+                  });
+                }
                 if (isDefaultId) {
                   onChangeBlueprint({
                     num_gr_replicas: v,
@@ -835,7 +874,131 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </Field>
             )}
 
-            <Field label="4-Layer SID Beam Width">
+            {/* GR-OneRec / Generative RecSys Model Architecture Controls */}
+            <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+                Generative RecSys Architecture
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                {[
+                  {
+                    label: 'TIGER-0.5B (Calib)',
+                    patch: { gr_arch: 'tiger_decoder_only', model_params_b: 0.5, sid_depth: 4, user_history_len: 256, trie_mode: 'python_trie', max_batch_size: 1, beam_width: 16 },
+                  },
+                  {
+                    label: 'OneRec-MoE (Fast)',
+                    patch: { gr_arch: 'onerec_enc_dec', model_params_b: 0.5, sid_depth: 4, user_history_len: 256, trie_mode: 'cpp_trie', max_batch_size: 4, beam_width: 8 },
+                  },
+                  {
+                    label: 'HSTU-0.3B (Ultra)',
+                    patch: { gr_arch: 'hstu_sequential', model_params_b: 0.3, sid_depth: 3, user_history_len: 256, trie_mode: 'none', max_batch_size: 8, beam_width: 8 },
+                  },
+                  {
+                    label: 'OneRec-1.5B (Lrg)',
+                    patch: { gr_arch: 'onerec_enc_dec', model_params_b: 1.5, sid_depth: 6, user_history_len: 512, trie_mode: 'cpp_trie', max_batch_size: 4, beam_width: 16 },
+                  },
+                ].map((pr) => (
+                  <button
+                    key={pr.label}
+                    type="button"
+                    onClick={() => {
+                      if (nodeObj) onUpdateNode(nodeObj.id, { params: { ...(nodeObj.params ?? {}), ...pr.patch } });
+                      if (isDefaultId) onChangeBlueprint({ gr_beam_width: pr.patch.beam_width as 4 | 8 | 16 | 32 });
+                    }}
+                    className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-white hover:border-[#1D4ED8] text-[10px] font-medium text-[#111827] text-left truncate"
+                  >
+                    {pr.label}
+                  </button>
+                ))}
+              </div>
+              <Field label="Architecture Family">
+                <select
+                  value={String(params.gr_arch ?? 'tiger_decoder_only')}
+                  onChange={(e) => setParam('gr_arch', e.target.value)}
+                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs"
+                >
+                  <option value="tiger_decoder_only">TIGER / Decoder-Only SID (1.00× V100S Calib)</option>
+                  <option value="onerec_enc_dec">Kuaishou OneRec Enc-Dec MoE (0.72×)</option>
+                  <option value="hstu_sequential">Meta HSTU Sequential Transducer (0.58×)</option>
+                </select>
+              </Field>
+              <div className="grid grid-cols-2 gap-1.5">
+                <Field label="Model Size">
+                  <select
+                    value={Number(params.model_params_b ?? 0.5)}
+                    onChange={(e) => setParam('model_params_b', Number(e.target.value))}
+                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-xs font-mono"
+                  >
+                    <option value={0.1}>0.1B</option>
+                    <option value={0.3}>0.3B</option>
+                    <option value={0.5}>0.5B (Calib)</option>
+                    <option value={1.0}>1.0B</option>
+                    <option value={1.5}>1.5B</option>
+                    <option value={3.0}>3.0B</option>
+                  </select>
+                </Field>
+                <Field label="SID Depth">
+                  <select
+                    value={Number(params.sid_depth ?? 4)}
+                    onChange={(e) => setParam('sid_depth', Number(e.target.value))}
+                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-xs font-mono"
+                  >
+                    <option value={2}>2 layers</option>
+                    <option value={3}>3 layers</option>
+                    <option value={4}>4 layers (Calib)</option>
+                    <option value={6}>6 layers</option>
+                    <option value={8}>8 layers</option>
+                  </select>
+                </Field>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <Field label="History Len">
+                  <select
+                    value={Number(params.user_history_len ?? 256)}
+                    onChange={(e) => setParam('user_history_len', Number(e.target.value))}
+                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-xs font-mono"
+                  >
+                    <option value={64}>64</option>
+                    <option value={128}>128</option>
+                    <option value={256}>256 (Calib)</option>
+                    <option value={512}>512</option>
+                    <option value={1024}>1024</option>
+                  </select>
+                </Field>
+                <Field label="Trie Constraint">
+                  <select
+                    value={String(params.trie_mode ?? 'python_trie')}
+                    onChange={(e) => setParam('trie_mode', e.target.value)}
+                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-xs"
+                  >
+                    <option value="python_trie">Python Trie</option>
+                    <option value="cpp_trie">C++ Trie</option>
+                    <option value="none">None</option>
+                  </select>
+                </Field>
+              </div>
+              <Field label="Dynamic GPU Batch Size">
+                <div className="grid grid-cols-5 gap-1">
+                  {[1, 2, 4, 8, 16].map((bs) => {
+                    const active = Number(params.max_batch_size ?? 1) === bs;
+                    return (
+                      <button
+                        key={bs}
+                        type="button"
+                        onClick={() => setParam('max_batch_size', bs)}
+                        className={`py-1 rounded border text-[10px] font-mono font-semibold ${
+                          active ? 'bg-[#1D4ED8] border-[#1D4ED8] text-white' : 'bg-white border-[#D1D5DB] text-[#334155]'
+                        }`}
+                      >
+                        B={bs}
+                      </button>
+                    );
+                  })}
+                </div>
+              </Field>
+            </div>
+
+            <Field label="SID Beam Width">
               <div className="grid grid-cols-2 gap-1.5">
                 {grBeams.map((b) => (
                   <button
@@ -1143,6 +1306,125 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               onChange={(v) => updateCustom({ ram_gb: v })}
             />
           </>
+        )}
+
+        {/* v3.3 Universal Branch Traffic Routing (Parallel Fan-Out vs Exclusive Weighted Split e.g. 10/40/50%) */}
+        {supportsSoftTimeout && nodeObj && (
+          <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+                Branch Traffic Routing
+              </span>
+              <span className="text-[9px] font-mono text-[#1D4ED8]">
+                {String(params.branch_mode ?? 'parallel_fanout') === 'exclusive_split' ? 'Split' : 'Fan-Out'} · {Math.round(Number(params.traffic_fraction ?? 1.0) * 100)}%
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1">
+              {[
+                { id: 'parallel_fanout', label: 'Parallel Fan-Out' },
+                { id: 'exclusive_split', label: 'Exclusive Split (%)' },
+              ].map((m) => {
+                const active = String(params.branch_mode ?? 'parallel_fanout') === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setParam('branch_mode', m.id)}
+                    className={`py-1 rounded border text-[10px] font-medium ${
+                      active ? 'bg-[#18181B] border-[#18181B] text-white' : 'bg-white border-[#E2E6EC] text-[#475569]'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+            <NumericSlider
+              label={String(params.branch_mode ?? 'parallel_fanout') === 'exclusive_split' ? 'Split Weight' : 'Traffic Sample %'}
+              min={0}
+              sliderMax={100}
+              inputMax={100}
+              step={5}
+              integer
+              unit="%"
+              value={Math.round(Number(params.traffic_fraction ?? 1.0) * 100)}
+              onChange={(pct) => setParam('traffic_fraction', Number((pct / 100).toFixed(2)))}
+            />
+            <div className="text-[9.5px] text-[#64748B] leading-snug">
+              {String(params.branch_mode ?? 'parallel_fanout') === 'exclusive_split'
+                ? '同层所有 Exclusive Split 并行分支按权重互斥分流（如 GR 10% / DLRM-A 40% / DLRM-B 50%），随后共同汇聚至下游 DLRM。'
+                : '并行扇出模式：每条请求以设定概率独立调用本节点（如多路召回 ANN 100% || GR 10%）。'}
+            </div>
+          </div>
+        )}
+
+        {/* v3.2 Heterogeneous GPU Type / Multi-GPU Mix Assignment (for GPU components) */}
+        {nodeObj && (kind === 'small_llm_pool' || kind === 'dlrm_ranker' || kind === 'gr_onerec') && (
+          <div className="p-2 rounded-md bg-[#F8FAFC] border border-[#E2E6EC] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#1E3A8A]">
+                GPU Model / Heterogeneous Mix
+              </span>
+              <span className="text-[9px] font-mono text-[#64748B]">Multi-GPU-Type</span>
+            </div>
+            <Field label="Preferred Single GPU Type">
+              <select
+                value={String(params.gpu_type ?? '')}
+                onChange={(e) => setParam('gpu_type', e.target.value || undefined)}
+                className="w-full bg-white border border-[#D1D5DB] rounded px-2 py-1 text-xs font-mono text-[#111827]"
+              >
+                <option value="">Auto (Fleet Default / Mix Below)</option>
+                <option value="V100S-32GB">V100S-32GB (32G · 1.0× ref)</option>
+                <option value="RTX4090-24GB">RTX4090-24GB (24G · ~2.5× DLRM)</option>
+                <option value="L40S-48GB">L40S-48GB (48G · ~2.4×)</option>
+                <option value="A100-80GB">A100-80GB (80G · ~2.3× + NVLink)</option>
+              </select>
+            </Field>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] text-[#475569]">
+                <span>Single-Model Mixed GPUs (replicas per type)</span>
+                {Object.values((params.gpu_mix as Record<string, number> | undefined) ?? {}).some((v) => v > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => setParam('gpu_mix', {})}
+                    className="text-[9px] text-[#1D4ED8] hover:underline"
+                  >
+                    Clear Mix
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(['A100-80GB', 'L40S-48GB', 'RTX4090-24GB', 'V100S-32GB'] as const).map((gt) => {
+                  const curMix = (params.gpu_mix as Record<string, number> | undefined) ?? {};
+                  const val = Number(curMix[gt] ?? 0);
+                  return (
+                    <div key={gt} className="flex items-center justify-between gap-1 bg-white border border-[#E2E6EC] rounded px-1.5 py-1">
+                      <span className="text-[10px] font-mono text-[#334155] truncate">{gt.split('-')[0]}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={32}
+                        value={val}
+                        onChange={(e) => {
+                          const nv = Math.max(0, Math.min(32, parseInt(e.target.value || '0', 10) || 0));
+                          const nextMix: Record<string, number> = { ...curMix };
+                          if (nv > 0) nextMix[gt] = nv;
+                          else delete nextMix[gt];
+                          setParam('gpu_mix', nextMix);
+                          const total = Object.values(nextMix).reduce((a, b) => a + b, 0);
+                          if (total > 0) {
+                            if (kind === 'dlrm_ranker') setParam('dp_replicas', total);
+                            else setParam('num_replicas', total);
+                          }
+                        }}
+                        className="w-11 text-right font-mono text-[11px] border border-[#D1D5DB] rounded px-1 py-0.5"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         )}
 
         {/* v3.1 Unified Physical Node Scheduling (Colocation + Pinning) & Soft Timeout */}

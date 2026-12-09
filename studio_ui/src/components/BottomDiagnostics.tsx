@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import type {
+  AsyncJobProgress,
   BottleneckRankItem,
   BreakdownMs,
   CapacityProbeResponse,
@@ -17,6 +18,7 @@ interface BottomDiagnosticsProps {
   compareMode: boolean;
   capacityProbe: CapacityProbeResponse | null;
   isProbingCapacity: boolean;
+  activeJobProgress?: AsyncJobProgress | null;
   onRunCapacityProbe: () => void;
   onFocusNode: (nodeId: string) => void;
 }
@@ -77,6 +79,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
   compareMode,
   capacityProbe,
   isProbingCapacity,
+  activeJobProgress,
   onRunCapacityProbe,
   onFocusNode,
 }) => {
@@ -87,16 +90,32 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
   const capChartRef = useRef<HTMLDivElement | null>(null);
   const capChartInst = useRef<echarts.ECharts | null>(null);
 
-  // Auto-switch to Capacity & Bottlenecks tab whenever a new capacity probe completes
+  // Auto-switch tabs cleanly so Run Simulation & Find Max Capacity ALWAYS surface their fresh results!
   useEffect(() => {
-    if (capacityProbe) {
+    if (simResult) {
+      setPanelTab('diagnostics');
+    }
+  }, [simResult]);
+
+  useEffect(() => {
+    if (isProbingCapacity || capacityProbe) {
       setPanelTab('capacity');
     }
-  }, [capacityProbe]);
+  }, [isProbingCapacity, capacityProbe]);
 
   // Latency Breakdown Bar Chart
   useEffect(() => {
-    if (panelTab !== 'diagnostics' || !chartRef.current || !simResult) return;
+    if (panelTab !== 'diagnostics' || !chartRef.current || !simResult) {
+      if (chartInst.current) {
+        chartInst.current.dispose();
+        chartInst.current = null;
+      }
+      return;
+    }
+    if (chartInst.current && chartInst.current.getDom() !== chartRef.current) {
+      chartInst.current.dispose();
+      chartInst.current = null;
+    }
     if (!chartInst.current) {
       chartInst.current = echarts.init(chartRef.current);
     }
@@ -193,7 +212,23 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
 
   // Capacity Probe Load vs p99 Latency & Goodput Inflection Curve
   useEffect(() => {
-    if (panelTab !== 'capacity' || !capChartRef.current || !capacityProbe || capacityProbe.load_curve.length === 0) return;
+    if (
+      panelTab !== 'capacity' ||
+      isProbingCapacity ||
+      !capChartRef.current ||
+      !capacityProbe ||
+      capacityProbe.load_curve.length === 0
+    ) {
+      if (capChartInst.current) {
+        capChartInst.current.dispose();
+        capChartInst.current = null;
+      }
+      return;
+    }
+    if (capChartInst.current && capChartInst.current.getDom() !== capChartRef.current) {
+      capChartInst.current.dispose();
+      capChartInst.current = null;
+    }
     if (!capChartInst.current) {
       capChartInst.current = echarts.init(capChartRef.current);
     }
@@ -208,7 +243,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         yAxis: capacityProbe.sla_target_ms,
         name: 'SLA',
         lineStyle: { color: '#B91C1C', type: 'dashed', width: 1.5 },
-        label: { formatter: `SLA ${capacityProbe.sla_target_ms.toFixed(0)}ms`, color: '#B91C1C', fontSize: 10, fontFamily: 'JetBrains Mono' },
+        label: { position: 'insideEndTop', formatter: `SLA ${capacityProbe.sla_target_ms.toFixed(0)}ms`, color: '#B91C1C', fontSize: 10, fontFamily: 'JetBrains Mono' },
       },
     ];
     if (capacityProbe.max_sustainable_qps > 0) {
@@ -216,7 +251,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         xAxis: capacityProbe.max_sustainable_qps,
         name: 'Max QPS',
         lineStyle: { color: '#15803D', type: 'dashed', width: 1.5 },
-        label: { formatter: `Max ${capacityProbe.max_sustainable_qps.toFixed(1)} QPS`, color: '#15803D', fontSize: 10, fontFamily: 'JetBrains Mono' },
+        label: { position: 'insideEndTop', formatter: `Max ${capacityProbe.max_sustainable_qps.toFixed(1)} QPS`, color: '#15803D', fontSize: 10, fontFamily: 'JetBrains Mono' },
       });
     }
 
@@ -232,12 +267,12 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         },
         legend: {
           top: 0,
-          left: 0,
+          right: 0,
           textStyle: { color: '#475569', fontSize: 10 },
           itemWidth: 12,
           itemHeight: 8,
         },
-        grid: { left: 10, right: 16, top: 26, bottom: 18, containLabel: true },
+        grid: { left: 10, right: 16, top: 44, bottom: 18, containLabel: true },
         xAxis: {
           type: 'value',
           name: 'Offered QPS',
@@ -251,6 +286,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           {
             type: 'value',
             name: 'p99 (ms)',
+            nameGap: 12,
             nameTextStyle: { color: '#1D4ED8', fontSize: 10, fontFamily: 'JetBrains Mono' },
             axisLabel: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
             splitLine: { lineStyle: { color: '#E2E8F0', type: 'dashed' } },
@@ -258,6 +294,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           {
             type: 'value',
             name: 'Goodput',
+            nameGap: 12,
             nameTextStyle: { color: '#059669', fontSize: 10, fontFamily: 'JetBrains Mono' },
             axisLabel: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
             splitLine: { show: false },
@@ -294,7 +331,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
     const ro = new ResizeObserver(() => inst.resize());
     ro.observe(capChartRef.current);
     return () => ro.disconnect();
-  }, [panelTab, capacityProbe]);
+  }, [panelTab, isProbingCapacity, capacityProbe]);
 
   useEffect(() => {
     return () => {
@@ -516,7 +553,35 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         <div className="flex-1 grid grid-cols-12 min-h-0">
           {/* Left: Load vs p99 & Goodput Inflection Curve */}
           <div className="col-span-12 lg:col-span-6 border-r border-[#E2E6EC] px-3 py-1.5 flex flex-col min-h-0 overflow-hidden">
-            {capacityProbe ? (
+            {isProbingCapacity ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-xs text-[#64748B] px-4">
+                <div className="w-full max-w-sm space-y-1.5 text-left p-2.5 rounded-md bg-[#EFF6FF] border border-[#BFDBFE]">
+                  <div className="flex justify-between text-[11px] font-mono text-[#1E3A8A]">
+                    <span className="font-semibold">
+                      {activeJobProgress
+                        ? `Probing ${activeJobProgress.completed_steps}/${activeJobProgress.total_steps} (${activeJobProgress.remaining_steps} left)`
+                        : 'Starting capacity probe...'}
+                    </span>
+                    <span>
+                      {activeJobProgress
+                        ? `ETA ~${Math.max(0.2, activeJobProgress.eta_ms / 1000).toFixed(1)}s`
+                        : '...'}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-[#DBEAFE] overflow-hidden">
+                    <div
+                      className="h-full bg-[#1D4ED8] transition-all duration-200"
+                      style={{
+                        width: `${Math.max(8, Math.min(100, activeJobProgress?.progress_pct ?? 10))}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="text-[10px] font-mono text-[#1D4ED8] truncate">
+                    {activeJobProgress?.phase ?? 'Evaluating load ladder...'}
+                  </div>
+                </div>
+              </div>
+            ) : capacityProbe ? (
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] mb-1 shrink-0">
                   <div className="flex items-center gap-2 font-mono tabular-nums">
@@ -532,10 +597,15 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
                     {capacityProbe.load_curve.length} pts · {(capacityProbe.elapsed_ms / 1000).toFixed(1)}s
                   </span>
                 </div>
-                <div ref={capChartRef} className="flex-1 w-full min-h-[125px]" />
+                {capacityProbe.saturation_diagnosis && (
+                  <div className="mb-1 px-2 py-1 rounded bg-[#FFFBEB] border border-[#FDE68A] text-[10px] text-[#92400E] leading-snug shrink-0">
+                    {capacityProbe.saturation_diagnosis}
+                  </div>
+                )}
+                <div ref={capChartRef} className="flex-1 w-full min-h-[110px]" />
               </>
             ) : (
-              <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-xs text-[#64748B]">
+              <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-xs text-[#64748B] px-4">
                 <div>Run a multi-point capacity probe to map the Load vs. p99 inflection curve &amp; Max Sustainable QPS.</div>
                 <button
                   type="button"
@@ -543,7 +613,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
                   onClick={onRunCapacityProbe}
                   className="px-3 py-1.5 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-medium text-xs"
                 >
-                  {isProbingCapacity ? 'Probing Capacity...' : 'Find Max Capacity Now'}
+                  Find Max Capacity Now
                 </button>
               </div>
             )}

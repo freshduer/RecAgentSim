@@ -49,25 +49,25 @@ def test_presets_and_simulate_real_engine() -> None:
     pr = client.get("/api/presets")
     assert pr.status_code == 200
     presets = pr.json()["presets"]
-    assert len(presets) >= 6
+    assert len(presets) == 5
 
-    # Simulate Preset 0 (16-GPU Optimal GR + Turn-2 EE) with a fast interactive window
-    p0 = presets[0]
-    wl = dict(p0["workload"])
-    wl["duration_seconds"] = 18.0
+    # Simulate Preset #5 (Future 24-GPU Agentic Full-Stack) with a fast interactive window
+    p_ag = presets[-1]
+    wl = dict(p_ag["workload"])
+    wl["duration_seconds"] = 16.0
     wl["warmup_seconds"] = 4.0
 
-    r = client.post("/api/simulate", json={"blueprint": p0["blueprint"], "workload": wl})
+    r = client.post("/api/simulate", json={"blueprint": p_ag["blueprint"], "workload": wl})
     assert r.status_code == 200, r.text
     out = r.json()
 
     kpis = out["kpis"]
     assert kpis["lc_completed"] > 20
     assert kpis["lc_goodput_qps"] > 5.0
-    assert kpis["lc_e2e_p99_ms"] > 500.0
+    assert kpis["lc_e2e_p99_ms"] > 300.0
     assert 0.25 <= kpis["effective_hit_at_10"] <= 0.55
     assert 0.08 <= kpis["effective_ndcg_at_10"] <= 0.25
-    assert kpis["total_gpus"] == 16
+    assert kpis["total_gpus"] == 24
     assert kpis["cost_per_1k_lc_usd"] > 0.0
 
     bd = out["breakdown_ms"]
@@ -75,17 +75,9 @@ def test_presets_and_simulate_real_engine() -> None:
     assert bd["llm_decode"] > 0.0
     assert bd["tool_gr"] > 0.0
 
-    # All 6 canvas nodes must carry real telemetry
     nt = out["node_telemetry"]
-    assert set(nt.keys()) == {
-        "control_plane",
-        "small_llm_pool",
-        "ann_search",
-        "gr_onerec",
-        "dlrm_ranker",
-        "feed_cache",
-    }
-    assert nt["small_llm_pool"]["gpus"] == 10
+    assert {"control_plane", "small_llm_pool", "ann_search", "gr_onerec", "dlrm_ctr", "dlrm_cvr", "dlrm_fusion", "feed_cache"}.issubset(set(nt.keys()))
+    assert nt["small_llm_pool"]["gpus"] == 8
     assert nt["gr_onerec"]["gpus"] == 4
     assert len(out["diagnostics"]) >= 1
     assert "small_llm_pool:" in out["topology_yaml"]
@@ -104,24 +96,24 @@ def test_reject_uncalibrated_fake_model() -> None:
 
 def test_compare_endpoint_shows_real_deltas() -> None:
     presets = client.get("/api/presets").json()["presets"]
-    # Preset 0: 16-GPU GR+EE2 vs ANN-Only (GR disabled) -> Hit@10 & p99 must improve substantially
-    p0 = presets[0]
-    wl = dict(p0["workload"])
-    wl["duration_seconds"] = 18.0
+    # Preset #5 (Future 24-GPU Hetero Agentic vs Homogeneous V100S Naive+LRU): p99 & Goodput improve massively
+    p_ag = presets[-1]
+    wl = dict(p_ag["workload"])
+    wl["duration_seconds"] = 16.0
     wl["warmup_seconds"] = 4.0
 
     r = client.post(
         "/api/compare",
         json={
-            "baseline": p0["compare_blueprint"],
-            "candidate": p0["blueprint"],
+            "baseline": p_ag["compare_blueprint"],
+            "candidate": p_ag["blueprint"],
             "workload": wl,
         },
     )
     assert r.status_code == 200, r.text
     comp = r.json()
-    assert comp["deltas"]["effective_hit_at_10_delta_pp"] > 5.0
-    assert comp["deltas"]["lc_e2e_p99_delta_pct"] < -15.0
+    assert comp["deltas"]["lc_e2e_p99_delta_pct"] < -50.0
+    assert comp["deltas"]["lc_goodput_delta_pct"] > 100.0
 
 
 def test_auto_plan_endpoint() -> None:

@@ -223,7 +223,7 @@ def test_gpu_components_4d_cpu_and_host_dram_quotas():
 
 def test_capacity_probe_pure_recsys_and_unschedulable_fleet():
     """POST /api/capacity_probe must find max QPS, load curve, and Top-3 bottlenecks cleanly."""
-    p7 = _get_preset("preset_v3_pure_recsys_multi_dlrm")
+    p7 = _get_preset("preset_t2_medium_multitask_funnel")
     bp = copy.deepcopy(p7["blueprint"])
     wl = copy.deepcopy(p7["workload"])
     wl["sla_lc_e2e_p99_ms"] = 25.0
@@ -260,7 +260,7 @@ def test_capacity_probe_pure_recsys_and_unschedulable_fleet():
 def test_right_size_custom_0llm_multi_dlrm_and_agentic_dag():
     """POST /api/right_size must converge and return Resource BOM Diff on both 0-LLM & Agentic DAGs."""
     # Case 1: Custom 0-LLM Multi-DLRM DAG starting under-provisioned (only 1 GPU node for 12 GPUs!)
-    p7 = _get_preset("preset_v3_pure_recsys_multi_dlrm")
+    p7 = _get_preset("preset_t2_medium_multitask_funnel")
     bp_under = copy.deepcopy(p7["blueprint"])
     bp_under["hardware"]["fleet_mode"] = "fixed_fleet"
     bp_under["hardware"]["num_gpu_nodes"] = 1  # Shortfall! Needs at least 3 GPU nodes for 12 GPUs
@@ -290,15 +290,22 @@ def test_right_size_custom_0llm_multi_dlrm_and_agentic_dag():
     assert gpu_nd["after"] >= 3
     assert gpu_nd["delta"] >= 2
 
-    # Case 2: Under-provisioned Agentic DAG (only 2 LLM replicas on 2 GPU nodes) targeting 16 LC QPS @ 4000ms SLA
-    p1 = _get_preset("preset_hybrid_gr_ee")
+    # Case 2: Under-provisioned Agentic DAG (only 2 LLM replicas on 5 homogeneous GPU nodes) targeting 16 LC QPS @ 4000ms SLA
+    p1 = _get_preset("preset_t5_future_agentic_fullstack")
     bp_ag = copy.deepcopy(p1["blueprint"])
     bp_ag["num_llm_replicas"] = 2
     bp_ag["hardware"]["fleet_mode"] = "fixed_fleet"
-    bp_ag["hardware"]["num_gpu_nodes"] = 2
+    bp_ag["hardware"]["gpu_node_groups"] = []
+    bp_ag["hardware"]["num_gpu_nodes"] = 5
+    bp_ag["hardware"]["gpu_node_host_dram_gb"] = 768.0
     for n in bp_ag["dag_nodes"]:
+        p = dict(n.get("params") or {})
+        p.pop("gpu_mix", None)
+        if "gpu_type" in p:
+            p["gpu_type"] = "V100S-32GB"
         if n["id"] == "small_llm_pool":
-            n["params"] = {**(n.get("params") or {}), "num_replicas": 2}
+            p["num_replicas"] = 2
+        n["params"] = p
 
     r2 = client.post(
         "/api/right_size",
@@ -327,9 +334,8 @@ def test_right_size_custom_0llm_multi_dlrm_and_agentic_dag():
 
 def test_node_inline_root_cause_issues_and_quick_fixes_all_5_faults():
     """Verify structured node_telemetry[id].issues accurately diagnose 5 canonical faults with Quick-Fixes."""
-    p1 = _get_preset("preset_hybrid_gr_ee")
-    p6 = _get_preset("preset_v2_oom_ann_tail_stress")
-    p7 = _get_preset("preset_v3_pure_recsys_multi_dlrm")
+    p1 = _get_preset("preset_t5_future_agentic_fullstack")
+    p7 = _get_preset("preset_t2_medium_multitask_funnel")
 
     def _sim(bp, wl):
         r = client.post("/api/simulate", json={"blueprint": bp, "workload": wl})
@@ -367,8 +373,11 @@ def test_node_inline_root_cause_issues_and_quick_fixes_all_5_faults():
     iss_cpu = _assert_has_issue(res_cpu["node_telemetry"]["ann_vector"], "cpu_cores")
     assert any("cpu_cores_per_shard" in qf["patch"]["fields"] for qf in iss_cpu["quick_fixes"])
 
-    # 3. CPU node RAM too small (Preset 6 OOM/Feed truncation) -> host_dram issue on CPU/feed nodes
-    res_dram = _sim(p6["blueprint"], dict(p6["workload"], duration_seconds=8.0, warmup_seconds=1.5))
+    # 3. CPU node RAM too small -> host_dram issue on CPU/FS nodes
+    bp_dram = copy.deepcopy(p7["blueprint"])
+    bp_dram["hardware"]["num_cpu_nodes"] = 1
+    bp_dram["hardware"]["cpu_node_ram_gb"] = 64.0
+    res_dram = _sim(bp_dram, dict(p7["workload"], duration_seconds=8.0, warmup_seconds=1.5))
     dram_issues = [
         iss
         for nid, t in res_dram["node_telemetry"].items()

@@ -170,18 +170,18 @@ def test_v2_dag_validation_cycles_and_be_refresh_allowed() -> None:
 def test_v2_api_presets_and_custom_dag_simulation() -> None:
     presets = client.get("/api/presets").json()["presets"]
     by_id = {p["id"]: p for p in presets}
-    assert "preset_v2_sharded_dlrm_funnel" in by_id
-    assert "preset_v2_oom_ann_tail_stress" in by_id
+    assert "preset_t2_medium_multitask_funnel" in by_id
+    assert "preset_t5_future_agentic_fullstack" in by_id
 
-    # Simulate Preset 5 (32-GPU Sharded DLRM + Coarse Funnel + Reranker + Guardrail)
-    p5 = by_id["preset_v2_sharded_dlrm_funnel"]
+    # Simulate Preset #5 (24-GPU Full-Stack Agentic + Sharded DLRM + Coarse Funnel + Reranker + Guardrail)
+    p5 = by_id["preset_t5_future_agentic_fullstack"]
     wl5 = dict(p5["workload"])
-    wl5["duration_seconds"] = 16.0
+    wl5["duration_seconds"] = 14.0
     wl5["warmup_seconds"] = 3.0
     r5 = client.post("/api/simulate", json={"blueprint": p5["blueprint"], "workload": wl5})
     assert r5.status_code == 200, r5.text
     d5 = r5.json()
-    assert d5["kpis"]["total_gpus"] == 32  # 11 LLM + 4 GR + 16 DLRM (2x8) + 1 Reranker
+    assert d5["kpis"]["total_gpus"] == 24
     assert d5["kpis"]["total_cpu_cores"] > 200
     assert d5["kpis"]["total_host_dram_gb"] > 1000
     bd5 = d5["breakdown_ms"]
@@ -193,14 +193,33 @@ def test_v2_api_presets_and_custom_dag_simulation() -> None:
     assert bd5["inter_node_nic"] > 0.0
     assert "feature_store" in d5["node_telemetry"]
     assert "coarse_ranker" in d5["node_telemetry"]
-    assert "custom_guardrail" in d5["node_telemetry"]
+    assert "safety_guardrail" in d5["node_telemetry"]
 
-    # Simulate Preset 6 (Host-DRAM OOM & 8-Shard ANN Tail Stress)
-    p6 = by_id["preset_v2_oom_ann_tail_stress"]
-    wl6 = dict(p6["workload"])
-    wl6["duration_seconds"] = 16.0
-    wl6["warmup_seconds"] = 3.0
-    r6 = client.post("/api/simulate", json={"blueprint": p6["blueprint"], "workload": wl6})
+    # Stress Test: Host-DRAM OOM & 8-Shard ANN Tail Stress (constructed directly on constrained 128GB CPU node)
+    p2 = by_id["preset_t2_medium_multitask_funnel"]
+    bp_stress = {
+        **p2["blueprint"],
+        "hardware": {
+            **p2["blueprint"]["hardware"],
+            "num_cpu_nodes": 1,
+            "cpu_node_cores": 32,
+            "cpu_node_ram_gb": 128.0,
+        },
+        "dag_nodes": [
+            (
+                {**n, "params": {**n["params"], "index_shards": 8, "replica_groups": 1, "cpu_cores_per_shard": 4, "ram_gb_per_replica_group": 80.0}}
+                if n["id"] == "ann_vector"
+                else (
+                    {**n, "params": {**n["params"], "ram_gb": 80.0}}
+                    if n["id"] == "feature_store"
+                    else n
+                )
+            )
+            for n in p2["blueprint"]["dag_nodes"]
+        ],
+    }
+    wl6 = dict(p2["workload"], duration_seconds=12.0, warmup_seconds=2.0)
+    r6 = client.post("/api/simulate", json={"blueprint": bp_stress, "workload": wl6})
     assert r6.status_code == 200, r6.text
     d6 = r6.json()
     assert d6["resources_4d"]["cpu_host_dram_oom"] is True
@@ -211,7 +230,7 @@ def test_v2_api_presets_and_custom_dag_simulation() -> None:
     # Invalid cyclic DAG submitted to /api/simulate must return 400
     bad_bp = dict(p5["blueprint"])
     bad_bp["dag_edges"] = list(bad_bp["dag_edges"]) + [
-        {"id": "e_bad_cyc", "source": "dlrm_ranker", "target": "ann_search", "edge_kind": "lc_main"}
+        {"id": "e_bad_cyc", "source": "dlrm_ctr", "target": "ann_search", "edge_kind": "lc_main"}
     ]
     r_bad = client.post("/api/simulate", json={"blueprint": bad_bp, "workload": wl5})
     assert r_bad.status_code == 400

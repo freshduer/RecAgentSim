@@ -98,8 +98,13 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         const gOn = useLegacy ? grOn : Boolean(p.enabled ?? true) && Number(p.num_replicas ?? 2) > 0;
         const gBw = Number(p.beam_width ?? blueprint.gr_beam_width);
         const gRep = Number(p.num_replicas ?? (n.id === 'gr_onerec' ? blueprint.num_gr_replicas : 2));
+        const gArch = String(p.gr_arch ?? 'tiger_decoder_only')
+          .replace('tiger_decoder_only', 'TIGER')
+          .replace('onerec_enc_dec', 'OneRec')
+          .replace('hstu_sequential', 'HSTU');
+        const gBs = Number(p.max_batch_size ?? 1);
         title = n.label || 'GR-OneRec SID Plugin';
-        subtitle = gOn ? `Beam=${gBw} · ${blueprint.routing_policy}` : 'Disabled';
+        subtitle = gOn ? `${gArch} · Beam=${gBw}${gBs > 1 ? ` · B=${gBs}` : ''}` : 'Disabled';
         badge = gOn ? `${gRep} GPU` : '0 GPU';
       } else if (n.kind === 'ann_search') {
         const s = Number(p.index_shards ?? (n.id === 'ann_search' ? annS : 2));
@@ -116,8 +121,10 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         const pl = String(p.emb_placement ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.emb_placement : 'gpu_hbm'));
         const hc = Number(p.hbm_cache_gb ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.hbm_cache_gb ?? 0 : 0));
         const hhr = Number(p.hbm_cache_hit_rate ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.hbm_cache_hit_rate ?? 0 : 0));
+        const iArch = String(p.interaction_arch ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.interaction_arch ?? 'dot' : 'dot'));
+        const archTag = iArch === 'dot' ? '' : ` · ${iArch === 'dcn_v2' ? 'DCNv2' : iArch === 'din_attention' ? 'DIN' : 'Wukong'}`;
         title = n.label || 'DLRM Ranker Pool';
-        subtitle = `R=${r}×S=${s} · ${emb}G ${pl}${pl !== 'gpu_hbm' && hc > 0 ? `+${hc}G@${Math.round(hhr * 100)}%` : ''}`;
+        subtitle = `R=${r}×S=${s} · ${emb}G ${pl}${pl !== 'gpu_hbm' && hc > 0 ? `+${hc}G@${Math.round(hhr * 100)}%` : ''}${archTag}`;
         badge = `${r * s} GPU`;
       } else if (n.kind === 'feature_store') {
         const c = Number(p.cpu_cores ?? blueprint.feature_store.cpu_cores);
@@ -154,6 +161,16 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         title = String(p.label ?? cs?.label ?? n.label ?? 'Custom Stage');
         subtitle = `p50=${p50}ms · p99=${p99}ms`;
         badge = `${c}c · ${ram}G`;
+      }
+
+      if (n.kind !== 'control_plane' && n.kind !== 'small_llm_pool' && n.kind !== 'feed_cache') {
+        const tf = p.traffic_fraction != null ? Number(p.traffic_fraction) : 1.0;
+        const bm = String(p.branch_mode ?? 'parallel_fanout');
+        if (bm === 'exclusive_split') {
+          subtitle = `${subtitle} · Split ${Math.round(tf * 100)}%`;
+        } else if (tf < 0.999) {
+          subtitle = `${subtitle} · ${Math.round(tf * 100)}% Traffic`;
+        }
       }
 
       const tItem = telemetry?.[n.id];

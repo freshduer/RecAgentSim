@@ -14,10 +14,13 @@ Single-port deployment (automatically serves `studio_ui/dist`):
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import math
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Dict, List, Literal, Optional, Tuple
+import uuid
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,6 +40,9 @@ from rec_sim.core.v2_resources import (
     DAGNodeSpec,
     DLRMV2Spec,
     FeatureStoreSpec,
+    GPU_BASE_HOURLY_USD,
+    GPU_DEFAULT_HBM_GB,
+    GPUNodeGroupSpec,
     GRInstanceSpec,
     QualityProfileConfig,
     SecondStageRerankerSpec,
@@ -181,12 +187,52 @@ class _EngineRegistry:
             "gpu_types": [
                 {
                     "id": "V100S-32GB",
-                    "label": "NVIDIA Tesla V100S-PCIE-32GB (Calibrated)",
+                    "label": "NVIDIA Tesla V100S-PCIE-32GB (E2E Calibrated)",
                     "vram_gib": 32.0,
-                    "hourly_usd": GPU_HOURLY_USD["V100S-32GB"],
+                    "hourly_usd": GPU_BASE_HOURLY_USD["V100S-32GB"],
+                    "calibrated": True,
+                    "dlrm_speedup": v2m.gpu_speed_factor("V100S-32GB", "dlrm_hbm"),
+                    "llm_prefill_speedup": v2m.gpu_speed_factor("V100S-32GB", "llm_prefill"),
+                    "llm_decode_speedup": v2m.gpu_speed_factor("V100S-32GB", "llm_decode"),
                     "calibration_error_e2e_p50_pct": 6.96,
                     "calibration_error_e2e_p99_pct": 8.40,
-                }
+                },
+                {
+                    "id": "RTX4090-24GB",
+                    "label": "NVIDIA GeForce RTX 4090-24GB (Hardware Calibrated)",
+                    "vram_gib": 24.0,
+                    "hourly_usd": GPU_BASE_HOURLY_USD["RTX4090-24GB"],
+                    "calibrated": "RTX4090-24GB" in v2m._calibrated_gpu_types,
+                    "dlrm_speedup": v2m.gpu_speed_factor("RTX4090-24GB", "dlrm_hbm"),
+                    "llm_prefill_speedup": v2m.gpu_speed_factor("RTX4090-24GB", "llm_prefill"),
+                    "llm_decode_speedup": v2m.gpu_speed_factor("RTX4090-24GB", "llm_decode"),
+                    "calibration_error_e2e_p50_pct": 6.96,
+                    "calibration_error_e2e_p99_pct": 8.40,
+                },
+                {
+                    "id": "L40S-48GB",
+                    "label": "NVIDIA L40S-48GB (Analytical Speedup)",
+                    "vram_gib": 48.0,
+                    "hourly_usd": GPU_BASE_HOURLY_USD["L40S-48GB"],
+                    "calibrated": "L40S-48GB" in v2m._calibrated_gpu_types,
+                    "dlrm_speedup": v2m.gpu_speed_factor("L40S-48GB", "dlrm_hbm"),
+                    "llm_prefill_speedup": v2m.gpu_speed_factor("L40S-48GB", "llm_prefill"),
+                    "llm_decode_speedup": v2m.gpu_speed_factor("L40S-48GB", "llm_decode"),
+                    "calibration_error_e2e_p50_pct": 8.0,
+                    "calibration_error_e2e_p99_pct": 10.0,
+                },
+                {
+                    "id": "A100-80GB",
+                    "label": "NVIDIA A100-SXM-80GB (Analytical Speedup)",
+                    "vram_gib": 80.0,
+                    "hourly_usd": GPU_BASE_HOURLY_USD["A100-80GB"],
+                    "calibrated": "A100-80GB" in v2m._calibrated_gpu_types,
+                    "dlrm_speedup": v2m.gpu_speed_factor("A100-80GB", "dlrm_hbm"),
+                    "llm_prefill_speedup": v2m.gpu_speed_factor("A100-80GB", "llm_prefill"),
+                    "llm_decode_speedup": v2m.gpu_speed_factor("A100-80GB", "llm_decode"),
+                    "calibration_error_e2e_p50_pct": 8.0,
+                    "calibration_error_e2e_p99_pct": 10.0,
+                },
             ],
             "cpu_node_hourly_usd": CPU_NODE_HOURLY_USD,
             "detected_cluster_nic_gbps": v2m.detected_cluster_nic_gbps,
@@ -275,9 +321,23 @@ REGISTRY = _EngineRegistry()
 
 
 # ── Pydantic API Schemas (v1.0 backward-compatible + v2.0 4D & DAG) ───────────
+class GPUNodeGroupModel(BaseModel):
+    group_id: str = "gpu_group_0"
+    gpu_type: Literal["V100S-32GB", "RTX4090-24GB", "L40S-48GB", "A100-80GB"] = "V100S-32GB"
+    num_nodes: int = Field(default=1, ge=0, le=64)
+    gpus_per_node: int = Field(default=4, ge=1, le=16)
+    gpu_hbm_gb: float = Field(default=32.0, ge=8.0, le=192.0)
+    cpu_cores_per_node: int = Field(default=48, ge=4, le=256)
+    host_dram_gb_per_node: float = Field(default=512.0, ge=32.0, le=4096.0)
+    pcie_agg_bw_gbps: float = Field(default=36.0, ge=8.0, le=512.0)
+    intra_node_interconnect: Literal["pcie_gen3", "pcie_gen4", "nvlink"] = "pcie_gen3"
+    nic_gbps: float = Field(default=20.0, ge=1.0, le=800.0)
+
+
 class ClusterHardwareModel(BaseModel):
     fleet_mode: Literal["fixed_fleet", "auto_provision"] = "auto_provision"
     num_gpu_nodes: Optional[int] = Field(default=None, ge=0, le=64)
+    gpu_type: Optional[str] = None
     gpus_per_node: int = Field(default=4, ge=1, le=16)
     gpu_hbm_gb: float = Field(default=32.0, ge=8.0, le=192.0)
     gpu_node_cpu_cores: int = Field(default=48, ge=4, le=256)
@@ -285,6 +345,7 @@ class ClusterHardwareModel(BaseModel):
     pcie_agg_bw_gbps: float = Field(default=36.0, ge=8.0, le=512.0)
     intra_node_interconnect: Literal["pcie_gen3", "pcie_gen4", "nvlink"] = "pcie_gen3"
     gpu_node_nic_gbps: float = Field(default=20.0, ge=1.0, le=800.0)
+    gpu_node_groups: List[GPUNodeGroupModel] = Field(default_factory=list)
     num_cpu_nodes: int = Field(default=2, ge=0, le=64)
     cpu_node_cores: int = Field(default=64, ge=4, le=256)
     cpu_node_ram_gb: float = Field(default=256.0, ge=16.0, le=4096.0)
@@ -411,11 +472,11 @@ class BlueprintConfig(BaseModel):
     name: str = "Custom Rec-Vidur Topology"
     cluster_mode: Literal["static_split", "naive_colocate", "sota_prio", "dual_mode_shared"] = "dual_mode_shared"
     llm_model: Literal["Qwen2.5-3B-Instruct", "Qwen2.5-7B-Instruct"] = "Qwen2.5-3B-Instruct"
-    gpu_type: Literal["V100S-32GB"] = "V100S-32GB"
+    gpu_type: Literal["V100S-32GB", "RTX4090-24GB", "L40S-48GB", "A100-80GB"] = "V100S-32GB"
     num_llm_replicas: int = Field(default=10, ge=0, le=64)
     num_ann_replicas: int = Field(default=2, ge=1, le=32)
     num_dlrm_replicas: int = Field(default=2, ge=1, le=32)
-    num_gr_replicas: int = Field(default=4, ge=0, le=32)
+    num_gr_replicas: int = Field(default=4, ge=0, le=128)
     cpu_nodes: int = Field(default=2, ge=0, le=32)
     gr_enabled: bool = True
     routing_policy: Literal["ann_only", "gr_only", "adaptive"] = "gr_only"
@@ -489,8 +550,8 @@ class BlueprintConfig(BaseModel):
 
 
 class WorkloadConfig(BaseModel):
-    lc_qps: float = Field(default=16.0, ge=0.0, le=3000.0)
-    feed_qps: float = Field(default=128.0, ge=0.0, le=3000.0)
+    lc_qps: float = Field(default=16.0, ge=0.0, le=20000.0)
+    feed_qps: float = Field(default=128.0, ge=0.0, le=20000.0)
     burst_multiplier: float = Field(default=1.0, ge=1.0, le=5.0)
     drift_churn_rate_per_min: float = Field(default=12.0, ge=1.0, le=60.0)
     sla_lc_e2e_p99_ms: float = Field(default=6000.0, ge=10.0, le=30000.0)
@@ -526,7 +587,7 @@ class CapacityProbeRequest(BaseModel):
     blueprint: BlueprintConfig
     workload: WorkloadConfig = Field(default_factory=WorkloadConfig)
     probe_duration_s: float = Field(default=6.5, ge=5.0, le=15.0)
-    max_scale_multiplier: float = Field(default=8.0, ge=1.5, le=20.0)
+    max_scale_multiplier: float = Field(default=64.0, ge=1.5, le=128.0)
 
 
 class RightSizeRequest(BaseModel):
@@ -703,62 +764,87 @@ def _build_presets() -> List[Dict[str, Any]]:
             "workload": wl.model_dump(),
         }
 
-    # Build v3.0 Pure RecSys Multi-DLRM (0-LLM) Preset nodes & edges
-    v3_nodes = [
-        DAGNodeModel(id="control_plane", kind="control_plane", label="Control Plane Gateway", enabled=True, node_group="cpu_pool", x=20, y=155),
+    # ═══════════════════════════════════════════════════════════════════════════
+    # 5 Curated Progressive Realistic Presets (Small -> Large, Present -> Future)
+    # ═══════════════════════════════════════════════════════════════════════════
+
+    # ── T1 · Small (4 GPU · Present · 0-LLM): Classic Single-Node 6-Stage Funnel ─
+    t1_hw = ClusterHardwareModel(
+        fleet_mode="fixed_fleet",
+        num_gpu_nodes=1,
+        gpus_per_node=4,
+        gpu_hbm_gb=32.0,
+        gpu_node_cpu_cores=32,
+        gpu_node_host_dram_gb=256.0,
+        pcie_agg_bw_gbps=48.0,
+        intra_node_interconnect="pcie_gen4",
+        gpu_node_nic_gbps=100.0,
+        num_cpu_nodes=1,
+        cpu_node_cores=64,
+        cpu_node_ram_gb=128.0,
+        cpu_node_nic_gbps=100.0,
+    )
+    t1_nodes = [
+        DAGNodeModel(id="control_plane", kind="control_plane", label="RecSys Gateway (0-LLM)", enabled=True, node_group="cpu_pool", x=10, y=140),
         DAGNodeModel(
-            id="ann_vector", kind="ann_search", label="ANN Vector Recall", enabled=True, node_group="cpu_pool", x=290, y=60,
-            timeout_ms=12.0, on_timeout="partial_degrade",
-            params={"index_shards": 4, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 2.0},
+            id="ann_vector", kind="ann_search", label="ANN Vector Recall", enabled=True, node_group="cpu_pool", x=255, y=140,
+            timeout_ms=15.0, on_timeout="partial_degrade",
+            params={"index_shards": 2, "replica_groups": 2, "cpu_cores_per_shard": 4, "ram_gb_per_replica_group": 16.0, "catalog_million": 1.0},
         ),
         DAGNodeModel(
-            id="ann_item_cf", kind="ann_search", label="ANN Item-CF Recall", enabled=True, node_group="cpu_pool", x=290, y=245,
-            timeout_ms=12.0, on_timeout="partial_degrade",
-            params={"index_shards": 2, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 12.0, "catalog_million": 1.0},
+            id="feature_store", kind="feature_store", label="Feature Store (K=500)", enabled=True, node_group="cpu_pool", x=505, y=140,
+            params={"cpu_cores": 12, "ram_gb": 32.0, "bytes_per_item": 1024, "k_candidates": 500},
         ),
         DAGNodeModel(
-            id="feature_store", kind="feature_store", label="Feature Store", enabled=True, node_group="cpu_pool", x=560, y=155,
-            params={"cpu_cores": 16, "ram_gb": 64.0, "bytes_per_item": 1024, "k_candidates": 1000},
+            id="coarse_ranker", kind="coarse_ranker", label="Coarse Funnel (500→100)", enabled=True, node_group="cpu_pool", x=755, y=140,
+            params={"device": "cpu", "cpu_cores": 12, "ram_gb": 12.0, "k_in": 500, "k_out": 100, "emb_dim": 64},
         ),
         DAGNodeModel(
-            id="coarse_ranker", kind="coarse_ranker", label="Coarse Funnel (1000->200)", enabled=True, node_group="cpu_pool", x=830, y=155,
-            params={"device": "cpu", "cpu_cores": 16, "gpu_replicas": 1, "ram_gb": 16.0, "k_in": 1000, "k_out": 200, "emb_dim": 64},
+            id="dlrm_dcnv2", kind="dlrm_ranker", label="DLRM-DCNv2 (3×V100S HBM)", enabled=True, node_group="gpu_pool", x=1005, y=140,
+            params={
+                "dp_replicas": 3, "mp_shards": 1, "emb_table_gb": 24.0, "emb_dim": 64,
+                "num_sparse_fields": 64, "mlp_size": "med", "interaction_arch": "dcn_v2",
+                "k_candidates": 100, "emb_placement": "gpu_hbm", "max_batch_size": 32, "cpu_cores_per_replica": 4,
+            },
         ),
         DAGNodeModel(
-            id="dlrm_ctr", kind="dlrm_ranker", label="DLRM CTR (HBM S=4)", enabled=True, node_group="gpu_pool", x=1110, y=55,
-            params={"dp_replicas": 2, "mp_shards": 4, "emb_table_gb": 96.0, "emb_dim": 64, "num_sparse_fields": 64, "mlp_size": "med", "k_candidates": 200, "emb_placement": "gpu_hbm", "hbm_cache_gb": 0.0, "hbm_cache_hit_rate": 0.0, "max_batch_size": 32, "cpu_cores_per_replica": 4},
+            id="second_stage_reranker", kind="second_stage_reranker", label="2nd-Stage Reranker (Top-30)", enabled=True, node_group="gpu_pool", x=1260, y=140,
+            params={"device": "gpu", "gpu_replicas": 1, "cpu_cores": 4, "ram_gb": 8.0, "k_in": 30, "mlp_size": "med"},
         ),
         DAGNodeModel(
-            id="dlrm_cvr", kind="dlrm_ranker", label="DLRM CVR (256G Hybrid)", enabled=True, node_group="gpu_pool", x=1110, y=250,
-            params={"dp_replicas": 2, "mp_shards": 1, "emb_table_gb": 256.0, "emb_dim": 64, "num_sparse_fields": 128, "mlp_size": "large", "k_candidates": 200, "emb_placement": "host_dram", "hbm_cache_gb": 16.0, "hbm_cache_hit_rate": 0.90, "max_batch_size": 32, "cpu_cores_per_replica": 8},
-        ),
-        DAGNodeModel(
-            id="second_stage_reranker", kind="second_stage_reranker", label="2nd-Stage Reranker", enabled=True, node_group="gpu_pool", x=1390, y=155,
-            params={"device": "gpu", "gpu_replicas": 2, "cpu_cores": 8, "ram_gb": 8.0, "k_in": 50, "mlp_size": "large"},
+            id="biz_rules", kind="custom_stage", label="Diversity & Biz Rules", enabled=True, node_group="cpu_pool", x=1515, y=140,
+            params={"label": "Diversity & Biz Rules", "p50_ms": 2.2, "p99_ms": 5.5, "cpu_cores": 4, "ram_gb": 4.0},
         ),
     ]
-    v3_edges = [
-        DAGEdgeModel(id="e-cp-ann1", source="control_plane", target="ann_vector", edge_kind="lc_main"),
-        DAGEdgeModel(id="e-cp-ann2", source="control_plane", target="ann_item_cf", edge_kind="lc_main"),
-        DAGEdgeModel(id="e-ann1-fs", source="ann_vector", target="feature_store", edge_kind="lc_main"),
-        DAGEdgeModel(id="e-ann2-fs", source="ann_item_cf", target="feature_store", edge_kind="lc_main"),
+    t1_edges = [
+        DAGEdgeModel(id="e-cp-ann", source="control_plane", target="ann_vector", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ann-fs", source="ann_vector", target="feature_store", edge_kind="lc_main"),
         DAGEdgeModel(id="e-fs-cr", source="feature_store", target="coarse_ranker", edge_kind="lc_main"),
-        DAGEdgeModel(id="e-cr-ctr", source="coarse_ranker", target="dlrm_ctr", edge_kind="lc_main"),
-        DAGEdgeModel(id="e-cr-cvr", source="coarse_ranker", target="dlrm_cvr", edge_kind="lc_main"),
-        DAGEdgeModel(id="e-ctr-rr", source="dlrm_ctr", target="second_stage_reranker", edge_kind="lc_main"),
-        DAGEdgeModel(id="e-cvr-rr", source="dlrm_cvr", target="second_stage_reranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-dlrm", source="coarse_ranker", target="dlrm_dcnv2", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-dlrm-rr", source="dlrm_dcnv2", target="second_stage_reranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-rr-biz", source="second_stage_reranker", target="biz_rules", edge_kind="lc_main"),
     ]
-    v3_base_nodes = [
+    t1_base_nodes = [
         n.model_copy(
             update={
-                "timeout_ms": None,
-                "params": {**n.params, "hbm_cache_gb": 0.0, "hbm_cache_hit_rate": 0.0} if n.id == "dlrm_cvr" else dict(n.params),
+                "params": {**n.params, "emb_table_gb": 64.0, "emb_dim": 128, "num_sparse_fields": 128, "emb_placement": "host_dram", "k_candidates": 500}
+                if n.id == "dlrm_dcnv2"
+                else dict(n.params),
             }
         )
-        for n in v3_nodes
+        for n in t1_nodes
+        if n.id != "coarse_ranker"
+    ]
+    t1_base_edges = [
+        DAGEdgeModel(id="e-cp-ann", source="control_plane", target="ann_vector", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ann-fs", source="ann_vector", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fs-dlrm", source="feature_store", target="dlrm_dcnv2", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-dlrm-rr", source="dlrm_dcnv2", target="second_stage_reranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-rr-biz", source="second_stage_reranker", target="biz_rules", edge_kind="lc_main"),
     ]
 
-    v3_hw = ClusterHardwareModel(
+    # ── T2 · Medium (12 GPU · Present · 0-LLM): Mainstream Multi-Task 7-Stage Funnel
+    t2_hw = ClusterHardwareModel(
         fleet_mode="fixed_fleet",
         num_gpu_nodes=3,
         gpus_per_node=4,
@@ -773,439 +859,709 @@ def _build_presets() -> List[Dict[str, Any]]:
         cpu_node_ram_gb=256.0,
         cpu_node_nic_gbps=100.0,
     )
+    t2_nodes = [
+        DAGNodeModel(id="control_plane", kind="control_plane", label="RecSys Gateway (0-LLM)", enabled=True, node_group="cpu_pool", x=10, y=185),
+        DAGNodeModel(
+            id="ann_vector", kind="ann_search", label="ANN Vector Recall", enabled=True, node_group="cpu_pool", x=255, y=20,
+            timeout_ms=15.0, on_timeout="partial_degrade",
+            params={"index_shards": 4, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 2.0},
+        ),
+        DAGNodeModel(
+            id="ann_item_cf", kind="ann_search", label="Item-CF Recall", enabled=True, node_group="cpu_pool", x=255, y=185,
+            timeout_ms=15.0, on_timeout="partial_degrade",
+            params={"index_shards": 2, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 12.0, "catalog_million": 1.0},
+        ),
+        DAGNodeModel(
+            id="hot_rule_recall", kind="custom_stage", label="Hot & Rule Recall", enabled=True, node_group="cpu_pool", x=255, y=350,
+            params={"label": "Hot & Rule Recall", "p50_ms": 1.8, "p99_ms": 4.5, "cpu_cores": 8, "ram_gb": 8.0},
+        ),
+        DAGNodeModel(
+            id="feature_store", kind="feature_store", label="Feature Store (K=1000)", enabled=True, node_group="cpu_pool", x=510, y=185,
+            params={"cpu_cores": 16, "ram_gb": 64.0, "bytes_per_item": 1024, "k_candidates": 1000},
+        ),
+        DAGNodeModel(
+            id="coarse_ranker", kind="coarse_ranker", label="Coarse Funnel (1000→300)", enabled=True, node_group="gpu_pool", x=760, y=185,
+            params={"device": "gpu", "gpu_replicas": 2, "cpu_cores": 8, "ram_gb": 16.0, "k_in": 1000, "k_out": 300, "emb_dim": 64},
+        ),
+        DAGNodeModel(
+            id="dlrm_ctr", kind="dlrm_ranker", label="DLRM-CTR (HBM S=2 · DCNv2)", enabled=True, node_group="gpu_pool", x=1015, y=80,
+            params={
+                "dp_replicas": 2, "mp_shards": 2, "emb_table_gb": 48.0, "emb_dim": 64,
+                "num_sparse_fields": 64, "mlp_size": "med", "interaction_arch": "dcn_v2",
+                "k_candidates": 300, "emb_placement": "gpu_hbm", "max_batch_size": 32, "cpu_cores_per_replica": 4,
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_cvr", kind="dlrm_ranker", label="DLRM-CVR (256G Hybrid · DIN)", enabled=True, node_group="gpu_pool", x=1015, y=290,
+            params={
+                "dp_replicas": 2, "mp_shards": 1, "emb_table_gb": 256.0, "emb_dim": 128,
+                "num_sparse_fields": 128, "mlp_size": "large", "interaction_arch": "din_attention",
+                "k_candidates": 300, "emb_placement": "host_dram", "hbm_cache_gb": 16.0, "hbm_cache_hit_rate": 0.90,
+                "max_batch_size": 32, "cpu_cores_per_replica": 8,
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_fusion", kind="dlrm_ranker", label="Multi-Task Fusion (Wukong)", enabled=True, node_group="gpu_pool", x=1275, y=185,
+            params={
+                "dp_replicas": 2, "mp_shards": 1, "emb_table_gb": 16.0, "emb_dim": 64,
+                "num_sparse_fields": 26, "mlp_size": "med", "interaction_arch": "wukong",
+                "k_candidates": 100, "emb_placement": "gpu_hbm", "max_batch_size": 32, "cpu_cores_per_replica": 4,
+            },
+        ),
+        DAGNodeModel(
+            id="second_stage_reranker", kind="second_stage_reranker", label="2nd-Stage Reranker (Top-50)", enabled=True, node_group="gpu_pool", x=1530, y=185,
+            params={"device": "gpu", "gpu_replicas": 2, "cpu_cores": 8, "ram_gb": 8.0, "k_in": 50, "mlp_size": "large"},
+        ),
+        DAGNodeModel(
+            id="biz_guardrail", kind="custom_stage", label="Ad Mix & Diversity Guardrail", enabled=True, node_group="cpu_pool", x=1785, y=185,
+            params={"label": "Ad Mix & Diversity Guardrail", "p50_ms": 2.5, "p99_ms": 6.0, "cpu_cores": 8, "ram_gb": 8.0},
+        ),
+    ]
+    t2_edges = [
+        DAGEdgeModel(id="e-cp-ann1", source="control_plane", target="ann_vector", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cp-ann2", source="control_plane", target="ann_item_cf", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cp-hot", source="control_plane", target="hot_rule_recall", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ann1-fs", source="ann_vector", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ann2-fs", source="ann_item_cf", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-hot-fs", source="hot_rule_recall", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fs-cr", source="feature_store", target="coarse_ranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-ctr", source="coarse_ranker", target="dlrm_ctr", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-cvr", source="coarse_ranker", target="dlrm_cvr", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ctr-fus", source="dlrm_ctr", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cvr-fus", source="dlrm_cvr", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fus-rr", source="dlrm_fusion", target="second_stage_reranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-rr-biz", source="second_stage_reranker", target="biz_guardrail", edge_kind="lc_main"),
+    ]
+    t2_base_nodes = [
+        n.model_copy(
+            update={
+                "timeout_ms": None,
+                "params": {**n.params, "hbm_cache_gb": 0.0, "hbm_cache_hit_rate": 0.0}
+                if n.id == "dlrm_cvr"
+                else dict(n.params),
+            }
+        )
+        for n in t2_nodes
+    ]
+
+    # ── T3 · Large (16 GPU · Present→Next · 0-LLM): GR Recall + 10/40/50% Split → Fusion
+    t3_hw = ClusterHardwareModel(
+        fleet_mode="fixed_fleet",
+        num_gpu_nodes=4,
+        gpus_per_node=4,
+        gpu_hbm_gb=32.0,
+        gpu_node_cpu_cores=64,
+        gpu_node_host_dram_gb=768.0,
+        pcie_agg_bw_gbps=48.0,
+        intra_node_interconnect="pcie_gen4",
+        gpu_node_nic_gbps=100.0,
+        num_cpu_nodes=3,
+        cpu_node_cores=64,
+        cpu_node_ram_gb=256.0,
+        cpu_node_nic_gbps=100.0,
+    )
+    t3_nodes = [
+        DAGNodeModel(id="control_plane", kind="control_plane", label="RecSys Gateway (0-LLM)", enabled=True, node_group="cpu_pool", x=10, y=185),
+        DAGNodeModel(
+            id="ann_vector", kind="ann_search", label="ANN Vector Recall (100%)", enabled=True, node_group="cpu_pool", x=240, y=20,
+            timeout_ms=25.0, on_timeout="partial_degrade",
+            params={"index_shards": 4, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 2.0, "traffic_fraction": 1.0, "branch_mode": "parallel_fanout"},
+        ),
+        DAGNodeModel(
+            id="ann_item_cf", kind="ann_search", label="Item-CF Recall (100%)", enabled=True, node_group="cpu_pool", x=240, y=185,
+            timeout_ms=20.0, on_timeout="partial_degrade",
+            params={"index_shards": 2, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 12.0, "catalog_million": 1.0, "traffic_fraction": 1.0, "branch_mode": "parallel_fanout"},
+        ),
+        DAGNodeModel(
+            id="gr_recall", kind="gr_onerec", label="GR-OneRec Recall (10% · OneRec-MoE)", enabled=True, node_group="gpu_pool", x=240, y=350,
+            timeout_ms=140.0, on_timeout="partial_degrade",
+            params={
+                "num_replicas": 2, "beam_width": 8, "gr_arch": "onerec_enc_dec",
+                "model_params_b": 0.5, "sid_depth": 4, "user_history_len": 256,
+                "trie_mode": "cpp_trie", "max_batch_size": 4,
+                "traffic_fraction": 0.10, "branch_mode": "parallel_fanout",
+            },
+        ),
+        DAGNodeModel(
+            id="feature_store", kind="feature_store", label="Feature Store (K=1000)", enabled=True, node_group="cpu_pool", x=485, y=185,
+            params={"cpu_cores": 16, "ram_gb": 64.0, "bytes_per_item": 1024, "k_candidates": 1000},
+        ),
+        DAGNodeModel(
+            id="coarse_ranker", kind="coarse_ranker", label="Coarse Funnel (1000→200)", enabled=True, node_group="cpu_pool", x=720, y=185,
+            params={"device": "cpu", "cpu_cores": 16, "ram_gb": 16.0, "k_in": 1000, "k_out": 200, "emb_dim": 64},
+        ),
+        DAGNodeModel(
+            id="gr_ranker", kind="gr_onerec", label="GR-HSTU Scorer (10% Split)", enabled=True, node_group="gpu_pool", x=960, y=20,
+            params={
+                "num_replicas": 2, "beam_width": 8, "gr_arch": "hstu_sequential",
+                "model_params_b": 0.3, "sid_depth": 3, "user_history_len": 256,
+                "trie_mode": "none", "max_batch_size": 4,
+                "traffic_fraction": 0.10, "branch_mode": "exclusive_split",
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_dcnv2", kind="dlrm_ranker", label="DLRM-DCNv2 (40% Split · HBM)", enabled=True, node_group="gpu_pool", x=960, y=185,
+            params={
+                "dp_replicas": 2, "mp_shards": 2, "emb_table_gb": 48.0, "emb_dim": 64,
+                "num_sparse_fields": 64, "mlp_size": "med", "interaction_arch": "dcn_v2",
+                "k_candidates": 200, "emb_placement": "gpu_hbm", "max_batch_size": 32,
+                "traffic_fraction": 0.40, "branch_mode": "exclusive_split",
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_din", kind="dlrm_ranker", label="DLRM-DIN (50% Split · Hybrid 256G)", enabled=True, node_group="gpu_pool", x=960, y=350,
+            params={
+                "dp_replicas": 2, "mp_shards": 1, "emb_table_gb": 256.0, "emb_dim": 64,
+                "num_sparse_fields": 128, "mlp_size": "large", "interaction_arch": "din_attention",
+                "k_candidates": 200, "emb_placement": "host_dram", "hbm_cache_gb": 16.0, "hbm_cache_hit_rate": 0.90,
+                "max_batch_size": 32, "traffic_fraction": 0.50, "branch_mode": "exclusive_split",
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_fusion", kind="dlrm_ranker", label="DLRM Final Fusion (Merged 100%)", enabled=True, node_group="gpu_pool", x=1220, y=185,
+            params={
+                "dp_replicas": 2, "mp_shards": 1, "emb_table_gb": 16.0, "emb_dim": 64,
+                "num_sparse_fields": 26, "mlp_size": "med", "interaction_arch": "wukong",
+                "k_candidates": 100, "emb_placement": "gpu_hbm", "max_batch_size": 32,
+                "traffic_fraction": 1.0, "branch_mode": "parallel_fanout",
+            },
+        ),
+        DAGNodeModel(
+            id="second_stage_reranker", kind="second_stage_reranker", label="2nd-Stage Reranker (Top-50)", enabled=True, node_group="gpu_pool", x=1470, y=185,
+            params={"device": "gpu", "gpu_replicas": 2, "k_in": 50, "mlp_size": "large"},
+        ),
+        DAGNodeModel(
+            id="biz_guardrail", kind="custom_stage", label="Ad Mix & Safety Guardrail", enabled=True, node_group="cpu_pool", x=1720, y=185,
+            params={"label": "Ad Mix & Safety Guardrail", "p50_ms": 2.5, "p99_ms": 6.5, "cpu_cores": 8, "ram_gb": 8.0},
+        ),
+    ]
+    t3_edges = [
+        DAGEdgeModel(id="e-cp-ann1", source="control_plane", target="ann_vector", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cp-ann2", source="control_plane", target="ann_item_cf", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cp-grr", source="control_plane", target="gr_recall", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ann1-fs", source="ann_vector", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ann2-fs", source="ann_item_cf", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-grr-fs", source="gr_recall", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fs-cr", source="feature_store", target="coarse_ranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-grk", source="coarse_ranker", target="gr_ranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-dcn", source="coarse_ranker", target="dlrm_dcnv2", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-din", source="coarse_ranker", target="dlrm_din", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-grk-fus", source="gr_ranker", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-dcn-fus", source="dlrm_dcnv2", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-din-fus", source="dlrm_din", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fus-rr", source="dlrm_fusion", target="second_stage_reranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-rr-biz", source="second_stage_reranker", target="biz_guardrail", edge_kind="lc_main"),
+    ]
+    t3_base_nodes = [
+        n.model_copy(
+            update={
+                "timeout_ms": None,
+                "params": (
+                    {**n.params, "gr_arch": "tiger_decoder_only", "beam_width": 16, "trie_mode": "python_trie", "max_batch_size": 1, "traffic_fraction": 0.30}
+                    if n.id in ("gr_recall", "gr_ranker")
+                    else ({**n.params, "traffic_fraction": 0.35} if n.id in ("dlrm_dcnv2", "dlrm_din") else dict(n.params))
+                ),
+            }
+        )
+        for n in t3_nodes
+    ]
+
+    # ── T4 · XLarge (20 GPU · Future Hetero · 0-LLM): A100+4090+V100S High-GR Cluster
+    t4_hw = ClusterHardwareModel(
+        fleet_mode="fixed_fleet",
+        num_gpu_nodes=5,
+        gpus_per_node=4,
+        gpu_hbm_gb=32.0,
+        gpu_node_groups=[
+            GPUNodeGroupModel(
+                group_id="a100_pool", gpu_type="A100-80GB", num_nodes=1, gpus_per_node=4,
+                gpu_hbm_gb=80.0, cpu_cores_per_node=64, host_dram_gb_per_node=512.0,
+                pcie_agg_bw_gbps=64.0, intra_node_interconnect="nvlink", nic_gbps=100.0,
+            ),
+            GPUNodeGroupModel(
+                group_id="rtx4090_pool", gpu_type="RTX4090-24GB", num_nodes=2, gpus_per_node=4,
+                gpu_hbm_gb=24.0, cpu_cores_per_node=64, host_dram_gb_per_node=512.0,
+                pcie_agg_bw_gbps=48.0, intra_node_interconnect="pcie_gen4", nic_gbps=100.0,
+            ),
+            GPUNodeGroupModel(
+                group_id="v100s_pool", gpu_type="V100S-32GB", num_nodes=2, gpus_per_node=4,
+                gpu_hbm_gb=32.0, cpu_cores_per_node=48, host_dram_gb_per_node=768.0,
+                pcie_agg_bw_gbps=36.0, intra_node_interconnect="pcie_gen3", nic_gbps=100.0,
+            ),
+        ],
+        num_cpu_nodes=4,
+        cpu_node_cores=64,
+        cpu_node_ram_gb=256.0,
+        cpu_node_nic_gbps=100.0,
+    )
+    t4_homo_hw = ClusterHardwareModel(
+        fleet_mode="fixed_fleet",
+        num_gpu_nodes=5,
+        gpus_per_node=4,
+        gpu_hbm_gb=32.0,
+        gpu_node_cpu_cores=64,
+        gpu_node_host_dram_gb=768.0,
+        pcie_agg_bw_gbps=48.0,
+        intra_node_interconnect="pcie_gen4",
+        gpu_node_nic_gbps=100.0,
+        num_cpu_nodes=4,
+        cpu_node_cores=64,
+        cpu_node_ram_gb=256.0,
+        cpu_node_nic_gbps=100.0,
+    )
+    t4_nodes = [
+        DAGNodeModel(id="control_plane", kind="control_plane", label="RecSys Gateway (0-LLM)", enabled=True, node_group="cpu_pool", x=10, y=185),
+        DAGNodeModel(
+            id="ann_vector", kind="ann_search", label="ANN Vector Recall (100%)", enabled=True, node_group="cpu_pool", x=245, y=75,
+            timeout_ms=25.0, on_timeout="partial_degrade",
+            params={"index_shards": 4, "replica_groups": 3, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 4.0, "traffic_fraction": 1.0, "branch_mode": "parallel_fanout"},
+        ),
+        DAGNodeModel(
+            id="gr_recall", kind="gr_onerec", label="OneRec-1.0B Recall (22% · 4×A100)", enabled=True, node_group="gpu_pool", x=245, y=295,
+            timeout_ms=160.0, on_timeout="partial_degrade",
+            params={
+                "num_replicas": 4, "gpu_type": "A100-80GB", "beam_width": 8, "gr_arch": "onerec_enc_dec",
+                "model_params_b": 1.0, "sid_depth": 4, "user_history_len": 512,
+                "trie_mode": "cpp_trie", "max_batch_size": 8,
+                "traffic_fraction": 0.22, "branch_mode": "parallel_fanout",
+            },
+        ),
+        DAGNodeModel(
+            id="feature_store", kind="feature_store", label="Feature Store (K=2000)", enabled=True, node_group="cpu_pool", x=495, y=185,
+            params={"cpu_cores": 24, "ram_gb": 96.0, "bytes_per_item": 1024, "k_candidates": 2000},
+        ),
+        DAGNodeModel(
+            id="coarse_ranker", kind="coarse_ranker", label="GPU Coarse Funnel (2000→300)", enabled=True, node_group="gpu_pool", x=740, y=185,
+            params={"device": "gpu", "gpu_replicas": 2, "gpu_type": "RTX4090-24GB", "cpu_cores": 8, "ram_gb": 16.0, "k_in": 2000, "k_out": 300, "emb_dim": 64},
+        ),
+        DAGNodeModel(
+            id="gr_ranker", kind="gr_onerec", label="GR-HSTU Scorer (25% · 4×4090)", enabled=True, node_group="gpu_pool", x=995, y=20,
+            params={
+                "num_replicas": 4, "gpu_type": "RTX4090-24GB", "beam_width": 8, "gr_arch": "hstu_sequential",
+                "model_params_b": 0.5, "sid_depth": 3, "user_history_len": 512,
+                "trie_mode": "none", "max_batch_size": 4,
+                "traffic_fraction": 0.25, "branch_mode": "exclusive_split",
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_dcnv2", kind="dlrm_ranker", label="DLRM-DCNv2 (35% · 2×4090+2×V100S)", enabled=True, node_group="gpu_pool", x=995, y=185,
+            params={
+                "dp_replicas": 4, "mp_shards": 1, "gpu_mix": {"RTX4090-24GB": 2, "V100S-32GB": 2},
+                "emb_table_gb": 16.0, "emb_dim": 64, "num_sparse_fields": 64, "mlp_size": "med",
+                "interaction_arch": "dcn_v2", "k_candidates": 300, "emb_placement": "gpu_hbm",
+                "max_batch_size": 32, "traffic_fraction": 0.35, "branch_mode": "exclusive_split",
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_din", kind="dlrm_ranker", label="DLRM-DIN (40% · 2×V100S 256G)", enabled=True, node_group="gpu_pool", x=995, y=350,
+            params={
+                "dp_replicas": 2, "mp_shards": 1, "gpu_type": "V100S-32GB", "emb_table_gb": 256.0,
+                "emb_dim": 64, "num_sparse_fields": 128, "mlp_size": "large", "interaction_arch": "din_attention",
+                "k_candidates": 300, "emb_placement": "host_dram", "hbm_cache_gb": 16.0, "hbm_cache_hit_rate": 0.90,
+                "max_batch_size": 32, "traffic_fraction": 0.40, "branch_mode": "exclusive_split",
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_fusion", kind="dlrm_ranker", label="DLRM-Wukong Fusion (2×V100S)", enabled=True, node_group="gpu_pool", x=1260, y=185,
+            params={
+                "dp_replicas": 2, "mp_shards": 1, "gpu_type": "V100S-32GB", "emb_table_gb": 16.0,
+                "emb_dim": 64, "num_sparse_fields": 26, "mlp_size": "med", "interaction_arch": "wukong",
+                "k_candidates": 100, "emb_placement": "gpu_hbm", "max_batch_size": 32,
+            },
+        ),
+        DAGNodeModel(
+            id="second_stage_reranker", kind="second_stage_reranker", label="2nd-Stage Reranker (2×V100S)", enabled=True, node_group="gpu_pool", x=1515, y=185,
+            params={"device": "gpu", "gpu_replicas": 2, "gpu_type": "V100S-32GB", "k_in": 50, "mlp_size": "large"},
+        ),
+        DAGNodeModel(
+            id="biz_guardrail", kind="custom_stage", label="Ad Mix & Safety Guardrail", enabled=True, node_group="cpu_pool", x=1770, y=185,
+            params={"label": "Ad Mix & Safety Guardrail", "p50_ms": 2.5, "p99_ms": 6.0, "cpu_cores": 8, "ram_gb": 8.0},
+        ),
+    ]
+    t4_edges = [
+        DAGEdgeModel(id="e-cp-ann", source="control_plane", target="ann_vector", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cp-grr", source="control_plane", target="gr_recall", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ann-fs", source="ann_vector", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-grr-fs", source="gr_recall", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fs-cr", source="feature_store", target="coarse_ranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-grk", source="coarse_ranker", target="gr_ranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-dcn", source="coarse_ranker", target="dlrm_dcnv2", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-din", source="coarse_ranker", target="dlrm_din", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-grk-fus", source="gr_ranker", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-dcn-fus", source="dlrm_dcnv2", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-din-fus", source="dlrm_din", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fus-rr", source="dlrm_fusion", target="second_stage_reranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-rr-biz", source="second_stage_reranker", target="biz_guardrail", edge_kind="lc_main"),
+    ]
+    t4_homo_nodes = [
+        n.model_copy(
+            update={
+                "params": {
+                    k: ("V100S-32GB" if k == "gpu_type" else v)
+                    for k, v in n.params.items()
+                    if k != "gpu_mix"
+                }
+            }
+        )
+        for n in t4_nodes
+    ]
+
+    # ── T5 · Future (24 GPU · Agentic Dual-Mode): Full-Stack Conversational + Feed
+    t5_hw = ClusterHardwareModel(
+        fleet_mode="fixed_fleet",
+        num_gpu_nodes=6,
+        gpus_per_node=4,
+        gpu_hbm_gb=32.0,
+        gpu_node_groups=[
+            GPUNodeGroupModel(
+                group_id="a100_pool", gpu_type="A100-80GB", num_nodes=1, gpus_per_node=4,
+                gpu_hbm_gb=80.0, cpu_cores_per_node=64, host_dram_gb_per_node=512.0,
+                pcie_agg_bw_gbps=128.0, intra_node_interconnect="nvlink", nic_gbps=100.0,
+            ),
+            GPUNodeGroupModel(
+                group_id="rtx4090_pool", gpu_type="RTX4090-24GB", num_nodes=2, gpus_per_node=4,
+                gpu_hbm_gb=24.0, cpu_cores_per_node=64, host_dram_gb_per_node=512.0,
+                pcie_agg_bw_gbps=128.0, intra_node_interconnect="pcie_gen4", nic_gbps=100.0,
+            ),
+            GPUNodeGroupModel(
+                group_id="v100s_pool", gpu_type="V100S-32GB", num_nodes=3, gpus_per_node=4,
+                gpu_hbm_gb=32.0, cpu_cores_per_node=48, host_dram_gb_per_node=768.0,
+                pcie_agg_bw_gbps=64.0, intra_node_interconnect="pcie_gen4", nic_gbps=100.0,
+            ),
+        ],
+        num_cpu_nodes=4,
+        cpu_node_cores=64,
+        cpu_node_ram_gb=256.0,
+        cpu_node_nic_gbps=100.0,
+    )
+    t5_homo_hw = ClusterHardwareModel(
+        fleet_mode="fixed_fleet",
+        num_gpu_nodes=6,
+        gpus_per_node=4,
+        gpu_hbm_gb=32.0,
+        gpu_node_cpu_cores=64,
+        gpu_node_host_dram_gb=768.0,
+        pcie_agg_bw_gbps=48.0,
+        intra_node_interconnect="pcie_gen4",
+        gpu_node_nic_gbps=100.0,
+        num_cpu_nodes=4,
+        cpu_node_cores=64,
+        cpu_node_ram_gb=256.0,
+        cpu_node_nic_gbps=100.0,
+    )
+    t5_nodes = [
+        DAGNodeModel(id="control_plane", kind="control_plane", label="Dual-Mode Gateway", enabled=True, node_group="cpu_pool", x=10, y=185),
+        DAGNodeModel(
+            id="small_llm_pool", kind="small_llm_pool", label="Small-LLM (4×A100 + 4×4090)", enabled=True, node_group="gpu_pool", x=255, y=60,
+            params={
+                "llm_model": "Qwen2.5-3B-Instruct", "num_replicas": 8,
+                "gpu_mix": {"A100-80GB": 4, "RTX4090-24GB": 4},
+                "kv_policy": "dram_offload", "dram_offload_gb": 64.0, "max_num_seqs": 32, "early_exit_turn_cap": 2,
+            },
+        ),
+        DAGNodeModel(id="feed_cache", kind="feed_cache", label="Feed Candidate Cache (82%)", enabled=True, node_group="cpu_pool", x=255, y=310),
+        DAGNodeModel(
+            id="gr_onerec", kind="gr_onerec", label="GR-OneRec (4×4090 · 40%)", enabled=True, node_group="gpu_pool", x=520, y=60,
+            params={
+                "num_replicas": 4, "gpu_type": "RTX4090-24GB", "beam_width": 8,
+                "gr_arch": "onerec_enc_dec", "model_params_b": 0.5, "sid_depth": 4,
+                "trie_mode": "cpp_trie", "max_batch_size": 4, "traffic_fraction": 0.40,
+            },
+        ),
+        DAGNodeModel(
+            id="ann_search", kind="ann_search", label="ANN / FAISS-IVF (2M)", enabled=True, node_group="cpu_pool", x=520, y=260,
+            params={"index_shards": 2, "replica_groups": 4, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 2.0},
+        ),
+        DAGNodeModel(
+            id="feature_store", kind="feature_store", label="Feature Store (K=1000)", enabled=True, node_group="cpu_pool", x=775, y=185,
+            params={"cpu_cores": 16, "ram_gb": 64.0, "bytes_per_item": 1024, "k_candidates": 1000},
+        ),
+        DAGNodeModel(
+            id="coarse_ranker", kind="coarse_ranker", label="Coarse Funnel (1000→200)", enabled=True, node_group="cpu_pool", x=1025, y=185,
+            params={"device": "cpu", "cpu_cores": 16, "ram_gb": 16.0, "k_in": 1000, "k_out": 200, "emb_dim": 64},
+        ),
+        DAGNodeModel(
+            id="dlrm_ctr", kind="dlrm_ranker", label="DLRM-CTR (4×V100S · DCNv2)", enabled=True, node_group="gpu_pool", x=1280, y=75,
+            params={
+                "dp_replicas": 2, "mp_shards": 2, "gpu_type": "V100S-32GB", "emb_table_gb": 48.0,
+                "emb_dim": 64, "num_sparse_fields": 64, "mlp_size": "med", "interaction_arch": "dcn_v2",
+                "k_candidates": 200, "emb_placement": "gpu_hbm", "max_batch_size": 32,
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_cvr", kind="dlrm_ranker", label="DLRM-CVR (2×V100S · 256G Hybrid)", enabled=True, node_group="gpu_pool", x=1280, y=295,
+            params={
+                "dp_replicas": 2, "mp_shards": 1, "gpu_type": "V100S-32GB", "emb_table_gb": 256.0,
+                "emb_dim": 64, "num_sparse_fields": 128, "mlp_size": "large", "interaction_arch": "din_attention",
+                "k_candidates": 200, "emb_placement": "host_dram", "hbm_cache_gb": 16.0, "hbm_cache_hit_rate": 0.90,
+                "max_batch_size": 32,
+            },
+        ),
+        DAGNodeModel(
+            id="dlrm_fusion", kind="dlrm_ranker", label="DLRM Fusion (4×V100S · Wukong)", enabled=True, node_group="gpu_pool", x=1545, y=185,
+            params={
+                "dp_replicas": 4, "mp_shards": 1, "gpu_type": "V100S-32GB", "emb_table_gb": 16.0,
+                "emb_dim": 64, "num_sparse_fields": 26, "mlp_size": "med", "interaction_arch": "wukong",
+                "k_candidates": 100, "emb_placement": "gpu_hbm", "max_batch_size": 32,
+            },
+        ),
+        DAGNodeModel(
+            id="second_stage_reranker", kind="second_stage_reranker", label="2nd-Stage Reranker (2×V100S)", enabled=True, node_group="gpu_pool", x=1800, y=185,
+            params={"device": "gpu", "gpu_replicas": 2, "gpu_type": "V100S-32GB", "k_in": 50, "mlp_size": "large"},
+        ),
+        DAGNodeModel(
+            id="safety_guardrail", kind="custom_stage", label="LLM & Ad Safety Guardrail", enabled=True, node_group="cpu_pool", x=2055, y=185,
+            params={"label": "LLM & Ad Safety Guardrail", "p50_ms": 3.5, "p99_ms": 9.0, "cpu_cores": 8, "ram_gb": 8.0},
+        ),
+    ]
+    t5_edges = [
+        DAGEdgeModel(id="e-cp-llm", source="control_plane", target="small_llm_pool", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cp-feed", source="control_plane", target="feed_cache", edge_kind="feed_hot"),
+        DAGEdgeModel(id="e-feed-be", source="feed_cache", target="small_llm_pool", edge_kind="be_refresh"),
+        DAGEdgeModel(id="e-llm-gr", source="small_llm_pool", target="gr_onerec", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-llm-ann", source="small_llm_pool", target="ann_search", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-feed-ann", source="feed_cache", target="ann_search", edge_kind="feed_fallback"),
+        DAGEdgeModel(id="e-gr-fs", source="gr_onerec", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ann-fs", source="ann_search", target="feature_store", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fs-cr", source="feature_store", target="coarse_ranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-ctr", source="coarse_ranker", target="dlrm_ctr", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cr-cvr", source="coarse_ranker", target="dlrm_cvr", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-ctr-fus", source="dlrm_ctr", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-cvr-fus", source="dlrm_cvr", target="dlrm_fusion", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-fus-rr", source="dlrm_fusion", target="second_stage_reranker", edge_kind="lc_main"),
+        DAGEdgeModel(id="e-rr-safe", source="second_stage_reranker", target="safety_guardrail", edge_kind="lc_main"),
+    ]
+    t5_base_nodes = [
+        n.model_copy(
+            update={
+                "params": (
+                    {**{k: v for k, v in n.params.items() if k != "gpu_mix"}, "gpu_type": "V100S-32GB", "kv_policy": "lru_recompute", "early_exit_turn_cap": None}
+                    if n.id == "small_llm_pool"
+                    else (
+                        {**n.params, "gpu_type": "V100S-32GB", "hbm_cache_gb": 0.0, "hbm_cache_hit_rate": 0.0}
+                        if n.id == "dlrm_cvr"
+                        else {k: ("V100S-32GB" if k == "gpu_type" else v) for k, v in n.params.items() if k != "gpu_mix"}
+                    )
+                )
+            }
+        )
+        for n in t5_nodes
+    ]
 
     return [
-        # 1. Exp 2 Sweet Spot
+        # ── 1. Small (4 GPU · Present · 0-LLM) ─────────────────────────────────
         _pack(
-            "preset_hybrid_gr_ee",
-            "16-GPU Optimal GR + Turn-2 Early-Exit",
-            "Exp 2 3D Pareto Sweet Spot (+70% Hit@10, -52% p99)",
-            "Exp 2 (Fig. 2)",
+            "preset_t1_small_recsys",
+            "1 · Small (4 GPU · Present) · 经典单机搜推链路 (0-LLM)",
+            "1×4 V100S + 1 CPU · ANN → FeatureStore → 粗排 → DLRM-DCNv2 → 重排 → 业务规则 (6 阶段, 150 QPS)",
+            "T1 · Small",
             BlueprintConfig(
-                name="16-GPU Optimal GR + Turn-2 Early-Exit",
+                name="T1 Small (4 GPU): Classic 6-Stage RecSys Funnel",
                 cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=10,
-                num_ann_replicas=2,
-                num_dlrm_replicas=2,
-                num_gr_replicas=4,
-                gr_enabled=True,
-                routing_policy="gr_only",
-                gr_beam_width=16,
-                kv_policy="dram_offload",
-                early_exit_turn_cap=2,
-                orchestrator_protocol="grpc",
-                enable_staleness_expiry=True,
-                warm_cache_fraction=0.82,
-            ),
-            BlueprintConfig(
-                name="16-GPU ANN-Only Baseline (No GR)",
-                cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=14,
-                num_ann_replicas=2,
-                num_dlrm_replicas=2,
+                num_llm_replicas=0,
                 num_gr_replicas=0,
+                num_dlrm_replicas=3,
+                num_ann_replicas=2,
                 gr_enabled=False,
                 routing_policy="ann_only",
-                gr_beam_width=16,
-                kv_policy="dram_offload",
-                early_exit_turn_cap=None,
                 orchestrator_protocol="grpc",
-                enable_staleness_expiry=True,
-                warm_cache_fraction=0.82,
+                orch_cpu_cores=12,
+                hardware=t1_hw,
+                dag_nodes=t1_nodes,
+                dag_edges=t1_edges,
+                quality_profile=QualityProfileModel(enabled=False, mode="none"),
             ),
-            WorkloadConfig(lc_qps=16.0, feed_qps=128.0, burst_multiplier=1.0, drift_churn_rate_per_min=12.0, sla_lc_e2e_p99_ms=6000.0, sla_lc_ttft_p99_ms=500.0, sla_feed_e2e_p99_ms=100.0, duration_seconds=20.0, warmup_seconds=4.0),
-            use_ml1m_quality=True,
-        ),
-        # 2. Exp 1 Flash-Sale Storm
-        _pack(
-            "preset_flash_sale_storm",
-            "16-GPU Flash-Sale Storm: DualMode vs Naive",
-            "Exp 1 Fallback Cascade & Staleness Cancellation",
-            "Exp 1 (Fig. 1)",
             BlueprintConfig(
-                name="16-GPU DualMode-Coordinated (Flash-Sale)",
+                name="Baseline: No Coarse Funnel + 48G Host-DRAM DLRM (No Cache)",
                 cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=12,
+                num_llm_replicas=0,
+                num_gr_replicas=0,
+                num_dlrm_replicas=3,
                 num_ann_replicas=2,
-                num_dlrm_replicas=2,
-                num_gr_replicas=2,
+                gr_enabled=False,
+                routing_policy="ann_only",
+                orchestrator_protocol="grpc",
+                orch_cpu_cores=12,
+                hardware=t1_hw,
+                dag_nodes=t1_base_nodes,
+                dag_edges=t1_base_edges,
+                quality_profile=QualityProfileModel(enabled=False, mode="none"),
+            ),
+            WorkloadConfig(lc_qps=0.0, feed_qps=200.0, burst_multiplier=1.0, drift_churn_rate_per_min=10.0, sla_lc_e2e_p99_ms=50.0, sla_lc_ttft_p99_ms=50.0, sla_feed_e2e_p99_ms=50.0, duration_seconds=15.0, warmup_seconds=3.0),
+        ),
+        # ── 2. Medium (12 GPU · Present · 0-LLM) ───────────────────────────────
+        _pack(
+            "preset_t2_medium_multitask_funnel",
+            "2 · Medium (12 GPU · Present) · 工业主流多目标长漏斗 (0-LLM)",
+            "3×4 V100S + 3 CPU · 3路召回 → 特征 → GPU粗排 → CTR||CVR(256G热缓存) → Wukong融合 → 重排 → 规则护栏 (7 阶段, 380 QPS)",
+            "T2 · Medium",
+            BlueprintConfig(
+                name="T2 Medium (12 GPU): Industrial Multi-Task 7-Stage Funnel",
+                cluster_mode="dual_mode_shared",
+                num_llm_replicas=0,
+                num_gr_replicas=0,
+                num_dlrm_replicas=8,
+                num_ann_replicas=4,
+                gr_enabled=False,
+                routing_policy="ann_only",
+                orchestrator_protocol="grpc",
+                orch_cpu_cores=16,
+                hardware=t2_hw,
+                dag_nodes=t2_nodes,
+                dag_edges=t2_edges,
+                quality_profile=QualityProfileModel(enabled=False, mode="none"),
+            ),
+            BlueprintConfig(
+                name="Baseline: Same 12-GPU Funnel (No Hybrid HBM Cache, No Soft Timeout)",
+                cluster_mode="dual_mode_shared",
+                num_llm_replicas=0,
+                num_gr_replicas=0,
+                num_dlrm_replicas=8,
+                num_ann_replicas=4,
+                gr_enabled=False,
+                routing_policy="ann_only",
+                orchestrator_protocol="grpc",
+                orch_cpu_cores=16,
+                hardware=t2_hw,
+                dag_nodes=t2_base_nodes,
+                dag_edges=t2_edges,
+                quality_profile=QualityProfileModel(enabled=False, mode="none"),
+            ),
+            WorkloadConfig(lc_qps=0.0, feed_qps=380.0, burst_multiplier=1.0, drift_churn_rate_per_min=12.0, sla_lc_e2e_p99_ms=60.0, sla_lc_ttft_p99_ms=60.0, sla_feed_e2e_p99_ms=60.0, duration_seconds=15.0, warmup_seconds=3.0),
+        ),
+        # ── 3. Large (16 GPU · Present→Next · 0-LLM) ───────────────────────────
+        _pack(
+            "preset_t3_industrial_gr_dlrm_split",
+            "3 · Large (16 GPU · Next-Gen) · 生成式混排漏斗：GR召回 + 10/40/50% 切流 → 融合 DLRM",
+            "4×4 V100S + 3 CPU · 多路召回含 10% OneRec-MoE → 粗排 → 互斥分流[GR 10% / DCNv2 40% / DIN 50%] → Wukong融合 → 重排 → 护栏 (200 QPS)",
+            "T3 · Large GR",
+            BlueprintConfig(
+                name="T3 Large (16 GPU): GR-Recall (10%) + 10/40/50% Split → DLRM Fusion",
+                cluster_mode="dual_mode_shared",
+                num_llm_replicas=0,
+                num_gr_replicas=4,
+                num_dlrm_replicas=6,
+                num_ann_replicas=4,
                 gr_enabled=True,
                 routing_policy="adaptive",
-                adaptive_gr_fraction=0.50,
-                gr_beam_width=16,
+                orchestrator_protocol="grpc",
+                orch_cpu_cores=16,
+                hardware=t3_hw,
+                dag_nodes=t3_nodes,
+                dag_edges=t3_edges,
+                quality_profile=QualityProfileModel(enabled=False, mode="none"),
+            ),
+            BlueprintConfig(
+                name="Baseline: Unbatched TIGER-0.5B @ 30% Traffic (GR Saturation)",
+                cluster_mode="dual_mode_shared",
+                num_llm_replicas=0,
+                num_gr_replicas=4,
+                num_dlrm_replicas=6,
+                num_ann_replicas=4,
+                gr_enabled=True,
+                routing_policy="adaptive",
+                orchestrator_protocol="grpc",
+                orch_cpu_cores=16,
+                hardware=t3_hw,
+                dag_nodes=t3_base_nodes,
+                dag_edges=t3_edges,
+                quality_profile=QualityProfileModel(enabled=False, mode="none"),
+            ),
+            WorkloadConfig(lc_qps=0.0, feed_qps=200.0, burst_multiplier=1.0, drift_churn_rate_per_min=12.0, sla_lc_e2e_p99_ms=150.0, sla_lc_ttft_p99_ms=150.0, sla_feed_e2e_p99_ms=150.0, duration_seconds=15.0, warmup_seconds=3.0),
+        ),
+        # ── 4. XLarge (20 GPU · Future Hetero · 0-LLM) ─────────────────────────
+        _pack(
+            "preset_t4_hetero_nextgen_gr_cluster",
+            "4 · XLarge (20 GPU · Hetero) · 异构大集群 (4×A100 + 8×4090 + 8×V100S · 高比例 GR)",
+            "5 异构 GPU 节点 + 4 CPU · 22% OneRec-1.0B(A100) + GPU 粗排 + 单模型跨卡混部 DCNv2(4090+V100S) + Wukong 融合 (280 QPS)",
+            "T4 · Hetero",
+            BlueprintConfig(
+                name="T4 XLarge (20 GPU Hetero): A100+4090+V100S High-GR Funnel",
+                cluster_mode="dual_mode_shared",
+                num_llm_replicas=0,
+                num_gr_replicas=8,
+                num_dlrm_replicas=8,
+                num_ann_replicas=3,
+                gr_enabled=True,
+                routing_policy="adaptive",
+                orchestrator_protocol="grpc",
+                orch_cpu_cores=16,
+                hardware=t4_hw,
+                dag_nodes=t4_nodes,
+                dag_edges=t4_edges,
+                quality_profile=QualityProfileModel(enabled=False, mode="none"),
+            ),
+            BlueprintConfig(
+                name="Baseline: Homogeneous 20× V100S Fleet (Same DAG)",
+                cluster_mode="dual_mode_shared",
+                num_llm_replicas=0,
+                num_gr_replicas=8,
+                num_dlrm_replicas=8,
+                num_ann_replicas=3,
+                gr_enabled=True,
+                routing_policy="adaptive",
+                orchestrator_protocol="grpc",
+                orch_cpu_cores=16,
+                hardware=t4_homo_hw,
+                dag_nodes=t4_homo_nodes,
+                dag_edges=t4_edges,
+                quality_profile=QualityProfileModel(enabled=False, mode="none"),
+            ),
+            WorkloadConfig(lc_qps=0.0, feed_qps=280.0, burst_multiplier=1.0, drift_churn_rate_per_min=12.0, sla_lc_e2e_p99_ms=180.0, sla_lc_ttft_p99_ms=180.0, sla_feed_e2e_p99_ms=180.0, duration_seconds=15.0, warmup_seconds=3.0),
+        ),
+        # ── 5. Future (24 GPU · Agentic Full-Stack Dual-Mode) ──────────────────
+        _pack(
+            "preset_t5_future_agentic_fullstack",
+            "5 · Future (24 GPU · Agentic) · 对话 Agent + Feed 双模全栈异构集群",
+            "4×A100 + 8×4090 + 12×V100S · Small-LLM(A100+4090混部, Turn-2 EE) + Feed Cache + OneRec + 完整多级精排漏斗 + 安全护栏",
+            "T5 · Future",
+            BlueprintConfig(
+                name="T5 Future (24 GPU Hetero): Agentic Dual-Mode + Full RecSys Funnel",
+                cluster_mode="dual_mode_shared",
+                llm_model="Qwen2.5-3B-Instruct",
+                num_llm_replicas=8,
+                num_gr_replicas=4,
+                num_dlrm_replicas=10,
+                num_ann_replicas=4,
+                gr_enabled=True,
+                routing_policy="adaptive",
+                adaptive_gr_fraction=0.40,
+                gr_beam_width=8,
                 kv_policy="dram_offload",
+                dram_offload_gb=64.0,
                 early_exit_turn_cap=2,
                 orchestrator_protocol="grpc",
                 enable_staleness_expiry=True,
-                warm_cache_fraction=0.65,
+                warm_cache_fraction=0.82,
+                orch_cpu_cores=16,
+                hardware=t5_hw,
+                dag_nodes=t5_nodes,
+                dag_edges=t5_edges,
             ),
             BlueprintConfig(
-                name="16-GPU Naive-Colocate (Unprotected FIFO)",
+                name="Baseline: Homogeneous 24× V100S + Naive-Colocate + LRU (No EE/Cache)",
                 cluster_mode="naive_colocate",
                 llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=12,
-                num_ann_replicas=2,
-                num_dlrm_replicas=2,
-                num_gr_replicas=2,
-                gr_enabled=True,
-                routing_policy="adaptive",
-                adaptive_gr_fraction=0.50,
-                gr_beam_width=16,
-                kv_policy="lru_recompute",
-                early_exit_turn_cap=2,
-                orchestrator_protocol="grpc",
-                enable_staleness_expiry=False,
-                warm_cache_fraction=0.65,
-            ),
-            WorkloadConfig(lc_qps=14.0, feed_qps=112.0, burst_multiplier=2.2, drift_churn_rate_per_min=15.0, sla_lc_e2e_p99_ms=6000.0, sla_lc_ttft_p99_ms=500.0, sla_feed_e2e_p99_ms=100.0, duration_seconds=22.0, warmup_seconds=4.0),
-            use_ml1m_quality=True,
-        ),
-        # 3. Exp 3 7B HBM Cliff
-        _pack(
-            "preset_7b_hbm_cliff",
-            "Qwen2.5-7B HBM Cliff: DRAM-Offload vs LRU",
-            "Exp 3 9.69 GiB KV Cliff (6.2x Goodput Rescue, 0 Evictions)",
-            "Exp 3 (Fig. 3)",
-            BlueprintConfig(
-                name="4x Qwen2.5-7B Async DRAM-Offload",
-                cluster_mode="sota_prio",
-                llm_model="Qwen2.5-7B-Instruct",
-                num_llm_replicas=4,
-                num_ann_replicas=2,
-                num_dlrm_replicas=1,
-                num_gr_replicas=2,
-                gr_enabled=True,
-                routing_policy="adaptive",
-                adaptive_gr_fraction=0.50,
-                gr_beam_width=32,
-                kv_policy="dram_offload",
-                max_num_seqs=48,
-                early_exit_turn_cap=None,
-                orchestrator_protocol="grpc",
-                enable_prefix_caching=True,
-                enable_staleness_expiry=False,
-                warm_cache_fraction=0.65,
-                min_prompt_tokens=3072,
-                shared_system_prefix_tokens=2560,
-                decode_token_scale=0.25,
-            ),
-            BlueprintConfig(
-                name="4x Qwen2.5-7B LRU-Recompute (HBM Cliff)",
-                cluster_mode="sota_prio",
-                llm_model="Qwen2.5-7B-Instruct",
-                num_llm_replicas=4,
-                num_ann_replicas=2,
-                num_dlrm_replicas=1,
-                num_gr_replicas=2,
-                gr_enabled=True,
-                routing_policy="adaptive",
-                adaptive_gr_fraction=0.50,
-                gr_beam_width=32,
-                kv_policy="lru_recompute",
-                max_num_seqs=48,
-                early_exit_turn_cap=None,
-                orchestrator_protocol="grpc",
-                enable_prefix_caching=True,
-                enable_staleness_expiry=False,
-                warm_cache_fraction=0.65,
-                min_prompt_tokens=3072,
-                shared_system_prefix_tokens=2560,
-                decode_token_scale=0.25,
-            ),
-            WorkloadConfig(lc_qps=8.5, feed_qps=51.0, burst_multiplier=1.0, drift_churn_rate_per_min=10.0, sla_lc_e2e_p99_ms=25000.0, sla_lc_ttft_p99_ms=1500.0, sla_feed_e2e_p99_ms=150.0, duration_seconds=18.0, warmup_seconds=4.0),
-            use_ml1m_quality=True,
-        ),
-        # 4. Phase 2 Calibrated V100S Mini-Cluster
-        _pack(
-            "preset_2gpu_calibrated",
-            "Calibrated V100S Mini-Cluster (Phase 2 GT)",
-            "Hardware-Validated Topology (<8.4% E2E p99 Error)",
-            "Phase 2 Cal",
-            BlueprintConfig(
-                name="Calibrated V100S Mini-Cluster (GR Enabled)",
-                cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=1,
-                num_ann_replicas=1,
-                num_dlrm_replicas=1,
-                num_gr_replicas=1,
-                cpu_nodes=1,
-                gr_enabled=True,
-                routing_policy="gr_only",
-                gr_beam_width=16,
-                kv_policy="dram_offload",
-                early_exit_turn_cap=None,
-                orchestrator_protocol="grpc",
-                enable_staleness_expiry=True,
-                warm_cache_fraction=0.80,
-                dlrm_max_batch_size=1,
-                hardware=ClusterHardwareModel(num_cpu_nodes=1, cpu_node_cores=32, cpu_node_ram_gb=128.0),
-            ),
-            BlueprintConfig(
-                name="Calibrated V100S Mini-Cluster (GR Disabled)",
-                cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=1,
-                num_ann_replicas=1,
-                num_dlrm_replicas=1,
-                num_gr_replicas=0,
-                cpu_nodes=1,
-                gr_enabled=False,
-                routing_policy="ann_only",
-                gr_beam_width=16,
-                kv_policy="dram_offload",
-                early_exit_turn_cap=None,
-                orchestrator_protocol="grpc",
-                enable_staleness_expiry=True,
-                warm_cache_fraction=0.80,
-                dlrm_max_batch_size=1,
-                hardware=ClusterHardwareModel(num_cpu_nodes=1, cpu_node_cores=32, cpu_node_ram_gb=128.0),
-            ),
-            WorkloadConfig(lc_qps=1.2, feed_qps=12.0, burst_multiplier=1.0, drift_churn_rate_per_min=10.0, sla_lc_e2e_p99_ms=6000.0, sla_lc_ttft_p99_ms=500.0, sla_feed_e2e_p99_ms=100.0, duration_seconds=30.0, warmup_seconds=5.0),
-            use_ml1m_quality=True,
-        ),
-        # 5. v2.0 Industrial Sharded DLRM (200GB Emb) + Coarse Ranker Funnel + Reranker + Guardrail
-        _pack(
-            "preset_v2_sharded_dlrm_funnel",
-            "v2: 32-GPU Sharded DLRM (200GB Emb) + Funnel",
-            "R=2 x S=8 All-to-All + FeatureStore + Coarse (1000->100) + Guardrail",
-            "v2 Sharded",
-            BlueprintConfig(
-                name="32-GPU Sharded DLRM (S=8 HBM) + Coarse Funnel",
-                cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=11,
-                num_ann_replicas=2,
-                num_dlrm_replicas=2,
-                num_gr_replicas=4,
-                gr_enabled=True,
-                routing_policy="adaptive",
-                adaptive_gr_fraction=0.50,
-                gr_beam_width=16,
-                kv_policy="dram_offload",
-                early_exit_turn_cap=2,
-                orchestrator_protocol="grpc",
-                enable_staleness_expiry=True,
-                warm_cache_fraction=0.80,
-                hardware=ClusterHardwareModel(
-                    gpus_per_node=8,
-                    gpu_hbm_gb=32.0,
-                    gpu_node_cpu_cores=64,
-                    gpu_node_host_dram_gb=512.0,
-                    pcie_agg_bw_gbps=64.0,
-                    intra_node_interconnect="nvlink",
-                    gpu_node_nic_gbps=100.0,
-                    num_cpu_nodes=3,
-                    cpu_node_cores=64,
-                    cpu_node_ram_gb=256.0,
-                    cpu_node_nic_gbps=100.0,
-                ),
-                dlrm_v2=DLRMV2Model(
-                    dp_replicas=2,
-                    mp_shards=8,
-                    emb_table_gb=200.0,
-                    emb_dim=64,
-                    num_sparse_fields=128,
-                    mlp_size="med",
-                    k_candidates=100,
-                    emb_placement="gpu_hbm",
-                ),
-                ann_v2=ANNV2Model(index_shards=2, replica_groups=2, cpu_cores_per_shard=8, ram_gb_per_replica_group=8.0),
-                feature_store=FeatureStoreModel(enabled=True, cpu_cores=16, ram_gb=64.0, bytes_per_item=1024, k_candidates=1000),
-                coarse_ranker=CoarseRankerModel(enabled=True, device="cpu", cpu_cores=16, k_in=1000, k_out=100, emb_dim=64),
-                second_stage_reranker=SecondStageRerankerModel(enabled=True, device="gpu", gpu_replicas=1, k_in=50, mlp_size="large"),
-                custom_stages=[CustomStageModel(stage_id="custom_guardrail", label="Safety Guardrail", p50_ms=3.5, p99_ms=9.0, cpu_cores=8, ram_gb=4.0)],
-            ),
-            BlueprintConfig(
-                name="Baseline: Unsharded S=1 DLRM (HBM OOM -> Host DRAM Spill)",
-                cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=11,
-                num_ann_replicas=2,
-                num_dlrm_replicas=2,
-                num_gr_replicas=4,
-                gr_enabled=True,
-                routing_policy="adaptive",
-                adaptive_gr_fraction=0.50,
-                gr_beam_width=16,
-                kv_policy="dram_offload",
-                early_exit_turn_cap=2,
-                orchestrator_protocol="grpc",
-                enable_staleness_expiry=True,
-                warm_cache_fraction=0.80,
-                hardware=ClusterHardwareModel(
-                    gpus_per_node=8,
-                    gpu_hbm_gb=32.0,
-                    gpu_node_cpu_cores=64,
-                    gpu_node_host_dram_gb=512.0,
-                    pcie_agg_bw_gbps=36.0,
-                    intra_node_interconnect="pcie_gen3",
-                    gpu_node_nic_gbps=100.0,
-                    num_cpu_nodes=3,
-                    cpu_node_cores=64,
-                    cpu_node_ram_gb=256.0,
-                    cpu_node_nic_gbps=100.0,
-                ),
-                dlrm_v2=DLRMV2Model(
-                    dp_replicas=2,
-                    mp_shards=1,
-                    emb_table_gb=200.0,
-                    emb_dim=64,
-                    num_sparse_fields=128,
-                    mlp_size="med",
-                    k_candidates=500,
-                    emb_placement="gpu_hbm",  # Exceeds 32GB -> auto spills to Host DRAM (19x slower!)
-                ),
-                ann_v2=ANNV2Model(index_shards=2, replica_groups=2, cpu_cores_per_shard=8, ram_gb_per_replica_group=8.0),
-                feature_store=FeatureStoreModel(enabled=True, cpu_cores=16, ram_gb=64.0, bytes_per_item=1024, k_candidates=500),
-                coarse_ranker=CoarseRankerModel(enabled=False),
-                second_stage_reranker=SecondStageRerankerModel(enabled=True, device="gpu", gpu_replicas=1, k_in=50, mlp_size="large"),
-                custom_stages=[CustomStageModel(stage_id="custom_guardrail", label="Safety Guardrail", p50_ms=3.5, p99_ms=9.0, cpu_cores=8, ram_gb=4.0)],
-            ),
-            WorkloadConfig(lc_qps=16.0, feed_qps=160.0, burst_multiplier=1.0, drift_churn_rate_per_min=12.0, sla_lc_e2e_p99_ms=6000.0, sla_lc_ttft_p99_ms=500.0, sla_feed_e2e_p99_ms=100.0, duration_seconds=15.0, warmup_seconds=3.0),
-        ),
-        # 6. v2.0 Host-DRAM OOM & 8-Shard ANN Tail-at-Scale Stress Test
-        _pack(
-            "preset_v2_oom_ann_tail_stress",
-            "v2: Host-DRAM OOM & 8-Shard ANN Tail Stress",
-            "8-Shard ANN (4.5x Tail) + 128G DRAM OOM + CPU Oversubscription",
-            "v2 4D Stress",
-            BlueprintConfig(
-                name="Stressed: 8-Shard ANN + Constrained 128G RAM (OOM)",
-                cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
                 num_llm_replicas=8,
-                num_ann_replicas=1,
-                num_dlrm_replicas=2,
-                num_gr_replicas=2,
-                gr_enabled=True,
-                routing_policy="adaptive",
-                adaptive_gr_fraction=0.40,
-                gr_beam_width=16,
-                kv_policy="dram_offload",
-                dram_offload_gb=48.0,
-                early_exit_turn_cap=2,
-                orchestrator_protocol="grpc",
-                enable_staleness_expiry=True,
-                warm_cache_fraction=0.75,
-                feed_cache_ram_gb=32.0,
-                hardware=ClusterHardwareModel(
-                    gpus_per_node=4,
-                    gpu_hbm_gb=32.0,
-                    gpu_node_cpu_cores=32,
-                    gpu_node_host_dram_gb=128.0,
-                    pcie_agg_bw_gbps=24.0,
-                    intra_node_interconnect="pcie_gen3",
-                    gpu_node_nic_gbps=20.0,
-                    num_cpu_nodes=1,
-                    cpu_node_cores=32,
-                    cpu_node_ram_gb=128.0,
-                    cpu_node_nic_gbps=20.0,
-                ),
-                dlrm_v2=DLRMV2Model(
-                    dp_replicas=2,
-                    mp_shards=1,
-                    emb_table_gb=128.0,
-                    emb_dim=128,
-                    num_sparse_fields=128,
-                    mlp_size="med",
-                    k_candidates=200,
-                    emb_placement="host_dram",
-                ),
-                ann_v2=ANNV2Model(index_shards=8, replica_groups=1, cpu_cores_per_shard=4, ram_gb_per_replica_group=64.0, catalog_million=2.0),
-                feature_store=FeatureStoreModel(enabled=True, cpu_cores=16, ram_gb=80.0, bytes_per_item=2048, k_candidates=200),
-            ),
-            BlueprintConfig(
-                name="Balanced: 2-Shard x 4-Rep ANN + 512G RAM + Sharded DLRM",
-                cluster_mode="dual_mode_shared",
-                llm_model="Qwen2.5-3B-Instruct",
-                num_llm_replicas=8,
+                num_gr_replicas=4,
+                num_dlrm_replicas=10,
                 num_ann_replicas=4,
-                num_dlrm_replicas=2,
-                num_gr_replicas=2,
                 gr_enabled=True,
                 routing_policy="adaptive",
                 adaptive_gr_fraction=0.40,
-                gr_beam_width=16,
-                kv_policy="dram_offload",
-                dram_offload_gb=48.0,
-                early_exit_turn_cap=2,
+                gr_beam_width=8,
+                kv_policy="lru_recompute",
+                early_exit_turn_cap=None,
                 orchestrator_protocol="grpc",
-                enable_staleness_expiry=True,
-                warm_cache_fraction=0.75,
-                feed_cache_ram_gb=32.0,
-                hardware=ClusterHardwareModel(
-                    gpus_per_node=4,
-                    gpu_hbm_gb=32.0,
-                    gpu_node_cpu_cores=48,
-                    gpu_node_host_dram_gb=512.0,
-                    pcie_agg_bw_gbps=48.0,
-                    intra_node_interconnect="pcie_gen4",
-                    gpu_node_nic_gbps=100.0,
-                    num_cpu_nodes=3,
-                    cpu_node_cores=64,
-                    cpu_node_ram_gb=256.0,
-                    cpu_node_nic_gbps=100.0,
-                ),
-                dlrm_v2=DLRMV2Model(
-                    dp_replicas=2,
-                    mp_shards=4,
-                    emb_table_gb=110.0,
-                    emb_dim=128,
-                    num_sparse_fields=128,
-                    mlp_size="med",
-                    k_candidates=200,
-                    emb_placement="gpu_hbm",
-                ),
-                ann_v2=ANNV2Model(index_shards=2, replica_groups=4, cpu_cores_per_shard=8, ram_gb_per_replica_group=16.0, catalog_million=2.0),
-                feature_store=FeatureStoreModel(enabled=True, cpu_cores=16, ram_gb=80.0, bytes_per_item=2048, k_candidates=200),
-            ),
-            WorkloadConfig(lc_qps=12.0, feed_qps=180.0, burst_multiplier=1.0, drift_churn_rate_per_min=12.0, sla_lc_e2e_p99_ms=6000.0, sla_lc_ttft_p99_ms=500.0, sla_feed_e2e_p99_ms=100.0, duration_seconds=15.0, warmup_seconds=3.0),
-        ),
-        # 7. v3.0 Pure RecSys (0-LLM): Multi-ANN + FeatureStore + Coarse + Parallel Heterogeneous DLRM (CTR + CVR Hybrid HBM Cache) + Reranker
-        _pack(
-            "preset_v3_pure_recsys_multi_dlrm",
-            "v3: 0-LLM Pure RecSys · Dual DLRM (CTR+CVR) + HBM Cache",
-            "Pure Performance Mode: 2x ANN (Soft Timeout) -> FS -> Coarse -> CTR(HBM S=4) || CVR(256G Hybrid Cache) -> Rerank",
-            "v3 Pure RecSys",
-            BlueprintConfig(
-                name="0-LLM Pure RecSys · Dual DLRM + Hybrid HBM Cache + Soft Timeout",
-                cluster_mode="dual_mode_shared",
-                num_llm_replicas=0,
-                num_gr_replicas=0,
-                gr_enabled=False,
-                routing_policy="ann_only",
-                orchestrator_protocol="grpc",
+                enable_staleness_expiry=False,
+                warm_cache_fraction=0.82,
                 orch_cpu_cores=16,
-                hardware=v3_hw,
-                feature_store=FeatureStoreModel(enabled=True, cpu_cores=16, ram_gb=64.0, bytes_per_item=1024, k_candidates=1000),
-                coarse_ranker=CoarseRankerModel(enabled=True, device="cpu", cpu_cores=16, k_in=1000, k_out=200, emb_dim=64),
-                second_stage_reranker=SecondStageRerankerModel(enabled=True, device="gpu", gpu_replicas=2, k_in=50, mlp_size="large"),
-                dag_nodes=v3_nodes,
-                dag_edges=v3_edges,
-                quality_profile=QualityProfileModel(enabled=False, mode="none"),
+                hardware=t5_homo_hw,
+                dag_nodes=t5_base_nodes,
+                dag_edges=t5_edges,
             ),
-            BlueprintConfig(
-                name="Baseline: 0-LLM Dual DLRM (No HBM Cache, No Soft Timeout)",
-                cluster_mode="dual_mode_shared",
-                num_llm_replicas=0,
-                num_gr_replicas=0,
-                gr_enabled=False,
-                routing_policy="ann_only",
-                orchestrator_protocol="grpc",
-                orch_cpu_cores=16,
-                hardware=v3_hw,
-                feature_store=FeatureStoreModel(enabled=True, cpu_cores=16, ram_gb=64.0, bytes_per_item=1024, k_candidates=1000),
-                coarse_ranker=CoarseRankerModel(enabled=True, device="cpu", cpu_cores=16, k_in=1000, k_out=200, emb_dim=64),
-                second_stage_reranker=SecondStageRerankerModel(enabled=True, device="gpu", gpu_replicas=2, k_in=50, mlp_size="large"),
-                dag_nodes=v3_base_nodes,
-                dag_edges=v3_edges,
-                quality_profile=QualityProfileModel(enabled=False, mode="none"),
-            ),
-            WorkloadConfig(lc_qps=0.0, feed_qps=240.0, burst_multiplier=1.0, drift_churn_rate_per_min=12.0, sla_lc_e2e_p99_ms=100.0, sla_lc_ttft_p99_ms=100.0, sla_feed_e2e_p99_ms=60.0, duration_seconds=15.0, warmup_seconds=3.0),
+            WorkloadConfig(lc_qps=18.0, feed_qps=180.0, burst_multiplier=1.0, drift_churn_rate_per_min=12.0, sla_lc_e2e_p99_ms=5000.0, sla_lc_ttft_p99_ms=500.0, sla_feed_e2e_p99_ms=100.0, duration_seconds=18.0, warmup_seconds=4.0),
+            use_ml1m_quality=True,
         ),
     ]
 
@@ -1225,7 +1581,7 @@ def _build_v2_context(bp: BlueprintConfig) -> Tuple[V2SimulationContext, Dict[st
     hw = ClusterHardwareConfig(
         fleet_mode=hw_m.fleet_mode,
         num_gpu_nodes=hw_m.num_gpu_nodes,
-        gpu_type=bp.gpu_type,
+        gpu_type=hw_m.gpu_type or bp.gpu_type,
         gpus_per_node=hw_m.gpus_per_node,
         gpu_hbm_gb=hw_m.gpu_hbm_gb,
         gpu_node_cpu_cores=hw_m.gpu_node_cpu_cores,
@@ -1233,6 +1589,21 @@ def _build_v2_context(bp: BlueprintConfig) -> Tuple[V2SimulationContext, Dict[st
         pcie_agg_bw_gbps=hw_m.pcie_agg_bw_gbps,
         intra_node_interconnect=hw_m.intra_node_interconnect,
         gpu_node_nic_gbps=hw_m.gpu_node_nic_gbps,
+        gpu_node_groups=[
+            GPUNodeGroupSpec(
+                group_id=g.group_id,
+                gpu_type=g.gpu_type,
+                num_nodes=g.num_nodes,
+                gpus_per_node=g.gpus_per_node,
+                gpu_hbm_gb=g.gpu_hbm_gb,
+                cpu_cores_per_node=g.cpu_cores_per_node,
+                host_dram_gb_per_node=g.host_dram_gb_per_node,
+                pcie_agg_bw_gbps=g.pcie_agg_bw_gbps,
+                intra_node_interconnect=g.intra_node_interconnect,
+                nic_gbps=g.nic_gbps,
+            )
+            for g in (hw_m.gpu_node_groups or [])
+        ],
         num_cpu_nodes=hw_m.num_cpu_nodes,
         cpu_node_cores=hw_m.cpu_node_cores,
         cpu_node_ram_gb=hw_m.cpu_node_ram_gb,
@@ -1288,6 +1659,7 @@ def _build_v2_context(bp: BlueprintConfig) -> Tuple[V2SimulationContext, Dict[st
     reranker_instances: Dict[str, SecondStageRerankerSpec] = {}
     custom_map: Dict[str, CustomStageSpec] = {}
     node_timeouts: Dict[str, Tuple[Optional[float], str]] = {}
+    node_routing: Dict[str, Tuple[float, str]] = {}
     extra_llm_predictors: Dict[str, Any] = {}
 
     legacy_custom_by_id = {c.stage_id: c for c in bp.custom_stages}
@@ -1306,6 +1678,12 @@ def _build_v2_context(bp: BlueprintConfig) -> Tuple[V2SimulationContext, Dict[st
         p = n.params or {}
         if n.timeout_ms is not None and n.timeout_ms > 0:
             node_timeouts[n.id] = (float(n.timeout_ms), str(n.on_timeout))
+        if "traffic_fraction" in p or "branch_mode" in p:
+            tf_v = max(0.0, min(1.0, float(p.get("traffic_fraction", 1.0))))
+            bm_v = str(p.get("branch_mode", "parallel_fanout"))
+            if bm_v not in ("parallel_fanout", "exclusive_split"):
+                bm_v = "parallel_fanout"
+            node_routing[n.id] = (tf_v, bm_v)
 
         if n.kind == "control_plane":
             orch_pin = n.physical_node_id
@@ -1316,7 +1694,9 @@ def _build_v2_context(bp: BlueprintConfig) -> Tuple[V2SimulationContext, Dict[st
             feed_cache_ng = str(p.get("node_group", n.node_group or "cpu_pool"))
         elif n.kind == "small_llm_pool":
             model_name = str(p.get("model_name", p.get("llm_model", bp.llm_model)))
-            n_reps = int(p.get("num_replicas", bp.num_llm_replicas if n.id == "small_llm_pool" else 2))
+            raw_mix = p.get("gpu_mix") or {}
+            clean_mix = {str(k): int(v) for k, v in raw_mix.items() if int(v) > 0} if isinstance(raw_mix, dict) else {}
+            n_reps = sum(clean_mix.values()) if clean_mix else int(p.get("num_replicas", bp.num_llm_replicas if n.id == "small_llm_pool" else 2))
             if n_reps > 0:
                 llm_instances[n.id] = SmallLLMInstanceSpec(
                     instance_id=n.id,
@@ -1334,28 +1714,43 @@ def _build_v2_context(bp: BlueprintConfig) -> Tuple[V2SimulationContext, Dict[st
                     traffic_weight=float(p.get("traffic_weight", 1.0)),
                     node_group=n.node_group,
                     physical_node_id=n.physical_node_id,
+                    gpu_type=str(p["gpu_type"]) if p.get("gpu_type") else None,
+                    gpu_mix=clean_mix,
                 )
                 if model_name not in extra_llm_predictors:
                     extra_llm_predictors[model_name] = REGISTRY.get_bundle(model_name, bp.orchestrator_protocol).llm
         elif n.kind == "gr_onerec":
             use_legacy = n.id == "gr_onerec" and not p
+            raw_mix = p.get("gpu_mix") or {}
+            clean_mix = {str(k): int(v) for k, v in raw_mix.items() if int(v) > 0} if isinstance(raw_mix, dict) else {}
+            gr_reps = sum(clean_mix.values()) if clean_mix else int(p.get("num_replicas", bp.num_gr_replicas if n.id == "gr_onerec" else 2))
             gr_on_inst = (
                 bool(bp.gr_enabled and bp.num_gr_replicas > 0 and bp.routing_policy != "ann_only")
                 if use_legacy
-                else bool(p.get("enabled", True) and int(p.get("num_replicas", 2)) > 0)
+                else bool(p.get("enabled", True) and gr_reps > 0)
             )
             if gr_on_inst:
                 gr_instances[n.id] = GRInstanceSpec(
                     instance_id=n.id,
                     label=n.label or n.id,
                     enabled=True,
-                    num_replicas=int(p.get("num_replicas", bp.num_gr_replicas if n.id == "gr_onerec" else 2)),
+                    num_replicas=gr_reps,
                     gpus_per_replica=int(p.get("gpus_per_replica", 1)),
                     cpu_cores_per_replica=int(p.get("cpu_cores_per_replica", 4)),
                     host_dram_gb_per_replica=float(p.get("host_dram_gb_per_replica", 0.0)),
                     beam_width=int(p.get("beam_width", bp.gr_beam_width)),
+                    gr_arch=str(p.get("gr_arch", "tiger_decoder_only")),
+                    model_params_b=max(0.05, min(7.0, float(p.get("model_params_b", 0.5)))),
+                    sid_depth=max(1, min(16, int(p.get("sid_depth", 4)))),
+                    user_history_len=max(32, min(2048, int(p.get("user_history_len", 256)))),
+                    trie_mode=str(p.get("trie_mode", "python_trie")),
+                    max_batch_size=max(1, min(32, int(p.get("max_batch_size", 1)))),
+                    traffic_fraction=max(0.0, min(1.0, float(p.get("traffic_fraction", 1.0)))),
+                    branch_mode=str(p.get("branch_mode", "parallel_fanout")),
                     node_group=n.node_group,
                     physical_node_id=n.physical_node_id,
+                    gpu_type=str(p["gpu_type"]) if p.get("gpu_type") else None,
+                    gpu_mix=clean_mix,
                     timeout_ms=n.timeout_ms,
                     on_timeout=n.on_timeout,
                 )
@@ -1365,24 +1760,32 @@ def _build_v2_context(bp: BlueprintConfig) -> Tuple[V2SimulationContext, Dict[st
             on_to = str(n.on_timeout if n.timeout_ms is not None else (bp.dlrm_v2.on_timeout if use_legacy else p.get("on_timeout", "partial_degrade")))
             if t_ms is not None and float(t_ms) > 0:
                 node_timeouts[n.id] = (float(t_ms), on_to)
+            raw_mix = p.get("gpu_mix") or {}
+            clean_mix = {str(k): int(v) for k, v in raw_mix.items() if int(v) > 0} if isinstance(raw_mix, dict) else {}
+            dp_r = sum(clean_mix.values()) if clean_mix else int(p.get("dp_replicas", dlrm_r_default if n.id == "dlrm_ranker" else 2))
             dlrm_instances[n.id] = DLRMV2Spec(
                 instance_id=n.id,
                 label=n.label or n.id,
-                dp_replicas=int(p.get("dp_replicas", dlrm_r_default if n.id == "dlrm_ranker" else 2)),
+                dp_replicas=dp_r,
                 mp_shards=int(p.get("mp_shards", bp.dlrm_v2.mp_shards if n.id == "dlrm_ranker" else 1)),
                 emb_table_gb=float(p.get("emb_table_gb", bp.dlrm_v2.emb_table_gb if n.id == "dlrm_ranker" else 32.0)),
                 emb_dim=int(p.get("emb_dim", bp.dlrm_v2.emb_dim)),
                 num_sparse_fields=int(p.get("num_sparse_fields", bp.dlrm_v2.num_sparse_fields)),
                 mlp_size=str(p.get("mlp_size", bp.dlrm_v2.mlp_size)),
+                interaction_arch=str(p.get("interaction_arch", "dot")),
                 k_candidates=int(p.get("k_candidates", bp.dlrm_v2.k_candidates)),
                 emb_placement=str(p.get("emb_placement", bp.dlrm_v2.emb_placement if n.id == "dlrm_ranker" else "gpu_hbm")),
                 hbm_cache_gb=float(p.get("hbm_cache_gb", bp.dlrm_v2.hbm_cache_gb if n.id == "dlrm_ranker" else 0.0)),
                 hbm_cache_hit_rate=float(p.get("hbm_cache_hit_rate", bp.dlrm_v2.hbm_cache_hit_rate if n.id == "dlrm_ranker" else 0.0)),
                 max_batch_size=int(p.get("max_batch_size", bp.dlrm_max_batch_size)),
+                traffic_fraction=max(0.0, min(1.0, float(p.get("traffic_fraction", 1.0)))),
+                branch_mode=str(p.get("branch_mode", "parallel_fanout")),
                 cpu_cores_per_replica=int(p.get("cpu_cores_per_replica", bp.dlrm_v2.cpu_cores_per_replica)),
                 host_dram_gb_per_replica=float(p.get("host_dram_gb_per_replica", bp.dlrm_v2.host_dram_gb_per_replica if n.id == "dlrm_ranker" else 0.0)),
                 node_group=str(p.get("node_group", n.node_group or "gpu_pool")),
                 physical_node_id=n.physical_node_id or (bp.dlrm_v2.physical_node_id if use_legacy else None),
+                gpu_type=str(p["gpu_type"]) if p.get("gpu_type") else None,
+                gpu_mix=clean_mix,
                 timeout_ms=float(t_ms) if t_ms else None,
                 on_timeout=on_to,
             )
@@ -1554,6 +1957,7 @@ def _build_v2_context(bp: BlueprintConfig) -> Tuple[V2SimulationContext, Dict[st
         coarse_instances=coarse_instances,
         reranker_instances=reranker_instances,
         node_timeouts=node_timeouts,
+        node_routing=node_routing,
         extra_llm_predictors=extra_llm_predictors,
         quality_profile=qp,
     )
@@ -1643,6 +2047,12 @@ def _run_blueprint_simulation(
             decode_scale=cand.decode_token_scale,
         )
 
+    eff_pure_sla_ms = (
+        wl.sla_feed_e2e_p99_ms
+        if (v2_ctx.is_pure_recsys and wl.sla_lc_e2e_p99_ms > 1000.0)
+        else wl.sla_lc_e2e_p99_ms
+    )
+
     sim = WholeSessionSimulator(
         topology=cand.to_topology(),
         calibration=bundle,
@@ -1651,7 +2061,7 @@ def _run_blueprint_simulation(
         be_staleness_deadline_ms=cand.be_staleness_deadline_ms,
         sla_lc_e2e_p99_ms=wl.sla_lc_e2e_p99_ms,
         sla_lc_ttft_p99_ms=wl.sla_lc_ttft_p99_ms,
-        sla_feed_fallback_ms=wl.sla_feed_e2e_p99_ms,
+        sla_feed_fallback_ms=eff_pure_sla_ms if v2_ctx.is_pure_recsys else wl.sla_feed_e2e_p99_ms,
         warm_cache_fraction=cand.warm_cache_fraction,
         enable_prefix_caching=cand.enable_prefix_caching,
         enable_staleness_expiry=cand.enable_staleness_expiry,
@@ -1717,7 +2127,7 @@ def _run_blueprint_simulation(
     if is_pure_recsys:
         meets_all_sla = bool(
             lc_completed > 0
-            and lc_e2e_p99 <= wl.sla_feed_e2e_p99_ms
+            and lc_e2e_p99 <= eff_pure_sla_ms
             and lc_slo >= 0.90
             and rep4d.is_physically_feasible
             and rep4d.schedulable
@@ -2070,6 +2480,60 @@ def _run_blueprint_simulation(
                 "action": "Switch Control Plane protocol from HTTP/1.1+JSON to gRPC+Protobuf.",
             }
         )
+    if is_pure_recsys and v2_ctx.gr_instances:
+        gr_beam_ms_ref = {4: 106.0, 8: 101.0, 16: 163.0, 32: 295.0}
+        for gid, gspec in v2_ctx.gr_instances.items():
+            gts = list(rep4d.instance_gpu_types.get(gid) or [])
+            avg_sp = (
+                sum(v2_ctx.models.gpu_speed_factor(gt, "gr_sid") for gt in gts) / len(gts)
+                if gts
+                else v2_ctx.models.gpu_speed_factor(gspec.gpu_type, "gr_sid")
+            )
+            single_req_ms = (
+                gr_beam_ms_ref.get(int(gspec.beam_width), 163.0)
+                * v2_ctx.models.predict_gr_arch_multiplier(gspec, batch_requests=1)
+                / max(avg_sp, 0.25)
+            )
+            bs_max = max(1, int(getattr(gspec, "max_batch_size", 1)))
+            batch_ms = (
+                gr_beam_ms_ref.get(int(gspec.beam_width), 163.0)
+                * v2_ctx.models.predict_gr_arch_multiplier(gspec, batch_requests=bs_max)
+                / max(avg_sp, 0.25)
+            )
+            est_cap_qps = (gspec.num_replicas * bs_max * 1000.0 / max(batch_ms, 1.0)) / max(gspec.traffic_fraction, 0.05)
+            if single_req_ms > eff_pure_sla_ms and gspec.traffic_fraction >= 0.99:
+                diagnostics.append(
+                    {
+                        "severity": "critical",
+                        "node": gid,
+                        "title": f"GR-OneRec Single-Request Floor ({single_req_ms:.0f} ms) > SLA ({eff_pure_sla_ms:.0f} ms) → Goodput = 0",
+                        "detail": (
+                            f"Even with unlimited GPUs & zero queue, 1× GR-SID (beam={gspec.beam_width}) takes ~{single_req_ms:.0f} ms "
+                            f"which exceeds the {eff_pure_sla_ms:.0f} ms RecSys SLA, causing 0% SLO attainment (Goodput=0)."
+                        ),
+                        "action": (
+                            f"Raise RecSys E2E p99 SLA >= {int(single_req_ms * 1.35)} ms, switch GR to RTX 4090 / A100, "
+                            f"lower beam to 8/4, set GR Traffic Fraction < 100%, or add Soft Timeout."
+                        ),
+                    }
+                )
+            elif total_arrival_qps > est_cap_qps * 0.95:
+                needed_gpus = int(math.ceil(total_arrival_qps * gspec.traffic_fraction * single_req_ms / 1000.0))
+                diagnostics.append(
+                    {
+                        "severity": "critical",
+                        "node": gid,
+                        "title": f"GR-OneRec Throughput Deficit ({est_cap_qps:.1f} QPS cap vs {total_arrival_qps:.0f} QPS arrival)",
+                        "detail": (
+                            f"With {gspec.num_replicas} GPU(s) @ beam={gspec.beam_width} ({1000.0 / single_req_ms:.1f} QPS/GPU) and "
+                            f"{int(gspec.traffic_fraction * 100)}% traffic, GR saturates at {est_cap_qps:.1f} QPS (needs ~{needed_gpus} GPUs at 100% traffic)."
+                        ),
+                        "action": (
+                            f"Lower GR Traffic Fraction (e.g. 10%-20%), add GPU nodes + scale GR to >={needed_gpus} GPUs, "
+                            f"or move GR onto faster RTX 4090 / A100 GPUs."
+                        ),
+                    }
+                )
     if not diagnostics:
         diagnostics.append(
             {
@@ -2243,6 +2707,8 @@ def _run_blueprint_simulation(
                 for p in rep4d.physical_nodes
             ],
             "instance_node_map": rep4d.instance_node_map,
+            "instance_gpu_types": rep4d.instance_gpu_types,
+            "heterogeneous_gpu_pool": rep4d.heterogeneous_gpu_pool,
             "local_node_oom": rep4d.local_node_oom,
             "is_physically_feasible": rep4d.is_physically_feasible,
             "fleet_mode": rep4d.fleet_mode,
@@ -2772,6 +3238,166 @@ def _run_sim_from_dicts(bp_dict: Dict[str, Any], wl_dict: Dict[str, Any]) -> Dic
     bp_obj = BlueprintConfig.model_validate(bp_dict)
     wl_obj = WorkloadConfig.model_validate(wl_dict)
     return _run_blueprint_simulation(bp_obj, wl_obj)
+
+
+# ── Async Job Manager for Live Progress, Remaining Steps & ETA ────────────────
+_ASYNC_JOBS_LOCK = threading.Lock()
+_ASYNC_JOBS: Dict[str, Dict[str, Any]] = {}
+_ASYNC_EXEC = ThreadPoolExecutor(max_workers=4)
+
+
+def _prune_old_jobs() -> None:
+    if len(_ASYNC_JOBS) <= 40:
+        return
+    ordered = sorted(_ASYNC_JOBS.items(), key=lambda kv: kv[1].get("created_at", 0.0))
+    for jid, _ in ordered[:-25]:
+        _ASYNC_JOBS.pop(jid, None)
+
+
+def _estimate_sim_ms(bp: BlueprintConfig, wl: WorkloadConfig) -> float:
+    has_llm = any(n.kind == "small_llm_pool" and n.enabled for n in (bp.dag_nodes or [])) or (
+        not bp.dag_nodes and bp.num_llm_replicas > 0
+    )
+    est_events = max(50.0, (wl.lc_qps + wl.feed_qps) * wl.duration_seconds)
+    # Empirical pure-CPU DES wall-time rate (~1.2ms/LC-session with LLM, ~0.25ms/req in 0-LLM)
+    per_ev = 1.4 if has_llm else 0.25
+    return round(max(450.0, min(60000.0, 280.0 + est_events * per_ev)), 0)
+
+
+@app.post("/api/simulate_async")
+def simulate_async(req: SimulateRequest) -> Dict[str, Any]:
+    job_id = f"sim_{uuid.uuid4().hex[:10]}"
+    est_ms = _estimate_sim_ms(req.blueprint, req.workload)
+    t_start = time.perf_counter()
+    with _ASYNC_JOBS_LOCK:
+        _prune_old_jobs()
+        _ASYNC_JOBS[job_id] = {
+            "job_id": job_id,
+            "kind": "simulate",
+            "status": "running",
+            "phase": "Running Discrete-Event Simulation...",
+            "completed_steps": 0,
+            "total_steps": 3,
+            "remaining_steps": 3,
+            "progress_pct": 8.0,
+            "created_at": t_start,
+            "elapsed_ms": 0.0,
+            "eta_ms": est_ms,
+            "estimated_total_ms": est_ms,
+            "result": None,
+            "error": None,
+        }
+
+    def _worker() -> None:
+        try:
+            with _ASYNC_JOBS_LOCK:
+                _ASYNC_JOBS[job_id]["phase"] = "Compiling 4D fleet & generating arrival trace"
+                _ASYNC_JOBS[job_id]["completed_steps"] = 1
+                _ASYNC_JOBS[job_id]["remaining_steps"] = 2
+                _ASYNC_JOBS[job_id]["progress_pct"] = 22.0
+            res = _run_blueprint_simulation(req.blueprint, req.workload)
+            elapsed = (time.perf_counter() - t_start) * 1000.0
+            with _ASYNC_JOBS_LOCK:
+                _ASYNC_JOBS[job_id].update(
+                    {
+                        "status": "done",
+                        "phase": "Completed",
+                        "completed_steps": 3,
+                        "remaining_steps": 0,
+                        "progress_pct": 100.0,
+                        "elapsed_ms": round(elapsed, 0),
+                        "eta_ms": 0.0,
+                        "result": res,
+                    }
+                )
+        except Exception as exc:
+            with _ASYNC_JOBS_LOCK:
+                _ASYNC_JOBS[job_id].update({"status": "error", "error": str(exc), "eta_ms": 0.0})
+
+    _ASYNC_EXEC.submit(_worker)
+    return {"job_id": job_id, "estimated_total_ms": est_ms}
+
+
+@app.post("/api/capacity_probe_async")
+def capacity_probe_async(req: CapacityProbeRequest) -> Dict[str, Any]:
+    job_id = f"probe_{uuid.uuid4().hex[:10]}"
+    t_start = time.perf_counter()
+    bp_dict = req.blueprint.model_dump()
+    wl_dict = req.workload.model_dump()
+    with _ASYNC_JOBS_LOCK:
+        _prune_old_jobs()
+        _ASYNC_JOBS[job_id] = {
+            "job_id": job_id,
+            "kind": "capacity_probe",
+            "status": "running",
+            "phase": "Initializing parallel capacity probe...",
+            "completed_steps": 0,
+            "total_steps": 8,
+            "remaining_steps": 8,
+            "progress_pct": 4.0,
+            "created_at": t_start,
+            "elapsed_ms": 0.0,
+            "eta_ms": 5000.0,
+            "latest_qps": None,
+            "latest_p99_ms": None,
+            "result": None,
+            "error": None,
+        }
+
+    def _on_progress(info: Dict[str, Any]) -> None:
+        with _ASYNC_JOBS_LOCK:
+            if job_id in _ASYNC_JOBS and _ASYNC_JOBS[job_id]["status"] == "running":
+                _ASYNC_JOBS[job_id].update(info)
+
+    def _worker() -> None:
+        try:
+            res = run_capacity_probe(
+                blueprint_dict=bp_dict,
+                workload_dict=wl_dict,
+                run_sim_fn=_run_sim_from_dicts,
+                probe_duration_s=req.probe_duration_s,
+                max_scale_multiplier=req.max_scale_multiplier,
+                progress_cb=_on_progress,
+            )
+            elapsed = (time.perf_counter() - t_start) * 1000.0
+            with _ASYNC_JOBS_LOCK:
+                _ASYNC_JOBS[job_id].update(
+                    {
+                        "status": "done",
+                        "phase": "Completed",
+                        "remaining_steps": 0,
+                        "progress_pct": 100.0,
+                        "elapsed_ms": round(elapsed, 0),
+                        "eta_ms": 0.0,
+                        "result": res,
+                    }
+                )
+        except Exception as exc:
+            with _ASYNC_JOBS_LOCK:
+                _ASYNC_JOBS[job_id].update({"status": "error", "error": str(exc), "eta_ms": 0.0})
+
+    _ASYNC_EXEC.submit(_worker)
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job_status(job_id: str) -> Dict[str, Any]:
+    with _ASYNC_JOBS_LOCK:
+        job = _ASYNC_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        snap = dict(job)
+    # Smooth elapsed & ETA interpolation for single-run simulate jobs while in flight
+    if snap["status"] == "running":
+        elapsed_ms = (time.perf_counter() - float(snap.get("created_at", time.perf_counter()))) * 1000.0
+        snap["elapsed_ms"] = round(elapsed_ms, 0)
+        if snap["kind"] == "simulate":
+            est_tot = max(500.0, float(snap.get("estimated_total_ms", 2000.0)))
+            ratio = min(0.94, elapsed_ms / est_tot)
+            snap["progress_pct"] = round(max(float(snap["progress_pct"]), ratio * 100.0), 1)
+            snap["eta_ms"] = round(max(150.0, est_tot - elapsed_ms), 0)
+    snap.pop("created_at", None)
+    return snap
 
 
 @app.post("/api/capacity_probe")

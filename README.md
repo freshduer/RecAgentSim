@@ -64,12 +64,12 @@ All 6 scenarios below were measured end-to-end against an isolated **3× Tesla V
 
 | Scenario (LC / Feed QPS) | LC E2E p50 (Sim / Real / Err) | LC E2E p99 (Sim / Real / Err) | LC TTFT p50 Err | LC TTFT p99 (Sim / Real) | Goodput Rel Err (SLO% Sim / Real / Diff) | Feed p99 (Sim / Real) | Feed Hit Diff | GR-SID Mean (Sim / Real) | DLRM Mean (Sim / Real) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `gr_off_low` (0.85 / 5.0) | 1844 / 1798 ms (**2.54%**) | 4501 / 4184 ms (**7.59%**) | **7.43%** | 113 / 109 ms | **0.00%** (100.0% / 100.0%, 0.00pp) | 4.68 / 5.47 ms | 0.00 pp | — | 1.88 / 2.52 ms |
-| `gr_off_med` (1.30 / 11.0) | 5995 / 5456 ms (**9.89%**) | 15029 / 13571 ms (**10.75%**) | **2.91%** | 1204 / 948 ms | **9.36%** (54.2% / 59.7%, 5.55pp) | 5.09 / 5.96 ms | 0.82 pp | — | 1.94 / 2.50 ms |
-| `gr_off_high` (1.70 / 16.0) | 11618 / 10786 ms (**7.71%**) | 25293 / 23000 ms (**9.98%**) | **8.18%** | 4771 / 4067 ms | **28.09%** (15.0% / 20.9%, **5.89pp**) | 5.09 / 5.89 ms | 1.42 pp | — | 1.93 / 2.43 ms |
-| `gr_on_low` (0.85 / 5.0) | 2069 / 2145 ms (**3.54%**) | 5131 / 5510 ms (**6.88%**) | **3.86%** | 125 / 137 ms | **3.47%** (91.0% / 94.2%, 3.20pp) | 4.79 / 5.98 ms | 0.11 pp | 87.4 / 87.8 ms | 1.88 / 2.71 ms |
-| `gr_on_med` (1.30 / 11.0) | 5624 / 6022 ms (**6.61%**) | 15022 / 13823 ms (**8.68%**) | **8.01%** | 975 / 777 ms | **8.05%** (53.3% / 58.0%, 4.67pp) | 5.13 / 7.21 ms | 0.07 pp | 157.7 / 163.8 ms | 1.91 / 3.09 ms |
-| `gr_on_high` (1.70 / 16.0) | 12618 / 11321 ms (**11.46%**) | 24782 / 23261 ms (**6.54%**) | **1.41%** | 5517 / 5100 ms | **30.25%** (14.5% / 20.8%, **6.28pp**) | 5.26 / 7.33 ms | 0.06 pp | 250.8 / 306.9 ms | 1.98 / 3.08 ms |
+| `gr_off_low` (0.85 / 5.0) | 3652 / 3561 ms (**2.54%**) | 5766 / 5359 ms (**7.59%**) | **7.43%** | 113 / 109 ms | **0.00%** (100.0% / 100.0%, 0.00pp) | 4.68 / 5.47 ms | 0.00 pp | — | 1.88 / 2.52 ms |
+| `gr_off_med` (1.30 / 11.0) | 5749 / 5232 ms (**9.89%**) | 13002 / 11740 ms (**10.75%**) | **2.91%** | 1204 / 948 ms | **9.36%** (54.2% / 59.7%, 5.55pp) | 5.09 / 5.96 ms | 0.82 pp | — | 1.94 / 2.50 ms |
+| `gr_off_high` (1.70 / 16.0) | 9192 / 8535 ms (**7.71%**) | 24094 / 21907 ms (**9.98%**) | **8.18%** | 4771 / 4067 ms | **28.09%** (15.0% / 20.9%, **5.89pp**) | 5.09 / 5.89 ms | 1.42 pp | — | 1.93 / 2.43 ms |
+| `gr_on_low` (0.85 / 5.0) | 4076 / 3937 ms (**3.54%**) | 7081 / 6625 ms (**6.88%**) | **3.86%** | 125 / 137 ms | **3.47%** (91.0% / 94.2%, 3.20pp) | 4.79 / 5.98 ms | 0.11 pp | 87.4 / 87.8 ms | 1.88 / 2.71 ms |
+| `gr_on_med` (1.30 / 11.0) | 5763 / 5405 ms (**6.61%**) | 13527 / 12447 ms (**8.68%**) | **8.01%** | 975 / 777 ms | **8.05%** (53.3% / 58.0%, 4.67pp) | 5.13 / 7.21 ms | 0.07 pp | 157.7 / 163.8 ms | 1.91 / 3.09 ms |
+| `gr_on_high` (1.70 / 16.0) | 9139 / 8199 ms (**11.46%**) | 25502 / 23936 ms (**6.54%**) | **1.41%** | 5517 / 5100 ms | **30.25%** (14.5% / 20.8%, **6.28pp**) | 5.26 / 7.33 ms | 0.06 pp | 250.8 / 306.9 ms | 1.98 / 3.08 ms |
 
 **Key Error Observations (Full Transparency)**:
 - **Aggregate means across all 6 scenarios**: LC TTFT p50 **5.30%**, LC E2E p50 **6.96%**, LC E2E p99 **8.40%**, Low/Med Goodput **5.22%**, Feed Cache Hit Rate **0.41 pp**.
@@ -137,7 +137,7 @@ ssh -N -L 8000:127.0.0.1:8000 <user>@<cluster-login-host>
 ```
 Open **http://localhost:8000** (OpenAPI docs at `http://localhost:8000/docs`).
 
-- **7 Built-in Presets (4 Paper + 2 v2.0 + 1 v3.0 Pure RecSys)**:
+- **8 Built-in Presets (4 Paper + 2 v2.0 + 1 v3.0 Pure RecSys + 1 v3.2 Heterogeneous GPU Fleet)**:
   1. *16-GPU Optimal GR + Turn-2 Early-Exit* (Exp 2, optional ML-1M profile)
   2. *16-GPU Flash-Sale Storm: DualMode vs Naive* (Exp 1)
   3. *Qwen2.5-7B HBM Cliff: DRAM-Offload vs LRU* (Exp 3)
@@ -145,7 +145,9 @@ Open **http://localhost:8000** (OpenAPI docs at `http://localhost:8000/docs`).
   5. *v2: 32-GPU Sharded DLRM (200GB Emb, R=2×S=8) + Coarse Funnel + Guardrail* (Pure Perf)
   6. *v2: Host-DRAM OOM & 8-Shard ANN Tail-at-Scale Stress Test* (Pure Perf)
   7. *v3: 0-LLM Pure RecSys (2× ANN w/ Soft Timeout + Parallel CTR/CVR DLRM w/ Hybrid HBM Cache)* (Pure Perf)
-- **Workbench Controls**: Multi-instance `+ Add` palette on the left, collapsible **Real Traffic Trace (CSV/JSONL)** & **Optional Quality Profile**, per-instance **4D Host Quotas**, **Hybrid HBM Cache**, **Target Pool (`cpu_pool` / `gpu_pool` / `auto`) + Physical Host Pinning**, and **Soft Timeout** on the right, **Fixed Fleet & Per-Node 4D Packing (`GPU/CPU/RAM/NIC`)** drawer at the top, **`Find Max Capacity`** probe + **`Capacity & Bottlenecks`** curve/Top-3 panel at the bottom, and **`Right-Size Current DAG` (Resource BOM Diff)** + **4D Grid Planner** modal.
+  8. *v3.2: Heterogeneous GPU Fleet (2×A100 + 4×RTX4090 + 4×V100S) & Single-Model Multi-GPU Mix* (Pure Perf)
+- **Full Studio UI Guide & Step-by-Step Tutorial (中文)**: See [`docs/STUDIO_GUIDE_AND_TUTORIAL.md`](docs/STUDIO_GUIDE_AND_TUTORIAL.md) for a complete walkthrough of every toolbar button, inspector control, heterogeneous GPU node group / single-model `gpu_mix`, live Progress/ETA ribbon, GR-OneRec saturation diagnosis, and 4 hands-on tutorials.
+- **Workbench Controls**: Multi-instance `+ Add` palette on the left, collapsible **Real Traffic Trace (CSV/JSONL)** & **Optional Quality Profile**, per-instance **4D Host Quotas**, **Heterogeneous GPU Type / Multi-GPU Mix**, **GR Traffic Fraction**, **Hybrid HBM Cache**, **Target Pool (`cpu_pool` / `gpu_pool` / `auto`) + Physical Host Pinning**, and **Soft Timeout** on the right, **Fixed Fleet & Heterogeneous GPU Node Groups (`GPU/CPU/RAM/NIC`)** drawer at the top, **Live Progress & ETA Ribbon** + **`Find Max Capacity`** (adaptive upward/downward probing up to 64× / 20k QPS) + **`Capacity & Bottlenecks`** curve/Top-3/diagnosis panel at the bottom, and **`Right-Size Current DAG` (Resource BOM Diff)** + **4D Grid Planner** modal.
 
 ---
 
