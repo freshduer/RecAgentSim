@@ -1,6 +1,4 @@
-
-
-https://github.com/user-attachments/assets/54f19d32-33ad-4c18-83eb-475f16dcc22e
+https://github.com/user-attachments/assets/8c2e9dcf-09b0-4768-a554-67a024254c7d
 
 # RecAgentSim (Rec-Vidur) v3.2
 
