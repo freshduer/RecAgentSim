@@ -324,7 +324,7 @@ REGISTRY = _EngineRegistry()
 class GPUNodeGroupModel(BaseModel):
     group_id: str = "gpu_group_0"
     gpu_type: Literal["V100S-32GB", "RTX4090-24GB", "L40S-48GB", "A100-80GB"] = "V100S-32GB"
-    num_nodes: int = Field(default=1, ge=0, le=64)
+    num_nodes: int = Field(default=1, ge=0, le=256)
     gpus_per_node: int = Field(default=4, ge=1, le=16)
     gpu_hbm_gb: float = Field(default=32.0, ge=8.0, le=192.0)
     cpu_cores_per_node: int = Field(default=48, ge=4, le=256)
@@ -336,7 +336,7 @@ class GPUNodeGroupModel(BaseModel):
 
 class ClusterHardwareModel(BaseModel):
     fleet_mode: Literal["fixed_fleet", "auto_provision"] = "auto_provision"
-    num_gpu_nodes: Optional[int] = Field(default=None, ge=0, le=64)
+    num_gpu_nodes: Optional[int] = Field(default=None, ge=0, le=256)
     gpu_type: Optional[str] = None
     gpus_per_node: int = Field(default=4, ge=1, le=16)
     gpu_hbm_gb: float = Field(default=32.0, ge=8.0, le=192.0)
@@ -346,7 +346,7 @@ class ClusterHardwareModel(BaseModel):
     intra_node_interconnect: Literal["pcie_gen3", "pcie_gen4", "nvlink"] = "pcie_gen3"
     gpu_node_nic_gbps: float = Field(default=20.0, ge=1.0, le=800.0)
     gpu_node_groups: List[GPUNodeGroupModel] = Field(default_factory=list)
-    num_cpu_nodes: int = Field(default=2, ge=0, le=64)
+    num_cpu_nodes: int = Field(default=2, ge=0, le=256)
     cpu_node_cores: int = Field(default=64, ge=4, le=256)
     cpu_node_ram_gb: float = Field(default=256.0, ge=16.0, le=4096.0)
     cpu_node_nic_gbps: float = Field(default=20.0, ge=1.0, le=800.0)
@@ -362,7 +362,7 @@ class QualityProfileModel(BaseModel):
 
 
 class DLRMV2Model(BaseModel):
-    dp_replicas: Optional[int] = Field(default=None, ge=1, le=32)
+    dp_replicas: Optional[int] = Field(default=None, ge=1, le=256)
     mp_shards: int = Field(default=1, ge=1, le=16)
     emb_table_gb: float = Field(default=16.0, ge=0.5, le=2048.0)
     emb_dim: Literal[32, 64, 128] = 64
@@ -382,7 +382,7 @@ class DLRMV2Model(BaseModel):
 
 class ANNV2Model(BaseModel):
     index_shards: int = Field(default=1, ge=1, le=16)
-    replica_groups: Optional[int] = Field(default=None, ge=1, le=32)
+    replica_groups: Optional[int] = Field(default=None, ge=1, le=256)
     cpu_cores_per_shard: int = Field(default=8, ge=1, le=64)
     ram_gb_per_replica_group: float = Field(default=4.0, ge=0.5, le=512.0)
     catalog_million: float = Field(default=1.0, ge=0.1, le=100.0)
@@ -408,7 +408,7 @@ class CoarseRankerModel(BaseModel):
     enabled: bool = False
     device: Literal["cpu", "gpu"] = "cpu"
     cpu_cores: int = Field(default=8, ge=1, le=128)
-    gpu_replicas: int = Field(default=1, ge=1, le=16)
+    gpu_replicas: int = Field(default=1, ge=1, le=128)
     ram_gb: float = Field(default=8.0, ge=1.0, le=512.0)
     k_in: int = Field(default=1000, ge=50, le=10000)
     k_out: int = Field(default=100, ge=10, le=2000)
@@ -422,7 +422,7 @@ class CoarseRankerModel(BaseModel):
 class SecondStageRerankerModel(BaseModel):
     enabled: bool = False
     device: Literal["gpu", "cpu"] = "gpu"
-    gpu_replicas: int = Field(default=1, ge=1, le=16)
+    gpu_replicas: int = Field(default=1, ge=1, le=128)
     cpu_cores: int = Field(default=8, ge=1, le=128)
     ram_gb: float = Field(default=8.0, ge=1.0, le=512.0)
     k_in: int = Field(default=50, ge=5, le=500)
@@ -473,11 +473,11 @@ class BlueprintConfig(BaseModel):
     cluster_mode: Literal["static_split", "naive_colocate", "sota_prio", "dual_mode_shared"] = "dual_mode_shared"
     llm_model: Literal["Qwen2.5-3B-Instruct", "Qwen2.5-7B-Instruct"] = "Qwen2.5-3B-Instruct"
     gpu_type: Literal["V100S-32GB", "RTX4090-24GB", "L40S-48GB", "A100-80GB"] = "V100S-32GB"
-    num_llm_replicas: int = Field(default=10, ge=0, le=64)
-    num_ann_replicas: int = Field(default=2, ge=1, le=32)
-    num_dlrm_replicas: int = Field(default=2, ge=1, le=32)
-    num_gr_replicas: int = Field(default=4, ge=0, le=128)
-    cpu_nodes: int = Field(default=2, ge=0, le=32)
+    num_llm_replicas: int = Field(default=10, ge=0, le=256)
+    num_ann_replicas: int = Field(default=2, ge=1, le=256)
+    num_dlrm_replicas: int = Field(default=2, ge=1, le=256)
+    num_gr_replicas: int = Field(default=4, ge=0, le=256)
+    cpu_nodes: int = Field(default=2, ge=0, le=256)
     gr_enabled: bool = True
     routing_policy: Literal["ann_only", "gr_only", "adaptive"] = "gr_only"
     adaptive_gr_fraction: float = Field(default=0.50, ge=0.0, le=1.0)

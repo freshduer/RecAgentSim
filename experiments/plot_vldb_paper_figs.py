@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate publication-grade 7.0-inch double-column PVLDB Demo figures.
+"""Generate publication-grade PVLDB Demo figures.
 
 Outputs (into `figures/vldb/`, leaving existing `figures/fig1..6` untouched):
-  - `figures/vldb/fig1_architecture.{pdf,png}`  (7.0 x 2.05 in, 5-layer architecture)
-  - `figures/vldb/fig2_highlights.{pdf,png}`    (7.0 x 1.95 in, 1x4 real-data highlights)
+  - `figures/vldb/fig2_fidelity_singlecol.{pdf,png}` (single-column 1x2 real-vs-sim fidelity)
+  - `figures/vldb/fig3_scaleout_5panel.{pdf,png}`    (double-column 1x5 cross-GPU & 16-256 GPU scale-out)
 """
 
 from __future__ import annotations
@@ -15,13 +15,13 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VAL_DIR = REPO_ROOT / "data" / "validation_v3"
 RES_DIR = REPO_ROOT / "data" / "results_phase3"
+SCALE_DIR = REPO_ROOT / "data" / "results_scaleout"
 OUT_DIR = REPO_ROOT / "figures" / "vldb"
 
 
@@ -29,16 +29,16 @@ def _apply_paper_rc() -> None:
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
-            "font.size": 8.0,
-            "axes.titlesize": 7.8,
-            "axes.labelsize": 7.4,
-            "xtick.labelsize": 6.8,
-            "ytick.labelsize": 6.8,
-            "legend.fontsize": 5.9,
-            "axes.linewidth": 0.65,
-            "axes.edgecolor": "#475569",
-            "grid.color": "#E2E8F0",
-            "grid.linewidth": 0.5,
+            "font.size": 9.3,
+            "axes.titlesize": 9.6,
+            "axes.labelsize": 9.3,
+            "xtick.labelsize": 8.5,
+            "ytick.labelsize": 8.5,
+            "legend.fontsize": 8.0,
+            "axes.linewidth": 0.75,
+            "axes.edgecolor": "#334155",
+            "grid.color": "#94A3B8",
+            "grid.linewidth": 0.65,
             "grid.linestyle": "--",
             "pdf.fonttype": 42,
             "ps.fonttype": 42,
@@ -48,486 +48,407 @@ def _apply_paper_rc() -> None:
 
 
 def _style_ax(ax: plt.Axes) -> None:
+    """Clean VLDB style: horizontal y-axis gray dashed gridlines ONLY (no x-grid)."""
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.tick_params(length=2.4, width=0.6, pad=1.8)
-    ax.grid(True, alpha=0.85, zorder=0)
+    ax.tick_params(length=2.6, width=0.7, pad=2.0, colors="#1E293B")
+    ax.grid(False, axis="x")
+    ax.grid(True, axis="y", color="#94A3B8", linestyle="--", linewidth=0.65, alpha=0.70, zorder=0)
     ax.set_axisbelow(True)
 
 
-def plot_fig2_highlights(out_dir: Path) -> None:
-    """1x4 compact PVLDB highlights figure strictly from real repo data."""
+# Unified Paper Color Palette (Original Crisp Royal Blue · Original Red #DC2626 · Neutral Slate)
+PAL_BLUE = "#1D4ED8"
+PAL_BLUE_BAR = "#2563EB"
+PAL_RED = "#DC2626"
+PAL_RED_BAR = "#DC2626"
+PAL_DARK = "#334155"
+PAL_SLATE = "#64748B"
+
+
+def plot_fig2_fidelity_singlecol(out_dir: Path) -> None:
+    """Single-column 1x2 PVLDB Fidelity figure (5.4 x 2.55 in -> scales cleanly to columnwidth 3.35 in):
+      (a) E2E Dynamic Queueing Time-Series (Real Cluster vs. RecAgentSim, Med & High Load, r=0.998)
+      (b) Multi-Tier Real-Hardware Calibration Error (4090 DLRM, Hybrid Cache, 9-Node ANN, Cluster E2E)
+    """
     _apply_paper_rc()
+    plt.rcParams.update(
+        {
+            "axes.titlesize": 11.2,
+            "axes.labelsize": 10.2,
+            "xtick.labelsize": 9.0,
+            "ytick.labelsize": 9.0,
+            "legend.fontsize": 8.4,
+        }
+    )
 
     v100s_rep = json.loads((VAL_DIR / "v100s_deep_fidelity_report.json").read_text(encoding="utf-8"))
-    agg = v100s_rep["aggregate"]
-    ts_df = pd.read_csv(RES_DIR / "exp1_fallback_storm_timeseries.csv")
-    xover_df = pd.read_csv(RES_DIR / "exp2_gr_crossover_qps.csv")
-    kv_df = pd.read_csv(RES_DIR / "exp3_kv_policies_7b.csv")
+    hetero_rep = json.loads((VAL_DIR / "hetero_gpu_hybrid_cache_report.json").read_text(encoding="utf-8"))
+    ann9_df = pd.read_csv(VAL_DIR / "multinode_8shard_ann_validation.csv")
+    e2e_ts_df = pd.read_csv(VAL_DIR / "e2e_timeseries_gt_vs_sim.csv")
+
+    ann_row = ann9_df[(ann9_df["regime"] == "soft_timeout_8node_8m") & (ann9_df["soft_timeout_ms"] == 0.0)].iloc[0]
+    ann9_err = abs(float(ann_row["sim_e2e_p99_ms"]) - float(ann_row["e2e_p99_ms"])) / float(ann_row["e2e_p99_ms"]) * 100.0
+
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(5.4, 2.55), gridspec_kw={"width_ratios": [1.08, 1.0]})
+    fig.patch.set_facecolor("#FFFFFF")
+
+    # (a) E2E Dynamic Queueing Time-Series (Real vs. Sim) — Original Blue & Red
+    _style_ax(ax_a)
+    for scen, col, lbl in [("gr_on_med", PAL_BLUE, "Med Load"), ("gr_on_high", PAL_RED, "High Load")]:
+        sub = e2e_ts_df[e2e_ts_df["scenario"] == scen].sort_values("time_s")
+        ax_a.plot(
+            sub["time_s"].values,
+            sub["real_ms"].values / 1000.0,
+            color=col,
+            linestyle="-",
+            marker="o",
+            markersize=3.6,
+            linewidth=1.7,
+            label=f"Real ({lbl})",
+            zorder=4,
+        )
+        ax_a.plot(
+            sub["time_s"].values,
+            sub["sim_ms"].values / 1000.0,
+            color=col,
+            linestyle="--",
+            marker="s",
+            markersize=3.2,
+            markerfacecolor="white",
+            markeredgewidth=1.0,
+            linewidth=1.45,
+            label=f"Sim ({lbl})",
+            zorder=3,
+        )
+    ax_a.set_xlim(-2, 124)
+    ax_a.set_xticks([0, 30, 60, 90, 120])
+    ax_a.set_ylim(2, 27.5)
+    ax_a.set_yticks([5, 10, 15, 20, 25])
+    ax_a.set_xlabel("Elapsed Time (s)", labelpad=2.4)
+    ax_a.set_ylabel("Mean E2E Latency (s)", labelpad=2.2)
+    ax_a.set_title("(a) E2E Real vs. Sim", fontweight="bold", pad=5.5)
+    ax_a.legend(
+        loc="upper left",
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor="#CBD5E1",
+        framealpha=0.95,
+        handlelength=1.05,
+        handletextpad=0.28,
+        borderpad=0.18,
+        labelspacing=0.14,
+        fontsize=7.8,
+    )
+
+    # (b) Multi-Tier Real-Hardware Calibration Error — Cohesive Blue Bars + Original Red Target Line
+    _style_ax(ax_b)
+    val_labels = ["4090\nDLRM", "Hybrid\nCache", "9-Node\nANN", "Cluster\nE2E"]
+    val_errs = [
+        float(hetero_rep["rtx4090_216pt_dlrm_cross_gpu_validation"]["overall_median_rel_err_pct"]),
+        float(hetero_rep["hybrid_hbm_cache_validation"]["V100S-32GB"]["law_median_rel_err_pct"]),
+        ann9_err,
+        float(v100s_rep["aggregate"]["full_des_mean_p99_err_pct"]),
+    ]
+    x_b = np.arange(len(val_labels))
+    ax_b.bar(x_b, val_errs, width=0.52, color=PAL_BLUE_BAR, edgecolor="#0F172A", linewidth=0.45, zorder=3)
+    ax_b.axhline(10.0, color=PAL_RED, linestyle="--", linewidth=1.35, label="10% Error Target", zorder=4)
+    ax_b.set_xticks(x_b)
+    ax_b.set_xticklabels(val_labels, fontsize=8.4, linespacing=0.95)
+    ax_b.set_xlim(-0.55, 3.55)
+    ax_b.set_ylim(0, 13.8)
+    ax_b.set_yticks([0, 4, 8, 12])
+    ax_b.set_xlabel("Hardware Validation Tier", labelpad=2.4)
+    ax_b.set_ylabel("Sim Error (%)", labelpad=2.2)
+    ax_b.set_title("(b) Calibration Error", fontweight="bold", pad=5.5)
+    ax_b.legend(
+        loc="upper left",
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor="#CBD5E1",
+        framealpha=0.95,
+        handlelength=1.15,
+        handletextpad=0.32,
+        borderpad=0.24,
+        fontsize=8.3,
+    )
+
+    fig.subplots_adjust(left=0.115, right=0.985, bottom=0.245, top=0.865, wspace=0.35)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_dir / "fig2_fidelity_singlecol.pdf")
+    fig.savefig(out_dir / "fig2_fidelity_singlecol.png", dpi=300)
+    plt.close(fig)
+    print(f"[OK] Saved {out_dir / 'fig2_fidelity_singlecol.pdf'} & .png")
+
+
+def plot_fig3_scaleout_5panel(out_dir: Path) -> None:
+    """Double-column 1x5 PVLDB Scale-Out & Cross-Hardware figure (10.8 x 2.55 in, Unified Blue-Orange-Slate):
+      (a) Cross-GPU Hybrid HBM Cache (Real vs. Sim on V100S Gen3 & RTX 4090 Gen4)
+      (b) 16 -> 256 GPU (6-96 Hosts) Flash-Sale Goodput Scale-Out (4 schedulers)
+      (c) 16 -> 256 GPU (6-96 Hosts) Heterogeneous Fleet Serving Cost ($/1k LC req)
+      (d) 64-GPU (24-Host) Qwen2.5-7B 9.69 GiB KV HBM Cliff (4 KV policies)
+      (e) 16 -> 256 GPU (6-96 Hosts) Single-Core DES Runtime Scaling
+    """
+    from rec_sim.core.v2_resources import V2HardwareModels
+
+    _apply_paper_rc()
+
+    prof_dir = REPO_ROOT / "data" / "profiles"
+    hybrid_df = pd.read_csv(prof_dir / "dlrm_hybrid_cache_gt.csv")
+    v2_models = V2HardwareModels(prof_dir)
+    s1a_df = pd.read_csv(SCALE_DIR / "exp_s1a_flash_sale_scaleout_16_to_256.csv")
+    s1b_df = pd.read_csv(SCALE_DIR / "exp_s1b_hetero_fleet_scaleout_16_to_256.csv")
+    s3_df = pd.read_csv(SCALE_DIR / "exp_s3_exact_64gpu_7b_kv.csv")
+
+    ep_map = {
+        (str(r.gpu_id), int(r.k_candidates), int(r.batch_requests), float(r.hit_rate)): float(r.real_p50_ms)
+        for r in hybrid_df.itertuples()
+        if float(r.hit_rate) in (0.0, 1.0)
+    }
 
     fig, axes = plt.subplots(
         1,
-        4,
-        figsize=(7.0, 1.95),
-        gridspec_kw={"width_ratios": [0.92, 1.05, 1.07, 1.06]},
+        5,
+        figsize=(11.2, 2.75),
+        gridspec_kw={"width_ratios": [1.08, 1.04, 1.20, 1.04, 1.12]},
     )
     fig.patch.set_facecolor("#FFFFFF")
+    ax_a, ax_b, ax_c, ax_d, ax_e = axes
+    scales = [16, 32, 64, 128, 256]
 
     # ------------------------------------------------------------------
-    # (a) 3x V100S E2E p99 Error Ablation
+    # (a) Cross-GPU Hybrid HBM Cache (Real vs. Sim, V100S=Blue & 4090=Red)
     # ------------------------------------------------------------------
-    ax = axes[0]
-    _style_ax(ax)
-    ax.grid(True, axis="y", alpha=0.85, zorder=0)
-    ax.grid(False, axis="x")
-
-    ablation_labels = ["Full\nDES", "No-\nBatch", "No-\nQueue"]
-    ablation_vals = [
-        float(agg["full_des_mean_p99_err_pct"]),
-        float(agg["ablation_no_batch_slowdown_mean_p99_err_pct"]),
-        float(agg["ablation_no_queue_mean_p99_err_pct"]),
-    ]
-    bar_colors = ["#1D4ED8", "#D97706", "#DC2626"]
-    x_pos = np.arange(len(ablation_labels))
-    bars = ax.bar(x_pos, ablation_vals, width=0.52, color=bar_colors, edgecolor="#0F172A", linewidth=0.45, zorder=3)
-    ax.axhline(10.0, color="#059669", linestyle=":", linewidth=1.0, label="10% target", zorder=4)
-    for b, val in zip(bars, ablation_vals):
-        ax.text(
-            b.get_x() + b.get_width() / 2.0,
-            val + 2.3,
-            f"{val:.2f}%",
-            ha="center",
-            va="bottom",
-            fontsize=6.2,
-            fontweight="bold",
-            color="#0F172A",
-        )
-    ax.set_xticks(x_pos)
-    ax.set_xticklabels(ablation_labels, fontsize=6.6)
-    ax.set_xlim(-0.52, 2.52)
-    ax.set_ylim(0, 88)
-    ax.set_yticks([0, 20, 40, 60, 80])
-    ax.set_ylabel("Mean p99 Err (%)", labelpad=2.0)
-    ax.set_title("(a) 3×V100S Ablation", fontweight="bold", pad=4.0)
-    ax.legend(
-        loc="upper left",
+    _style_ax(ax_a)
+    for gt, col, short_gt in [("V100S-32GB", PAL_BLUE, "V100S"), ("RTX4090-24GB", PAL_RED, "RTX 4090")]:
+        sub = hybrid_df[(hybrid_df["gpu_id"] == gt) & (hybrid_df["k_candidates"] == 100) & (hybrid_df["batch_requests"] == 32)].sort_values("hit_rate")
+        hrs = sub["hit_rate"].values * 100.0
+        reals = sub["real_p50_ms"].values
+        l0 = ep_map[(gt, 100, 32, 0.0)]
+        l1 = ep_map[(gt, 100, 32, 1.0)]
+        probe = 0.045 / v2_models.gpu_speed_factor(gt, "dlrm_hbm")
+        sims = np.array([
+            float(h) * l1 + (1.0 - float(h)) * l0 + (probe if 0.0 < float(h) < 1.0 else 0.0)
+            for h in sub["hit_rate"].values
+        ])
+        ax_a.plot(hrs, reals, color=col, linestyle="-", marker="o", markersize=3.4, linewidth=1.6, label=f"Real {short_gt}", zorder=4)
+        ax_a.plot(hrs, sims, color=col, linestyle="--", marker="s", markersize=2.9, markerfacecolor="white", markeredgewidth=0.9, linewidth=1.35, label=f"Sim {short_gt}", zorder=3)
+    ax_a.set_xlim(-4, 104)
+    ax_a.set_xticks([0, 25, 50, 75, 100])
+    ax_a.set_ylim(0, 11.4)
+    ax_a.set_yticks([0, 2.5, 5.0, 7.5, 10.0])
+    ax_a.set_xlabel("HBM Cache Hit Rate (%)", labelpad=2.4)
+    ax_a.set_ylabel("DLRM Batch-32 p50 (ms)", labelpad=2.0)
+    ax_a.set_title("(a) Hybrid Cache Real vs. Sim", fontweight="bold", pad=5.5)
+    ax_a.legend(
+        loc="upper right",
         frameon=True,
         facecolor="#FFFFFF",
-        edgecolor="#E2E6EC",
+        edgecolor="#CBD5E1",
         framealpha=0.95,
-        handlelength=1.1,
-        handletextpad=0.3,
-        borderpad=0.22,
+        handlelength=1.05,
+        handletextpad=0.28,
+        borderpad=0.20,
+        labelspacing=0.14,
+        fontsize=7.8,
     )
 
     # ------------------------------------------------------------------
-    # (b) 16-GPU Flash-Sale Cascade Storm LC p99 Time-Series
+    # (b) 16 -> 256 GPU Flash-Sale Goodput Scale-Out
     # ------------------------------------------------------------------
-    ax = axes[1]
-    _style_ax(ax)
-
-    ax.axvspan(25.0, 45.0, color="#FEE2E2", alpha=0.65, zorder=1)
-    ax.text(35.0, 214.0, "Burst", fontsize=6.2, color="#B91C1C", ha="center", va="top", fontweight="bold")
-
-    mode_styles = [
-        ("Naive-Colocate", "#DC2626", "-", "Naive"),
-        ("Static-Split", "#64748B", "--", "Static"),
-        ("SOTA-Prio", "#EA580C", "-.", "SOTA-Prio"),
-        ("DualMode-Coord", "#1D4ED8", "-", "DualMode"),
+    _style_ax(ax_b)
+    x_b = np.arange(len(scales))
+    sched_styles = [
+        ("DualMode-Coord", PAL_BLUE, "-", "o", "DualMode-Coord"),
+        ("SOTA-Prio", PAL_RED, "--", "s", "SOTA-Prio"),
+        ("Naive-Colocate", PAL_DARK, "-.", "^", "Naive-Colocate"),
+        ("Static-Split", PAL_SLATE, ":", "v", "Static-Split"),
     ]
-    for raw_lbl, col, ls, short_lbl in mode_styles:
-        sub = ts_df[ts_df["arch_label"] == raw_lbl].sort_values("time_sec")
-        ax.plot(
-            sub["time_sec"],
-            sub["lc_e2e_p99_ms"] / 1000.0,
+    for raw_lbl, col, ls, mk, short_lbl in sched_styles:
+        sub = s1a_df[s1a_df["arch_label"] == raw_lbl].sort_values("total_gpus")
+        ax_b.plot(
+            x_b,
+            sub["lc_goodput_qps"].values,
             color=col,
             linestyle=ls,
-            linewidth=1.35 if raw_lbl == "DualMode-Coord" else 1.15,
+            marker=mk,
+            markersize=3.4,
+            linewidth=1.6 if raw_lbl == "DualMode-Coord" else 1.25,
             label=short_lbl,
             zorder=4 if raw_lbl == "DualMode-Coord" else 3,
         )
-    ax.axhline(6.0, color="#0F172A", linestyle=":", linewidth=0.9, label="6s SLA", zorder=2)
-
-    ax.set_xlim(0, 74)
-    ax.set_xticks([0, 25, 45, 70])
-    ax.set_ylim(0, 224)
-    ax.set_yticks([0, 50, 100, 150, 200])
-    ax.set_xlabel("Time (s)", labelpad=2.0)
-    ax.set_ylabel("LC E2E p99 (s)", labelpad=2.0)
-    ax.set_title("(b) Flash-Sale Storm", fontweight="bold", pad=4.0)
-    ax.legend(
-        loc="center right",
-        bbox_to_anchor=(0.99, 0.50),
-        frameon=True,
-        facecolor="#FFFFFF",
-        edgecolor="#E2E6EC",
-        framealpha=0.95,
-        handlelength=1.0,
-        handletextpad=0.28,
-        borderpad=0.2,
-        labelspacing=0.13,
-    )
-
-    # ------------------------------------------------------------------
-    # (c) 16-GPU GR-SID vs LLM-Scale Traffic Crossover
-    # ------------------------------------------------------------------
-    ax = axes[2]
-    _style_ax(ax)
-
-    # Highlight two exact traffic crossover thresholds: 18 QPS and 28-32 QPS
-    ax.axvline(18.0, color="#475569", linestyle="--", linewidth=0.8, zorder=2)
-    ax.axvspan(28.0, 32.0, color="#DBEAFE", alpha=0.60, zorder=1)
-    ax.text(18.6, 0.207, "18", fontsize=6.1, color="#334155", ha="left", va="top", fontweight="bold")
-    ax.text(30.0, 0.207, "28–32", fontsize=5.9, color="#1D4ED8", ha="center", va="top", fontweight="bold")
-
-    xover_styles = [
-        ("ANN-Only (14L+0G+2D)", "#64748B", "o", "ANN-Only"),
-        ("GR-Only B16 (10L+4G+2D)", "#DC2626", "s", "GR-Only"),
-        ("Hybrid GR B16 (12L+2G+2D)", "#1D4ED8", "^", "Hybrid GR"),
-        ("GR-Only B16 + Turn-2 EE (10L+4G+2D)", "#059669", "D", "GR+T2-EE"),
-    ]
-    for raw_lbl, col, mk, short_lbl in xover_styles:
-        sub = xover_df[xover_df["config_label"] == raw_lbl].sort_values("target_lc_qps")
-        ax.plot(
-            sub["target_lc_qps"],
-            sub["utility_weighted_goodput"],
-            color=col,
-            marker=mk,
-            markersize=2.4,
-            linewidth=1.18,
-            label=short_lbl,
-            zorder=4 if "Turn-2" in raw_lbl or "Hybrid" in raw_lbl else 3,
-        )
-
-    ax.set_xlim(4.8, 33.4)
-    ax.set_xticks([6, 12, 18, 24, 32])
-    ax.set_ylim(0, 0.215)
-    ax.set_yticks([0.0, 0.05, 0.10, 0.15, 0.20])
-    ax.set_xlabel("Offered LC QPS", labelpad=2.0)
-    ax.set_ylabel("Util. Goodput", labelpad=2.0)
-    ax.set_title("(c) GR-SID Crossover", fontweight="bold", pad=4.0)
-    ax.legend(
+    ax_b.set_xticks(x_b)
+    ax_b.set_xticklabels(["16", "32", "64", "128", "256"])
+    ax_b.set_xlim(-0.25, 4.25)
+    ax_b.set_ylim(0, 315)
+    ax_b.set_yticks([0, 100, 200, 300])
+    ax_b.set_xlabel("Cluster GPUs (6–96 Hosts)", labelpad=2.4)
+    ax_b.set_ylabel("LC Goodput (QPS)", labelpad=2.0)
+    ax_b.set_title("(b) Flash-Sale Scale-Out", fontweight="bold", pad=5.5)
+    ax_b.legend(
         loc="upper left",
         frameon=True,
         facecolor="#FFFFFF",
-        edgecolor="#E2E6EC",
+        edgecolor="#CBD5E1",
         framealpha=0.95,
         handlelength=1.05,
-        handletextpad=0.3,
-        borderpad=0.2,
-        labelspacing=0.13,
+        handletextpad=0.28,
+        borderpad=0.22,
+        labelspacing=0.15,
+        fontsize=7.9,
     )
 
     # ------------------------------------------------------------------
-    # (d) Qwen2.5-7B 9.69 GiB HBM Cliff (4 KV Policies)
+    # (c) 16 -> 256 GPU Heterogeneous Fleet Serving Cost (Slate / Blue / Red)
     # ------------------------------------------------------------------
-    ax = axes[3]
-    _style_ax(ax)
-
-    cscale = sorted(kv_df["context_token_scale"].unique())[0]
-    kv_sub = kv_df[kv_df["context_token_scale"] == cscale]
-    kv_styles = [
-        ("LRU-Recompute", "#DC2626", "-", "o", "LRU-Recomp"),
-        ("CDF-Lease (Continuum)", "#EA580C", "--", "s", "CDF-Lease"),
-        ("Semantic-Hint (Sutradhara)", "#7C3AED", "-.", "^", "Sem-Hint"),
-        ("DRAM-Offload (PCIe 11-15x)", "#059669", "-", "D", "DRAM-Offload"),
+    _style_ax(ax_c)
+    x_c = np.arange(len(scales))
+    w_c = 0.26
+    fleet_specs = [
+        ("homo_v100s", "Homo V100S-32GB", PAL_SLATE, -w_c),
+        ("hetero_4090_v100s_a100", "Hetero (4090+V100S+A100)", PAL_BLUE_BAR, 0.0),
+        ("homo_rtx4090", "Homo RTX 4090-24GB", PAL_RED_BAR, +w_c),
     ]
-    for raw_lbl, col, ls, mk, short_lbl in kv_styles:
-        sub = kv_sub[kv_sub["policy_label"] == raw_lbl].sort_values("target_lc_qps")
-        ax.plot(
-            sub["target_lc_qps"],
-            sub["lc_e2e_p99_ms"] / 1000.0,
+    for fkey, flbl, col, dx in fleet_specs:
+        sub = s1b_df[s1b_df["fleet_kind"] == fkey].sort_values("total_gpus")
+        ax_c.bar(
+            x_c + dx,
+            sub["cost_per_1k_lc_usd"].values,
+            width=w_c,
+            color=col,
+            edgecolor="#0F172A",
+            linewidth=0.42,
+            label=flbl,
+            zorder=3,
+        )
+    ax_c.set_xticks(x_c)
+    ax_c.set_xticklabels(["16", "32", "64", "128", "256"])
+    ax_c.set_xlim(-0.55, 4.55)
+    ax_c.set_ylim(0, 0.72)
+    ax_c.set_yticks([0.0, 0.15, 0.30, 0.45, 0.60])
+    ax_c.set_xlabel("Cluster GPUs (6–96 Hosts)", labelpad=2.4)
+    ax_c.set_ylabel("Cost ($ / 1k LC Req)", labelpad=2.0)
+    ax_c.set_title("(c) Hetero Fleet Cost", fontweight="bold", pad=5.5)
+    ax_c.legend(
+        loc="upper left",
+        ncol=1,
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor="#CBD5E1",
+        framealpha=0.95,
+        handlelength=0.85,
+        handletextpad=0.26,
+        borderpad=0.18,
+        labelspacing=0.14,
+        fontsize=7.4,
+    )
+
+    # ------------------------------------------------------------------
+    # (d) 64-GPU (24-Host) Qwen2.5-7B 9.69 GiB KV HBM Cliff (Unified Palette)
+    # ------------------------------------------------------------------
+    _style_ax(ax_d)
+    kv_styles = [
+        ("lru_recompute", PAL_RED, "-", "o", "LRU-Recompute"),
+        ("cdf_lease", PAL_DARK, "--", "s", "CDF-Lease"),
+        ("semantic_hint", PAL_SLATE, "-.", "^", "Semantic-Hint"),
+        ("dram_offload", PAL_BLUE, "-", "D", "DRAM-Offload"),
+    ]
+    for pkey, col, ls, mk, short_lbl in kv_styles:
+        sub = s3_df[s3_df["kv_policy"] == pkey].sort_values("target_lc_qps")
+        ax_d.plot(
+            sub["target_lc_qps"].values,
+            sub["lc_e2e_p99_ms"].values / 1000.0,
             color=col,
             linestyle=ls,
             marker=mk,
-            markersize=2.4,
-            linewidth=1.22,
+            markersize=4.8 if pkey == "lru_recompute" else 3.1,
+            markerfacecolor="white" if pkey == "lru_recompute" else col,
+            markeredgewidth=0.9,
+            linewidth=2.1 if pkey == "lru_recompute" else 1.45,
             label=short_lbl,
-            zorder=4 if "DRAM" in raw_lbl else 3,
+            zorder=2 if pkey == "lru_recompute" else (4 if pkey == "dram_offload" else 3),
         )
-
-    # Annotate 3.58x p99 reduction cleanly to the right of the vertical arrow (zero curve overlap)
-    ax.annotate(
-        "",
-        xy=(12.5, 65.0),
-        xytext=(12.5, 206.0),
-        arrowprops=dict(arrowstyle="<->", color="#059669", lw=0.9, shrinkA=0, shrinkB=0),
-        zorder=5,
-    )
-    ax.text(12.75, 136.0, "3.58×", fontsize=6.4, color="#059669", ha="left", va="center", fontweight="bold")
-
-    ax.set_xlim(3.5, 14.95)
-    ax.set_xticks([4, 6, 8, 10, 12])
-    ax.set_ylim(0, 234)
-    ax.set_yticks([0, 50, 100, 150, 200])
-    ax.set_xlabel("Offered LC QPS (4×7B)", labelpad=2.0)
-    ax.set_ylabel("LC E2E p99 (s)", labelpad=2.0)
-    ax.set_title("(d) 7B 9.69 GiB Cliff", fontweight="bold", pad=4.0)
-    ax.legend(
+    ax_d.set_xlim(30, 118)
+    ax_d.set_xticks([36, 54, 72, 95, 113])
+    ax_d.set_ylim(0, 238)
+    ax_d.set_yticks([0, 50, 100, 150, 200])
+    ax_d.set_xlabel("Offered LC QPS (64G 7B)", labelpad=2.4)
+    ax_d.set_ylabel("LC E2E p99 (s)", labelpad=2.0)
+    ax_d.set_title("(d) 64-GPU 7B KV Cliff", fontweight="bold", pad=5.5)
+    ax_d.legend(
         loc="upper left",
         frameon=True,
         facecolor="#FFFFFF",
-        edgecolor="#E2E6EC",
+        edgecolor="#CBD5E1",
         framealpha=0.95,
         handlelength=1.05,
-        handletextpad=0.3,
-        borderpad=0.2,
-        labelspacing=0.13,
+        handletextpad=0.28,
+        borderpad=0.22,
+        labelspacing=0.15,
+        fontsize=7.9,
     )
 
-    fig.subplots_adjust(left=0.062, right=0.988, bottom=0.215, top=0.875, wspace=0.36)
+    # ------------------------------------------------------------------
+    # (e) 16 -> 256 GPU Single-Core DES Runtime Scaling (Blue & Crimson Red)
+    # ------------------------------------------------------------------
+    _style_ax(ax_e)
+    x_e = np.arange(len(scales))
+    w_e = 0.34
+    dm_wall = s1a_df[s1a_df["arch_label"] == "DualMode-Coord"].sort_values("total_gpus")["sim_wall_s"].values
+    het_wall = s1b_df[s1b_df["fleet_kind"] == "hetero_4090_v100s_a100"].sort_values("total_gpus")["sim_wall_s"].values
+    ax_e.bar(
+        x_e - w_e / 2,
+        dm_wall,
+        width=w_e,
+        color=PAL_BLUE_BAR,
+        edgecolor="#0F172A",
+        linewidth=0.45,
+        label="Agentic Storm (248K req)",
+        zorder=3,
+    )
+    ax_e.bar(
+        x_e + w_e / 2,
+        het_wall,
+        width=w_e,
+        color=PAL_RED_BAR,
+        edgecolor="#0F172A",
+        linewidth=0.45,
+        label="Hetero 4D Fleet (30s)",
+        zorder=3,
+    )
+    ax_e.set_xticks(x_e)
+    ax_e.set_xticklabels(["16", "32", "64", "128", "256"])
+    ax_e.set_xlim(-0.55, 4.55)
+    ax_e.set_ylim(0, 41.0)
+    ax_e.set_yticks([0, 10, 20, 30, 40])
+    ax_e.set_xlabel("Cluster GPUs (6–96 Hosts)", labelpad=2.4)
+    ax_e.set_ylabel("Single-Core DES Time (s)", labelpad=2.0)
+    ax_e.set_title("(e) DES Runtime Scaling", fontweight="bold", pad=5.5)
+    ax_e.legend(
+        loc="upper left",
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor="#CBD5E1",
+        framealpha=0.95,
+        handlelength=0.90,
+        handletextpad=0.28,
+        borderpad=0.20,
+        labelspacing=0.16,
+        fontsize=7.7,
+    )
+
+    fig.subplots_adjust(left=0.052, right=0.976, bottom=0.205, top=0.870, wspace=0.41)
     out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_dir / "fig2_highlights.pdf")
-    fig.savefig(out_dir / "fig2_highlights.png", dpi=300)
+    fig.savefig(out_dir / "fig3_scaleout_5panel.pdf")
+    fig.savefig(out_dir / "fig3_scaleout_5panel.png", dpi=300)
     plt.close(fig)
-    print(f"[OK] Saved {out_dir / 'fig2_highlights.pdf'} & .png")
+    print(f"[OK] Saved {out_dir / 'fig3_scaleout_5panel.pdf'} & .png")
 
-
-def plot_fig1_architecture(out_dir: Path) -> None:
-    """Minimalist light-mode 5-layer RecAgentSim v3.0 architecture diagram (7.0 x 2.05 in)."""
-    _apply_paper_rc()
-
-    fig, ax = plt.subplots(figsize=(7.0, 2.05))
-    fig.patch.set_facecolor("#FFFFFF")
-    ax.set_facecolor("#FFFFFF")
-    ax.set_xlim(0.0, 7.0)
-    ax.set_ylim(0.0, 2.05)
-    ax.axis("off")
-
-    C_BORDER = "#CBD5E1"
-    C_LIGHT_BORDER = "#E2E6EC"
-    C_PANEL_BG = "#F8FAFC"
-    C_PRIMARY = "#1D4ED8"
-    C_PRIMARY_SOFT = "#EFF6FF"
-    C_TEXT = "#0F172A"
-    C_MUTED = "#475569"
-
-    # 5 horizontal columns: widths sum = 1.22+1.22+1.36+1.28+1.22 = 6.30; 4 gaps * 0.155 = 0.62; margins 0.04 each -> 7.00
-    cols = [
-        {
-            "x": 0.04,
-            "w": 1.22,
-            "num": "1",
-            "title": "Microbench",
-            "sub": "profiler/ CSVs",
-            "cards": [
-                ("vLLM 3B/7B KV", "PCIe D2H / H2D"),
-                ("864-pt DLRM", "HBM vs DRAM"),
-                ("ANN·GR·NCCL", "20G NIC · gRPC"),
-            ],
-        },
-        {
-            "x": 1.415,
-            "w": 1.22,
-            "num": "2",
-            "title": "Predictors",
-            "sub": "Calibration",
-            "cards": [
-                ("Physics-Ridge", "<3% CV MAPE"),
-                ("DLRM Hybrid", "HBM Hot Cache"),
-                ("All-to-All & ANN", "Scatter-Gather"),
-            ],
-        },
-        {
-            "x": 2.79,
-            "w": 1.36,
-            "num": "3",
-            "title": "4D Pack & DES",
-            "sub": "Core Engine",
-            "cards": [
-                ("Per-Node 4D Pack", "GPU/CPU/RAM/NIC"),
-                ("Typed Free DAG", "Dual-Mode / 0-LLM"),
-                ("KV & Soft Timeout", "Trace / Qual. Plug"),
-            ],
-            "highlight": True,
-        },
-        {
-            "x": 4.305,
-            "w": 1.28,
-            "num": "4",
-            "title": "Plan & Diag",
-            "sub": "Decision Layer",
-            "cards": [
-                ("Capacity Probe", "SLA Knee & Top-3"),
-                ("Right-Size BOM", "Node / Comp Diff"),
-                ("11-Dim Diagnosis", "1-Click Quick-Fix"),
-            ],
-        },
-        {
-            "x": 5.74,
-            "w": 1.22,
-            "num": "5",
-            "title": "Visual Studio",
-            "sub": "FastAPI + React",
-            "cards": [
-                ("React Flow DAG", "Live Health LEDs"),
-                ("4D Fleet Drawer", "Fixed/Auto · 0-CPU"),
-                ("ECharts Views", "18-Stage & Curves"),
-            ],
-        },
-    ]
-
-    y_bot = 0.34
-    y_top = 2.00
-    panel_h = y_top - y_bot
-    hdr_h = 0.34
-
-    for col in cols:
-        x, w = col["x"], col["w"]
-        is_hi = col.get("highlight", False)
-
-        outer = FancyBboxPatch(
-            (x, y_bot),
-            w,
-            panel_h,
-            boxstyle="round,pad=0.0,rounding_size=0.05",
-            facecolor=C_PRIMARY_SOFT if is_hi else C_PANEL_BG,
-            edgecolor=C_PRIMARY if is_hi else C_LIGHT_BORDER,
-            linewidth=1.0 if is_hi else 0.85,
-            zorder=1,
-        )
-        ax.add_patch(outer)
-
-        hdr_bg = FancyBboxPatch(
-            (x + 0.028, y_top - hdr_h - 0.025),
-            w - 0.056,
-            hdr_h,
-            boxstyle="round,pad=0.0,rounding_size=0.038",
-            facecolor=C_PRIMARY if is_hi else "#FFFFFF",
-            edgecolor=C_PRIMARY if is_hi else C_LIGHT_BORDER,
-            linewidth=0.7,
-            zorder=2,
-        )
-        ax.add_patch(hdr_bg)
-
-        ax.text(
-            x + w / 2.0,
-            y_top - 0.135,
-            f"{col['num']}. {col['title']}",
-            fontsize=8.2,
-            fontweight="bold",
-            color="#FFFFFF" if is_hi else C_PRIMARY,
-            ha="center",
-            va="center",
-            zorder=3,
-        )
-        ax.text(
-            x + w / 2.0,
-            y_top - 0.285,
-            col["sub"],
-            fontsize=8.0,
-            color="#DBEAFE" if is_hi else C_MUTED,
-            ha="center",
-            va="center",
-            zorder=3,
-        )
-
-        card_top_start = y_top - hdr_h - 0.068
-        card_h = 0.37
-        card_gap = 0.045
-        for idx, (line1, line2) in enumerate(col["cards"]):
-            cy = card_top_start - (idx + 1) * card_h - idx * card_gap
-            card = FancyBboxPatch(
-                (x + 0.032, cy),
-                w - 0.064,
-                card_h,
-                boxstyle="round,pad=0.0,rounding_size=0.032",
-                facecolor="#FFFFFF",
-                edgecolor=C_BORDER if is_hi else C_LIGHT_BORDER,
-                linewidth=0.7,
-                zorder=2,
-            )
-            ax.add_patch(card)
-            ax.text(
-                x + w / 2.0,
-                cy + card_h * 0.67,
-                line1,
-                fontsize=8.0,
-                fontweight="bold",
-                color=C_TEXT,
-                ha="center",
-                va="center",
-                zorder=3,
-            )
-            ax.text(
-                x + w / 2.0,
-                cy + card_h * 0.28,
-                line2,
-                fontsize=8.0,
-                color=C_MUTED,
-                ha="center",
-                va="center",
-                zorder=3,
-            )
-
-    # Crisp forward arrows with visible shaft between columns
-    arrow_y = y_bot + (panel_h - hdr_h) / 2.0 - 0.02
-    for i in range(len(cols) - 1):
-        x0 = cols[i]["x"] + cols[i]["w"] + 0.012
-        x1 = cols[i + 1]["x"] - 0.012
-        arr = FancyArrowPatch(
-            (x0, arrow_y),
-            (x1, arrow_y),
-            arrowstyle="-|>,head_length=3.4,head_width=2.1",
-            color=C_PRIMARY,
-            linewidth=1.15,
-            zorder=4,
-        )
-        ax.add_patch(arr)
-
-    # Clean closed-loop interactive feedback rail at bottom (zero overlap with text)
-    x_src = cols[4]["x"] + cols[4]["w"] * 0.50
-    x_mid = cols[3]["x"] + cols[3]["w"] * 0.50
-    x_dst = cols[2]["x"] + cols[2]["w"] * 0.50
-    y_loop = 0.13
-
-    ax.plot([x_src, x_src, x_dst], [y_bot - 0.01, y_loop, y_loop], color=C_PRIMARY, linewidth=0.95, linestyle="--", zorder=2)
-    ax.plot([x_mid, x_mid], [y_bot - 0.01, y_loop], color=C_PRIMARY, linewidth=0.95, linestyle="--", zorder=2)
-    arr_up = FancyArrowPatch(
-        (x_dst, y_loop),
-        (x_dst, y_bot - 0.005),
-        arrowstyle="-|>,head_length=3.6,head_width=2.2",
-        color=C_PRIMARY,
-        linewidth=1.0,
-        zorder=4,
-    )
-    ax.add_patch(arr_up)
-
-    # Place feedback label cleanly centered on the rail with opaque white pill, safely between x_dst and x_src
-    ax.text(
-        (x_dst + x_src) / 2.0 + 0.02,
-        y_loop,
-        "What-If · 1-Click Quick-Fix · BOM Apply",
-        fontsize=8.0,
-        color=C_PRIMARY,
-        ha="center",
-        va="center",
-        bbox=dict(boxstyle="round,pad=0.14", facecolor="#FFFFFF", edgecolor="none"),
-        zorder=5,
-    )
-
-    # Left bottom provenance badge (aligned with y_loop, strictly under Cols 1-2)
-    ax.text(
-        cols[0]["x"] + 0.02,
-        y_loop,
-        "14+ Real CSVs (V100S / 4090 / Xeon)",
-        fontsize=8.0,
-        color=C_MUTED,
-        ha="left",
-        va="center",
-    )
-
-    fig.subplots_adjust(left=0.0, right=1.0, bottom=0.0, top=1.0)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_dir / "fig1_architecture.pdf")
-    fig.savefig(out_dir / "fig1_architecture.png", dpi=300)
-    plt.close(fig)
-    print(f"[OK] Saved {out_dir / 'fig1_architecture.pdf'} & .png")
 
 
 def main() -> None:
-    plot_fig1_architecture(OUT_DIR)
-    plot_fig2_highlights(OUT_DIR)
+    plot_fig2_fidelity_singlecol(OUT_DIR)
+    plot_fig3_scaleout_5panel(OUT_DIR)
 
 
 if __name__ == "__main__":

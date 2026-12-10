@@ -1,0 +1,99 @@
+{
+  "converged": false,
+  "steps_taken": 8,
+  "elapsed_ms": 14039.6,
+  "before_metrics": {
+    "goodput_qps": 0.0,
+    "p99_ms": 27657.5,
+    "hourly_cost_usd": 264.61,
+    "cost_per_1k_usd": 735027.778,
+    "meets_sla": false,
+    "schedulable": true
+  },
+  "after_metrics": {
+    "goodput_qps": 0.0,
+    "p99_ms": 40108.9,
+    "hourly_cost_usd": 286.66,
+    "cost_per_1k_usd": 796277.778,
+    "meets_sla": false,
+    "schedulable": true
+  },
+  "node_diffs": [
+    {
+      "resource": "GPU Nodes (4\u00d7 V100S-32GB)",
+      "before": 16,
+      "after": 16,
+      "delta": 0,
+      "note": "64 used / 64 provisioned GPUs"
+    },
+    {
+      "resource": "CPU Nodes (64c / 256G)",
+      "before": 0,
+      "after": 7,
+      "delta": 7,
+      "note": "Total CPU Pool: 448c / 1792G"
+    }
+  ],
+  "component_diffs": [
+    {
+      "component_id": "ann_vector",
+      "label": "Vector Index (8-Shard 4M)",
+      "kind": "ann_search",
+      "changes": [
+        "index_shards: 8 \u2192 4"
+      ],
+      "gpu_delta": 0,
+      "cpu_delta": -96,
+      "ram_gb_delta": 0.0,
+      "placed_on": [
+        "cpu_node_3",
+        "cpu_node_4"
+      ]
+    }
+  ],
+  "step_log": [
+    {
+      "step": 1,
+      "bottleneck": "Physical Fleet Capacity",
+      "action": "Provisioned +1 CPU Node (0 -> 1) to offload GPU-node CPU contention"
+    },
+    {
+      "step": 2,
+      "bottleneck": "Physical Fleet Capacity",
+      "action": "Provisioned +1 CPU Node (1 -> 2) to relieve CPU-Node RAM/Core pressure"
+    },
+    {
+      "step": 3,
+      "bottleneck": "Physical Fleet Capacity",
+      "action": "Provisioned +1 CPU Node (2 -> 3) to relieve CPU-Node RAM/Core pressure"
+    },
+    {
+      "step": 4,
+      "bottleneck": "Physical Fleet Capacity",
+      "action": "Provisioned +1 CPU Node (3 -> 4) to relieve CPU-Node RAM/Core pressure"
+    },
+    {
+      "step": 5,
+      "bottleneck": "Physical Fleet Capacity",
+      "action": "Provisioned +1 CPU Node (4 -> 5) to relieve CPU-Node RAM/Core pressure"
+    },
+    {
+      "step": 6,
+      "bottleneck": "Physical Fleet Capacity",
+      "action": "Provisioned +1 CPU Node (5 -> 6) to relieve CPU-Node RAM/Core pressure"
+    },
+    {
+      "step": 7,
+      "bottleneck": "Physical Fleet Capacity",
+      "action": "Provisioned +1 CPU Node (6 -> 7) to relieve CPU-Node RAM/Core pressure"
+    },
+    {
+      "step": 8,
+      "bottleneck": "Vector Index (8-Shard 4M) (ANN Shard Tail @ 100%)",
+      "action": "ann_vector: reduced index_shards 8 \u2192 4 to suppress Scatter-Gather tail",
+      "resulting_p99_ms": 40108.9,
+      "resulting_hourly_usd": 286.66,
+      "meets_sla": false
+    }
+  ]
+}

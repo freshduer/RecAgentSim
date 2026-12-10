@@ -43,3 +43,4 @@ studio_ui/.vite/
 *.npy
 *.npz
 .DS_Store
+/*.pdf

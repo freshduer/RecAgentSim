@@ -1,0 +1,11 @@
+mode,world_size,gpu_name,host,slurm_job_id,dtype,payload_mb_per_rank,real_p50_ms,real_p99_ms,effective_bus_bw_gbps,sim_pred_ms,rel_err_pct
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float16,0.25,0.2541,0.4165,0.48,0.5347,110.43
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float16,1.0,0.6483,1.5678,0.753,0.8599,32.64
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float16,4.0,2.3098,3.0262,0.846,2.5783,11.62
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float16,16.0,7.4672,7.867,1.046,6.4313,13.87
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float16,64.0,28.8526,29.5664,1.083,67.9491,135.5
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float32,0.25,0.2315,0.4203,0.527,0.5347,130.97
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float32,1.0,0.6027,0.6999,0.81,0.8599,42.67
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float32,4.0,1.9676,2.2866,0.993,2.5783,31.04
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float32,16.0,7.3922,7.4517,1.057,6.4313,13.0
+inter_node,2,Tesla V100S-PCIE-32GB,gpu23,232727,float32,64.0,28.8537,29.3029,1.083,67.9491,135.5
