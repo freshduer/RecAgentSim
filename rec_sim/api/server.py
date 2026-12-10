@@ -246,7 +246,7 @@ class _EngineRegistry:
             "tools": {
                 "ann_search": {
                     "id": "ann_search",
-                    "label": "ANN / FAISS-IVF (1M Sharded CPU)",
+                    "label": "Vector Index (FAISS-IVF · 1M Sharded)",
                     "required": True,
                     "catalog_size": 1000000,
                     "p50_c1_ms": round(float(ann_c1["p50_ms"].iloc[0]), 2) if not ann_c1.empty else 2.22,
@@ -255,7 +255,7 @@ class _EngineRegistry:
                 },
                 "dlrm_ranker": {
                     "id": "dlrm_ranker",
-                    "label": "DLRM Ranker (Parameterized Sharded GPU)",
+                    "label": "Sparse Table Ranker (DLRM · Sharded GPU)",
                     "required": True,
                     "p50_b1_ms": round(float(dlrm_b1["p50_ms"].iloc[0]), 2) if not dlrm_b1.empty else 1.01,
                     "emb_dims": [32, 64, 128],
@@ -276,7 +276,7 @@ class _EngineRegistry:
                 },
                 "feature_store": {
                     "id": "feature_store",
-                    "label": "Feature Store (CPU In-Memory Fetch)",
+                    "label": "Feature Store (KV Lookup · In-Memory)",
                     "required": False,
                 },
                 "coarse_ranker": {
@@ -469,7 +469,7 @@ class DAGEdgeModel(BaseModel):
 
 
 class BlueprintConfig(BaseModel):
-    name: str = "Custom Rec-Vidur Topology"
+    name: str = "Custom RecAgentSim Topology"
     cluster_mode: Literal["static_split", "naive_colocate", "sota_prio", "dual_mode_shared"] = "dual_mode_shared"
     llm_model: Literal["Qwen2.5-3B-Instruct", "Qwen2.5-7B-Instruct"] = "Qwen2.5-3B-Instruct"
     gpu_type: Literal["V100S-32GB", "RTX4090-24GB", "L40S-48GB", "A100-80GB"] = "V100S-32GB"
@@ -640,9 +640,9 @@ def build_default_dag_for_blueprint(bp: BlueprintConfig) -> Tuple[List[DAGNodeMo
     if not is_pure_recsys:
         nodes.extend([
             DAGNodeModel(id="small_llm_pool", kind="small_llm_pool", label="Small-LLM Pool (TP=1)", enabled=True, node_group="gpu_pool", x=300, y=45),
-            DAGNodeModel(id="feed_cache", kind="feed_cache", label="Feed Candidate Cache", enabled=True, node_group="cpu_pool", x=300, y=275),
+            DAGNodeModel(id="feed_cache", kind="feed_cache", label="Materialized Feed Cache", enabled=True, node_group="cpu_pool", x=300, y=275),
             DAGNodeModel(id="gr_onerec", kind="gr_onerec", label="GR-OneRec SID Plugin", enabled=gr_on, node_group="gpu_pool", x=590, y=10),
-            DAGNodeModel(id="ann_search", kind="ann_search", label="ANN / FAISS-IVF (1M)", enabled=True, node_group=bp.ann_v2.node_group, x=590, y=195),
+            DAGNodeModel(id="ann_search", kind="ann_search", label="Vector Index (FAISS-IVF)", enabled=True, node_group=bp.ann_v2.node_group, x=590, y=195),
         ])
         edges.extend([
             DAGEdgeModel(id="e-cp-llm", source="control_plane", target="small_llm_pool", edge_kind="lc_main"),
@@ -657,7 +657,7 @@ def build_default_dag_for_blueprint(bp: BlueprintConfig) -> Tuple[List[DAGNodeMo
         prev_recall_nodes = ["ann_search"] + (["gr_onerec"] if gr_on else [])
     else:
         nodes.append(
-            DAGNodeModel(id="ann_search", kind="ann_search", label="ANN / FAISS-IVF (1M)", enabled=True, node_group=bp.ann_v2.node_group, x=300, y=155),
+            DAGNodeModel(id="ann_search", kind="ann_search", label="Vector Index (FAISS-IVF)", enabled=True, node_group=bp.ann_v2.node_group, x=300, y=155),
         )
         edges.append(DAGEdgeModel(id="e-cp-ann", source="control_plane", target="ann_search", edge_kind="lc_main"))
         x_cursor = 590.0
@@ -667,7 +667,7 @@ def build_default_dag_for_blueprint(bp: BlueprintConfig) -> Tuple[List[DAGNodeMo
 
     if bp.feature_store.enabled:
         nodes.append(
-            DAGNodeModel(id="feature_store", kind="feature_store", label="Feature Store", enabled=True, node_group=bp.feature_store.node_group, x=x_cursor, y=110)
+            DAGNodeModel(id="feature_store", kind="feature_store", label="Feature Store (KV Lookup)", enabled=True, node_group=bp.feature_store.node_group, x=x_cursor, y=110)
         )
         for u in upstream:
             edges.append(DAGEdgeModel(id=f"e-{u}-fs", source=u, target="feature_store", edge_kind="lc_main"))
@@ -684,7 +684,7 @@ def build_default_dag_for_blueprint(bp: BlueprintConfig) -> Tuple[List[DAGNodeMo
         x_cursor += 270.0
 
     nodes.append(
-        DAGNodeModel(id="dlrm_ranker", kind="dlrm_ranker", label="DLRM Ranker Pool", enabled=True, node_group=bp.dlrm_v2.node_group, x=x_cursor, y=110)
+        DAGNodeModel(id="dlrm_ranker", kind="dlrm_ranker", label="Sparse Table Ranker (DLRM)", enabled=True, node_group=bp.dlrm_v2.node_group, x=x_cursor, y=110)
     )
     for u in upstream:
         edges.append(DAGEdgeModel(id=f"e-{u}-dlrm", source=u, target="dlrm_ranker", edge_kind="lc_main"))
@@ -787,12 +787,12 @@ def _build_presets() -> List[Dict[str, Any]]:
     t1_nodes = [
         DAGNodeModel(id="control_plane", kind="control_plane", label="RecSys Gateway (0-LLM)", enabled=True, node_group="cpu_pool", x=10, y=140),
         DAGNodeModel(
-            id="ann_vector", kind="ann_search", label="ANN Vector Recall", enabled=True, node_group="cpu_pool", x=255, y=140,
+            id="ann_vector", kind="ann_search", label="Vector Index (FAISS-IVF)", enabled=True, node_group="cpu_pool", x=255, y=140,
             timeout_ms=15.0, on_timeout="partial_degrade",
             params={"index_shards": 2, "replica_groups": 2, "cpu_cores_per_shard": 4, "ram_gb_per_replica_group": 16.0, "catalog_million": 1.0},
         ),
         DAGNodeModel(
-            id="feature_store", kind="feature_store", label="Feature Store (K=500)", enabled=True, node_group="cpu_pool", x=505, y=140,
+            id="feature_store", kind="feature_store", label="Feature Store (KV Lookup)", enabled=True, node_group="cpu_pool", x=505, y=140,
             params={"cpu_cores": 12, "ram_gb": 32.0, "bytes_per_item": 1024, "k_candidates": 500},
         ),
         DAGNodeModel(
@@ -800,7 +800,7 @@ def _build_presets() -> List[Dict[str, Any]]:
             params={"device": "cpu", "cpu_cores": 12, "ram_gb": 12.0, "k_in": 500, "k_out": 100, "emb_dim": 64},
         ),
         DAGNodeModel(
-            id="dlrm_dcnv2", kind="dlrm_ranker", label="DLRM-DCNv2 (3×V100S HBM)", enabled=True, node_group="gpu_pool", x=1005, y=140,
+            id="dlrm_dcnv2", kind="dlrm_ranker", label="Sparse Table Ranker (DLRM)", enabled=True, node_group="gpu_pool", x=1005, y=140,
             params={
                 "dp_replicas": 3, "mp_shards": 1, "emb_table_gb": 24.0, "emb_dim": 64,
                 "num_sparse_fields": 64, "mlp_size": "med", "interaction_arch": "dcn_v2",
@@ -862,12 +862,12 @@ def _build_presets() -> List[Dict[str, Any]]:
     t2_nodes = [
         DAGNodeModel(id="control_plane", kind="control_plane", label="RecSys Gateway (0-LLM)", enabled=True, node_group="cpu_pool", x=10, y=185),
         DAGNodeModel(
-            id="ann_vector", kind="ann_search", label="ANN Vector Recall", enabled=True, node_group="cpu_pool", x=255, y=20,
+            id="ann_vector", kind="ann_search", label="Vector Index (FAISS-IVF)", enabled=True, node_group="cpu_pool", x=255, y=20,
             timeout_ms=15.0, on_timeout="partial_degrade",
             params={"index_shards": 4, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 2.0},
         ),
         DAGNodeModel(
-            id="ann_item_cf", kind="ann_search", label="Item-CF Recall", enabled=True, node_group="cpu_pool", x=255, y=185,
+            id="ann_item_cf", kind="ann_search", label="Item-CF Vector Index", enabled=True, node_group="cpu_pool", x=255, y=185,
             timeout_ms=15.0, on_timeout="partial_degrade",
             params={"index_shards": 2, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 12.0, "catalog_million": 1.0},
         ),
@@ -876,7 +876,7 @@ def _build_presets() -> List[Dict[str, Any]]:
             params={"label": "Hot & Rule Recall", "p50_ms": 1.8, "p99_ms": 4.5, "cpu_cores": 8, "ram_gb": 8.0},
         ),
         DAGNodeModel(
-            id="feature_store", kind="feature_store", label="Feature Store (K=1000)", enabled=True, node_group="cpu_pool", x=510, y=185,
+            id="feature_store", kind="feature_store", label="Feature Store (KV Lookup)", enabled=True, node_group="cpu_pool", x=510, y=185,
             params={"cpu_cores": 16, "ram_gb": 64.0, "bytes_per_item": 1024, "k_candidates": 1000},
         ),
         DAGNodeModel(
@@ -884,7 +884,7 @@ def _build_presets() -> List[Dict[str, Any]]:
             params={"device": "gpu", "gpu_replicas": 2, "cpu_cores": 8, "ram_gb": 16.0, "k_in": 1000, "k_out": 300, "emb_dim": 64},
         ),
         DAGNodeModel(
-            id="dlrm_ctr", kind="dlrm_ranker", label="DLRM-CTR (HBM S=2 · DCNv2)", enabled=True, node_group="gpu_pool", x=1015, y=80,
+            id="dlrm_ctr", kind="dlrm_ranker", label="Sparse Table Ranker (CTR)", enabled=True, node_group="gpu_pool", x=1015, y=80,
             params={
                 "dp_replicas": 2, "mp_shards": 2, "emb_table_gb": 48.0, "emb_dim": 64,
                 "num_sparse_fields": 64, "mlp_size": "med", "interaction_arch": "dcn_v2",
@@ -892,7 +892,7 @@ def _build_presets() -> List[Dict[str, Any]]:
             },
         ),
         DAGNodeModel(
-            id="dlrm_cvr", kind="dlrm_ranker", label="DLRM-CVR (256G Hybrid · DIN)", enabled=True, node_group="gpu_pool", x=1015, y=290,
+            id="dlrm_cvr", kind="dlrm_ranker", label="Sparse Table Ranker (CVR)", enabled=True, node_group="gpu_pool", x=1015, y=290,
             params={
                 "dp_replicas": 2, "mp_shards": 1, "emb_table_gb": 256.0, "emb_dim": 128,
                 "num_sparse_fields": 128, "mlp_size": "large", "interaction_arch": "din_attention",
@@ -963,12 +963,12 @@ def _build_presets() -> List[Dict[str, Any]]:
     t3_nodes = [
         DAGNodeModel(id="control_plane", kind="control_plane", label="RecSys Gateway (0-LLM)", enabled=True, node_group="cpu_pool", x=10, y=185),
         DAGNodeModel(
-            id="ann_vector", kind="ann_search", label="ANN Vector Recall (100%)", enabled=True, node_group="cpu_pool", x=240, y=20,
+            id="ann_vector", kind="ann_search", label="Vector Index (FAISS-IVF)", enabled=True, node_group="cpu_pool", x=240, y=20,
             timeout_ms=25.0, on_timeout="partial_degrade",
             params={"index_shards": 4, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 2.0, "traffic_fraction": 1.0, "branch_mode": "parallel_fanout"},
         ),
         DAGNodeModel(
-            id="ann_item_cf", kind="ann_search", label="Item-CF Recall (100%)", enabled=True, node_group="cpu_pool", x=240, y=185,
+            id="ann_item_cf", kind="ann_search", label="Item-CF Vector Index", enabled=True, node_group="cpu_pool", x=240, y=185,
             timeout_ms=20.0, on_timeout="partial_degrade",
             params={"index_shards": 2, "replica_groups": 2, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 12.0, "catalog_million": 1.0, "traffic_fraction": 1.0, "branch_mode": "parallel_fanout"},
         ),
@@ -983,7 +983,7 @@ def _build_presets() -> List[Dict[str, Any]]:
             },
         ),
         DAGNodeModel(
-            id="feature_store", kind="feature_store", label="Feature Store (K=1000)", enabled=True, node_group="cpu_pool", x=485, y=185,
+            id="feature_store", kind="feature_store", label="Feature Store (KV Lookup)", enabled=True, node_group="cpu_pool", x=485, y=185,
             params={"cpu_cores": 16, "ram_gb": 64.0, "bytes_per_item": 1024, "k_candidates": 1000},
         ),
         DAGNodeModel(
@@ -1112,7 +1112,7 @@ def _build_presets() -> List[Dict[str, Any]]:
     t4_nodes = [
         DAGNodeModel(id="control_plane", kind="control_plane", label="RecSys Gateway (0-LLM)", enabled=True, node_group="cpu_pool", x=10, y=185),
         DAGNodeModel(
-            id="ann_vector", kind="ann_search", label="ANN Vector Recall (100%)", enabled=True, node_group="cpu_pool", x=245, y=75,
+            id="ann_vector", kind="ann_search", label="Vector Index (FAISS-IVF)", enabled=True, node_group="cpu_pool", x=245, y=75,
             timeout_ms=25.0, on_timeout="partial_degrade",
             params={"index_shards": 4, "replica_groups": 3, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 4.0, "traffic_fraction": 1.0, "branch_mode": "parallel_fanout"},
         ),
@@ -1127,7 +1127,7 @@ def _build_presets() -> List[Dict[str, Any]]:
             },
         ),
         DAGNodeModel(
-            id="feature_store", kind="feature_store", label="Feature Store (K=2000)", enabled=True, node_group="cpu_pool", x=495, y=185,
+            id="feature_store", kind="feature_store", label="Feature Store (KV Lookup)", enabled=True, node_group="cpu_pool", x=495, y=185,
             params={"cpu_cores": 24, "ram_gb": 96.0, "bytes_per_item": 1024, "k_candidates": 2000},
         ),
         DAGNodeModel(
@@ -1259,7 +1259,7 @@ def _build_presets() -> List[Dict[str, Any]]:
                 "kv_policy": "dram_offload", "dram_offload_gb": 64.0, "max_num_seqs": 32, "early_exit_turn_cap": 2,
             },
         ),
-        DAGNodeModel(id="feed_cache", kind="feed_cache", label="Feed Candidate Cache (82%)", enabled=True, node_group="cpu_pool", x=255, y=310),
+        DAGNodeModel(id="feed_cache", kind="feed_cache", label="Materialized Feed Cache (82%)", enabled=True, node_group="cpu_pool", x=255, y=310),
         DAGNodeModel(
             id="gr_onerec", kind="gr_onerec", label="GR-OneRec (4×4090 · 40%)", enabled=True, node_group="gpu_pool", x=520, y=60,
             params={
@@ -1269,11 +1269,11 @@ def _build_presets() -> List[Dict[str, Any]]:
             },
         ),
         DAGNodeModel(
-            id="ann_search", kind="ann_search", label="ANN / FAISS-IVF (2M)", enabled=True, node_group="cpu_pool", x=520, y=260,
+            id="ann_search", kind="ann_search", label="Vector Index (FAISS-IVF · 2M)", enabled=True, node_group="cpu_pool", x=520, y=260,
             params={"index_shards": 2, "replica_groups": 4, "cpu_cores_per_shard": 6, "ram_gb_per_replica_group": 16.0, "catalog_million": 2.0},
         ),
         DAGNodeModel(
-            id="feature_store", kind="feature_store", label="Feature Store (K=1000)", enabled=True, node_group="cpu_pool", x=775, y=185,
+            id="feature_store", kind="feature_store", label="Feature Store (KV Lookup)", enabled=True, node_group="cpu_pool", x=775, y=185,
             params={"cpu_cores": 16, "ram_gb": 64.0, "bytes_per_item": 1024, "k_candidates": 1000},
         ),
         DAGNodeModel(
@@ -1281,7 +1281,7 @@ def _build_presets() -> List[Dict[str, Any]]:
             params={"device": "cpu", "cpu_cores": 16, "ram_gb": 16.0, "k_in": 1000, "k_out": 200, "emb_dim": 64},
         ),
         DAGNodeModel(
-            id="dlrm_ctr", kind="dlrm_ranker", label="DLRM-CTR (4×V100S · DCNv2)", enabled=True, node_group="gpu_pool", x=1280, y=75,
+            id="dlrm_ctr", kind="dlrm_ranker", label="Sparse Ranker (CTR · 4×V100S)", enabled=True, node_group="gpu_pool", x=1280, y=75,
             params={
                 "dp_replicas": 2, "mp_shards": 2, "gpu_type": "V100S-32GB", "emb_table_gb": 48.0,
                 "emb_dim": 64, "num_sparse_fields": 64, "mlp_size": "med", "interaction_arch": "dcn_v2",
@@ -1289,7 +1289,7 @@ def _build_presets() -> List[Dict[str, Any]]:
             },
         ),
         DAGNodeModel(
-            id="dlrm_cvr", kind="dlrm_ranker", label="DLRM-CVR (2×V100S · 256G Hybrid)", enabled=True, node_group="gpu_pool", x=1280, y=295,
+            id="dlrm_cvr", kind="dlrm_ranker", label="Sparse Ranker (CVR · 256G Hybrid)", enabled=True, node_group="gpu_pool", x=1280, y=295,
             params={
                 "dp_replicas": 2, "mp_shards": 1, "gpu_type": "V100S-32GB", "emb_table_gb": 256.0,
                 "emb_dim": 64, "num_sparse_fields": 128, "mlp_size": "large", "interaction_arch": "din_attention",
@@ -1352,9 +1352,9 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 1. Small (4 GPU · Present · 0-LLM) ─────────────────────────────────
         _pack(
             "preset_t1_small_recsys",
-            "1 · Small (4 GPU · Present) · 经典单机搜推链路 (0-LLM)",
-            "1×4 V100S + 1 CPU · ANN → FeatureStore → 粗排 → DLRM-DCNv2 → 重排 → 业务规则 (6 阶段, 150 QPS)",
-            "T1 · Small",
+            "Single-Node Data/Rec Pipeline (4 GPU · 0-LLM)",
+            "1×4 V100S + 1 CPU · Vector Index → Feature Store → Coarse → DLRM-DCNv2 → Rerank → Rules (6 stages, 200 QPS)",
+            "4 GPU · 0-LLM",
             BlueprintConfig(
                 name="T1 Small (4 GPU): Classic 6-Stage RecSys Funnel",
                 cluster_mode="dual_mode_shared",
@@ -1392,9 +1392,9 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 2. Medium (12 GPU · Present · 0-LLM) ───────────────────────────────
         _pack(
             "preset_t2_medium_multitask_funnel",
-            "2 · Medium (12 GPU · Present) · 工业主流多目标长漏斗 (0-LLM)",
-            "3×4 V100S + 3 CPU · 3路召回 → 特征 → GPU粗排 → CTR||CVR(256G热缓存) → Wukong融合 → 重排 → 规则护栏 (7 阶段, 380 QPS)",
-            "T2 · Medium",
+            "Pure Data/Rec Pipeline (12 GPU · 0-LLM Multi-Table)",
+            "3×4 V100S + 3 CPU · 3-Way Recall → Feature Store → GPU Coarse → CTR||CVR (256G Hybrid Cache) → Fusion → Rerank (380 QPS)",
+            "12 GPU · 0-LLM",
             BlueprintConfig(
                 name="T2 Medium (12 GPU): Industrial Multi-Task 7-Stage Funnel",
                 cluster_mode="dual_mode_shared",
@@ -1432,9 +1432,9 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 3. Large (16 GPU · Present→Next · 0-LLM) ───────────────────────────
         _pack(
             "preset_t3_industrial_gr_dlrm_split",
-            "3 · Large (16 GPU · Next-Gen) · 生成式混排漏斗：GR召回 + 10/40/50% 切流 → 融合 DLRM",
-            "4×4 V100S + 3 CPU · 多路召回含 10% OneRec-MoE → 粗排 → 互斥分流[GR 10% / DCNv2 40% / DIN 50%] → Wukong融合 → 重排 → 护栏 (200 QPS)",
-            "T3 · Large GR",
+            "Generative Split-Merge Pipeline (16 GPU · GR + DLRM)",
+            "4×4 V100S + 3 CPU · Multi-Recall w/ 10% OneRec-MoE → Coarse → Split [GR 10% / DCNv2 40% / DIN 50%] → Fusion → Rerank (200 QPS)",
+            "16 GPU · GR Split",
             BlueprintConfig(
                 name="T3 Large (16 GPU): GR-Recall (10%) + 10/40/50% Split → DLRM Fusion",
                 cluster_mode="dual_mode_shared",
@@ -1472,9 +1472,9 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 4. XLarge (20 GPU · Future Hetero · 0-LLM) ─────────────────────────
         _pack(
             "preset_t4_hetero_nextgen_gr_cluster",
-            "4 · XLarge (20 GPU · Hetero) · 异构大集群 (4×A100 + 8×4090 + 8×V100S · 高比例 GR)",
-            "5 异构 GPU 节点 + 4 CPU · 22% OneRec-1.0B(A100) + GPU 粗排 + 单模型跨卡混部 DCNv2(4090+V100S) + Wukong 融合 (280 QPS)",
-            "T4 · Hetero",
+            "Heterogeneous Fleet Pipeline (20 GPU · A100 + 4090 + V100S)",
+            "5 Hetero GPU Nodes + 4 CPU · 22% OneRec-1.0B (A100) + GPU Coarse + Multi-GPU Mix DCNv2 (4090+V100S) + Wukong Fusion (280 QPS)",
+            "20 GPU · Hetero",
             BlueprintConfig(
                 name="T4 XLarge (20 GPU Hetero): A100+4090+V100S High-GR Funnel",
                 cluster_mode="dual_mode_shared",
@@ -1512,9 +1512,9 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 5. Future (24 GPU · Agentic Full-Stack Dual-Mode) ──────────────────
         _pack(
             "preset_t5_future_agentic_fullstack",
-            "5 · Future (24 GPU · Agentic) · 对话 Agent + Feed 双模全栈异构集群",
-            "4×A100 + 8×4090 + 12×V100S · Small-LLM(A100+4090混部, Turn-2 EE) + Feed Cache + OneRec + 完整多级精排漏斗 + 安全护栏",
-            "T5 · Future",
+            "Agentic Data Pipeline (24 GPU · Dual-Mode)",
+            "4×A100 + 8×4090 + 12×V100S · Small-LLM (A100+4090 Mix, Turn-2 EE) + Materialized Feed Cache + OneRec + Multi-Stage Ranker + Guardrail",
+            "24 GPU · Agentic",
             BlueprintConfig(
                 name="T5 Future (24 GPU Hetero): Agentic Dual-Mode + Full RecSys Funnel",
                 cluster_mode="dual_mode_shared",
@@ -2733,7 +2733,7 @@ def _pct_delta(new_val: float, base_val: float) -> float:
 
 # ── FastAPI App Setup ─────────────────────────────────────────────────────────
 app = FastAPI(
-    title="Rec-Vidur Visual Blueprint Studio API (v3.0)",
+    title="RecAgentSim Visual Blueprint Studio API (v3.0)",
     version="3.0.0",
     description="Performance-First 4D Heterogeneous, Per-Node Placement & Typed Multi-Instance DAG Simulator.",
 )
@@ -3442,7 +3442,7 @@ def serve_studio_index() -> Any:
     if index_html.exists():
         return FileResponse(str(index_html), headers={"Cache-Control": "no-cache"})
     return {
-        "service": "Rec-Vidur Visual Blueprint Studio API (v2.0)",
+        "service": "RecAgentSim Visual Blueprint Studio API (v3.0)",
         "message": "Frontend not built yet. Run `cd studio_ui && npm ci && npm run build`, then reload.",
         "docs": "/docs",
     }

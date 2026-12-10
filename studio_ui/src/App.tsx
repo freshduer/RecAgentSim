@@ -53,10 +53,10 @@ const DEFAULT_HW: ClusterHardwareConfig = {
 const DEFAULT_DAG_NODES: DAGNodeConfig[] = [
   { id: 'control_plane', kind: 'control_plane', label: 'Control Plane Gateway', enabled: true, node_group: 'cpu_pool', x: 24, y: 155 },
   { id: 'small_llm_pool', kind: 'small_llm_pool', label: 'Small-LLM Pool (TP=1)', enabled: true, node_group: 'gpu_pool', x: 300, y: 45 },
-  { id: 'feed_cache', kind: 'feed_cache', label: 'Feed Candidate Cache', enabled: true, node_group: 'cpu_pool', x: 300, y: 275 },
+  { id: 'feed_cache', kind: 'feed_cache', label: 'Materialized Feed Cache', enabled: true, node_group: 'cpu_pool', x: 300, y: 275 },
   { id: 'gr_onerec', kind: 'gr_onerec', label: 'GR-OneRec SID Plugin', enabled: true, node_group: 'gpu_pool', x: 590, y: 10 },
-  { id: 'ann_search', kind: 'ann_search', label: 'ANN / FAISS-IVF (1M)', enabled: true, node_group: 'cpu_pool', x: 590, y: 195 },
-  { id: 'dlrm_ranker', kind: 'dlrm_ranker', label: 'DLRM Ranker Pool', enabled: true, node_group: 'gpu_pool', x: 870, y: 110 },
+  { id: 'ann_search', kind: 'ann_search', label: 'Vector Index (FAISS-IVF)', enabled: true, node_group: 'cpu_pool', x: 590, y: 195 },
+  { id: 'dlrm_ranker', kind: 'dlrm_ranker', label: 'Sparse Table Ranker (DLRM)', enabled: true, node_group: 'gpu_pool', x: 870, y: 110 },
 ];
 
 const DEFAULT_DAG_EDGES: DAGEdgeConfig[] = [
@@ -434,7 +434,7 @@ export default function App() {
         newNode = {
           id: nid,
           kind,
-          label: existingCount === 0 ? 'DLRM Ranker Pool' : `DLRM Ranker #${existingCount + 1}`,
+          label: existingCount === 0 ? 'Sparse Table Ranker (DLRM)' : `Sparse Table Ranker #${existingCount + 1}`,
           enabled: true,
           node_group: 'gpu_pool',
           x: ref ? ref.x : 870,
@@ -468,7 +468,7 @@ export default function App() {
         newNode = {
           id: nid,
           kind,
-          label: existingCount === 0 ? 'ANN / FAISS-IVF' : `ANN Recall #${existingCount + 1}`,
+          label: existingCount === 0 ? 'Vector Index (FAISS-IVF)' : `Vector Index #${existingCount + 1}`,
           enabled: true,
           node_group: 'cpu_pool',
           x: ref ? ref.x : 560,
@@ -540,7 +540,7 @@ export default function App() {
       } else if (kind === 'feature_store' || kind === 'coarse_ranker') {
         const label =
           kind === 'feature_store'
-            ? existingCount === 0 ? 'Feature Store' : `Feature Store #${existingCount + 1}`
+            ? existingCount === 0 ? 'Feature Store (KV Lookup)' : `Feature Store #${existingCount + 1}`
             : existingCount === 0 ? 'Coarse Ranker Funnel' : `Coarse Ranker #${existingCount + 1}`;
         newNode = {
           id: nid,
@@ -589,7 +589,7 @@ export default function App() {
         newNode = {
           id: nid,
           kind,
-          label: existingCount === 0 ? 'Feed Candidate Cache' : `Feed Cache #${existingCount + 1}`,
+          label: existingCount === 0 ? 'Materialized Feed Cache' : `Materialized Feed Cache #${existingCount + 1}`,
           enabled: true,
           node_group: 'cpu_pool',
           x: 290,
@@ -961,12 +961,12 @@ export default function App() {
       />
 
       {errorBanner && (
-        <div className="px-4 py-1.5 bg-[#FEF2F2] border-b border-[#FECACA] text-xs text-[#991B1B] flex items-center justify-between">
+        <div className="px-4 py-1.5 bg-[#FEF2F2] border-b border-[#FECACA] text-[13px] text-[#991B1B] flex items-center justify-between">
           <span className="font-mono truncate">{errorBanner}</span>
           <button
             type="button"
             onClick={() => setErrorBanner(null)}
-            className="text-[#991B1B] hover:text-[#7F1D1D] ml-4 text-xs font-medium"
+            className="text-[#991B1B] hover:text-[#7F1D1D] ml-4 text-[13px] font-medium"
           >
             Dismiss
           </button>
@@ -998,6 +998,7 @@ export default function App() {
             dagValidation={dagValidation}
             telemetry={simResult?.node_telemetry ?? null}
             selectedNodeId={selectedNodeId}
+            fitViewKey={activePresetId ?? 'custom'}
             onSelectNode={setSelectedNodeId}
             onMoveNodes={setDagNodes}
             onConnectEdge={handleConnectEdge}
@@ -1046,18 +1047,18 @@ export default function App() {
           <div className="w-full max-w-3xl max-h-[85vh] rounded-lg bg-white border border-[#E2E6EC] shadow-lg flex flex-col overflow-hidden">
             <div className="px-4 py-3 border-b border-[#E2E6EC] flex items-center justify-between">
               <div>
-                <h2 className="text-sm font-semibold text-[#111827]">Rec-Vidur Studio Quick Guide &amp; Tutorial</h2>
-                <p className="text-[11px] text-[#64748B]">Full handbook: docs/STUDIO_GUIDE_AND_TUTORIAL.md</p>
+                <h2 className="text-[15px] font-semibold text-[#111827]">RecAgentSim Studio Quick Guide &amp; Tutorial</h2>
+                <p className="text-[13px] text-[#64748B]">Full handbook: docs/STUDIO_GUIDE_AND_TUTORIAL.md</p>
               </div>
               <button
                 type="button"
                 onClick={() => setGuideOpen(false)}
-                className="px-2 py-1 text-xs rounded border border-[#D1D5DB] text-[#334155] hover:bg-[#F7F8FA]"
+                className="px-2 py-1 text-[13px] rounded border border-[#D1D5DB] text-[#334155] hover:bg-[#F7F8FA]"
               >
                 Close
               </button>
             </div>
-            <div className="p-4 overflow-y-auto text-xs text-[#334155] space-y-3 leading-relaxed">
+            <div className="p-4 overflow-y-auto text-[13px] text-[#334155] space-y-3 leading-relaxed">
               <div>
                 <h3 className="font-semibold text-[#111827] mb-1">1. Five Workspace Areas</h3>
                 <ul className="list-disc pl-5 space-y-1">

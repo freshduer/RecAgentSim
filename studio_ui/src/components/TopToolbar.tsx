@@ -1,3 +1,4 @@
+import { LangToggle } from '../i18n';
 import React, { useState } from 'react';
 import {
   BookOpen,
@@ -104,16 +105,16 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   return (
     <header className="shrink-0 border-b border-[#E2E6EC] bg-white z-20 flex flex-col">
       {/* Row 1: Brand + Preset Selector + Primary Actions */}
-      <div className="h-11 px-3.5 flex items-center justify-between gap-2">
+      <div className="h-12 px-3.5 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-semibold text-[13px] tracking-tight text-[#111827] whitespace-nowrap">
-            Rec-Vidur Studio
+          <span className="font-semibold text-[15px] tracking-tight text-[#111827] whitespace-nowrap">
+            RecAgentSim Studio
           </span>
-          <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] text-[#475569] border border-[#E2E6EC] whitespace-nowrap">
+          <span className="text-[12px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] text-[#475569] border border-[#E2E6EC] whitespace-nowrap">
             v3.0 · Perf-First
           </span>
           {isPureRecSys && (
-            <span className="hidden xl:inline text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE] whitespace-nowrap">
+            <span className="hidden xl:inline text-[12px] font-mono px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE] whitespace-nowrap">
               0-LLM RecSys
             </span>
           )}
@@ -121,7 +122,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
         {/* Preset dropdown */}
         <div className="flex items-center gap-1.5 min-w-0">
-          <span className="hidden xl:inline text-[10px] font-medium uppercase tracking-wider text-[#64748B]">
+          <span className="hidden xl:inline text-[12px] font-medium uppercase tracking-wider text-[#64748B]">
             Preset
           </span>
           <select
@@ -130,14 +131,14 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               const found = presets.find((p) => p.id === e.target.value);
               if (found) onSelectPreset(found);
             }}
-            className="max-w-[290px] bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
+            className="max-w-[340px] bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px] text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
           >
             <option value="" disabled>
-              Custom Topology (Edited DAG)
+              Custom Pipeline (Edited DAG)
             </option>
             {presets.map((p) => (
               <option key={p.id} value={p.id}>
-                [{p.paper_ref}] {p.title}
+                {p.title}
               </option>
             ))}
           </select>
@@ -145,10 +146,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
         {/* Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <LangToggle />
           <button
             type="button"
             onClick={() => setHwDrawerOpen((v) => !v)}
-            className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border transition-colors ${
+            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[13px] font-medium border transition-colors ${
               hwDrawerOpen
                 ? 'bg-[#F7F8FA] border-[#1D4ED8] text-[#1D4ED8]'
                 : !schedulable || localOom
@@ -165,7 +167,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <button
             type="button"
             onClick={onToggleCompare}
-            className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border transition-colors ${
+            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[13px] font-medium border transition-colors ${
               compareMode
                 ? 'bg-[#EFF6FF] border-[#1D4ED8] text-[#1D4ED8]'
                 : 'bg-white border-[#E2E6EC] text-[#334155] hover:bg-[#F7F8FA]'
@@ -178,7 +180,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <button
             type="button"
             onClick={onOpenAutoPlan}
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-white hover:bg-[#F7F8FA] border border-[#E2E6EC] text-[#111827] transition-colors"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[13px] font-medium bg-white hover:bg-[#F7F8FA] border border-[#E2E6EC] text-[#111827] transition-colors"
             title="Right-Size Current DAG for Target QPS or search 4D Grid Auto-Planner"
           >
             <SlidersHorizontal className="w-3.5 h-3.5 text-[#475569]" />
@@ -188,7 +190,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <button
             type="button"
             onClick={onOpenGuide}
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-white hover:bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[13px] font-medium bg-white hover:bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]"
             title="Open Studio UI Guide & Step-by-Step Tutorial"
           >
             <BookOpen className="w-3.5 h-3.5 text-[#475569]" />
@@ -198,7 +200,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <button
             type="button"
             onClick={onExportYaml}
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-white hover:bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[13px] font-medium bg-white hover:bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]"
             title="Export v3.0 topology YAML"
           >
             <Download className="w-3.5 h-3.5" />
@@ -208,7 +210,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             onClick={onRunCapacityProbe}
             disabled={isProbingCapacity || isSimulating}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#EFF6FF] hover:bg-[#DBEAFE] disabled:opacity-60 border border-[#BFDBFE] text-[#1D4ED8] transition-colors"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[13px] font-medium bg-[#EFF6FF] hover:bg-[#DBEAFE] disabled:opacity-60 border border-[#BFDBFE] text-[#1D4ED8] transition-colors"
             title="Gradually raise the offered QPS on the current topology until p99 latency exceeds the SLA. Reports the highest QPS that still meets the SLA (max sustainable throughput), the load-latency curve, and the top bottlenecks."
           >
             {isProbingCapacity ? (
@@ -223,7 +225,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             onClick={onRunSim}
             disabled={isSimulating || isProbingCapacity}
-            className="flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium bg-[#18181B] hover:bg-[#27272A] disabled:bg-[#52525B] text-white transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1 rounded-md text-[13px] font-medium bg-[#18181B] hover:bg-[#27272A] disabled:bg-[#52525B] text-white transition-colors"
           >
             {isSimulating ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -236,7 +238,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </div>
 
       {/* Row 2: Physical-Node-First 4D Resource Ribbon */}
-      <div className="px-3.5 py-1 border-t border-[#E2E6EC] bg-[#F7F8FA] flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[#475569]">
+      <div className="px-3.5 py-1 border-t border-[#E2E6EC] bg-[#F7F8FA] flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[13px] font-mono tabular-nums text-[#475569]">
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-0.5">
           <span>
             <span className="text-[#64748B]">Fleet </span>
@@ -286,7 +288,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
         <div className="flex items-center gap-3">
           {resources4d?.heterogeneous_gpu_pool && (
-            <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] text-[10px]">
+            <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] text-[12px]">
               Hetero GPU
             </span>
           )}
@@ -305,7 +307,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       {/* Live Progress & ETA Ribbon for Simulation / Capacity Probe */}
       {(isSimulating || isProbingCapacity) && (
         <div className="px-3.5 py-1.5 border-t border-[#BFDBFE] bg-[#EFF6FF] flex flex-col gap-1">
-          <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[#1E3A8A]">
+          <div className="flex items-center justify-between gap-2 text-[13px] font-mono text-[#1E3A8A]">
             <div className="flex items-center gap-2 min-w-0">
               <Loader2 className="w-3 h-3 animate-spin text-[#1D4ED8] shrink-0" />
               <span className="font-semibold shrink-0">
@@ -315,13 +317,13 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 {activeJobProgress?.phase ?? (isProbingCapacity ? 'Probing load curve...' : 'Running discrete-event simulation...')}
               </span>
               {activeJobProgress?.latest_qps != null && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-[#BFDBFE] text-[#1E40AF] shrink-0">
+                <span className="text-[12px] px-1.5 py-0.5 rounded bg-white border border-[#BFDBFE] text-[#1E40AF] shrink-0">
                   Last: {activeJobProgress.latest_qps.toFixed(1)} QPS → {activeJobProgress.latest_p99_ms?.toFixed(0)}ms{' '}
                   {activeJobProgress.latest_meets_sla ? '✓' : '✗'}
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-3 shrink-0 tabular-nums text-[10px]">
+            <div className="flex items-center gap-3 shrink-0 tabular-nums text-[12px]">
               {activeJobProgress && (
                 <>
                   <span>
@@ -348,12 +350,12 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
       {/* Expandable Physical Fleet Hardware & Per-Node 4D Packing Drawer */}
       {hwDrawerOpen && (
-        <div className="px-4 py-3 border-t border-[#E2E6EC] bg-white space-y-3 text-xs max-h-[58vh] overflow-y-auto">
+        <div className="px-4 py-3 border-t border-[#E2E6EC] bg-white space-y-3 text-[13px] max-h-[58vh] overflow-y-auto">
           {/* Fleet Mode Banner */}
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E2E6EC]">
             <div className="flex items-center gap-2">
-              <span className="text-[11px] font-semibold text-[#111827]">Fleet Capacity Mode:</span>
-              <div className="flex items-center bg-[#F7F8FA] border border-[#E2E6EC] rounded p-0.5 text-[11px]">
+              <span className="text-[13px] font-semibold text-[#111827]">Fleet Capacity Mode:</span>
+              <div className="flex items-center bg-[#F7F8FA] border border-[#E2E6EC] rounded p-0.5 text-[13px]">
                 <button
                   type="button"
                   onClick={() => onChangeHardware({ fleet_mode: 'fixed_fleet', num_gpu_nodes: nGpuNodes })}
@@ -374,7 +376,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 </button>
               </div>
             </div>
-            <span className="text-[10px] text-[#64748B]">
+            <span className="text-[12px] text-[#64748B]">
               {fleetMode === 'fixed_fleet'
                 ? 'Strict node capacity: never silently spawns machines; reports exact GPU/CPU/RAM shortfalls.'
                 : 'Automatically scales GPU nodes to fit requested replicas.'}
@@ -383,11 +385,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
           {!schedulable && shortfalls.length > 0 && (
             <div className="p-2.5 rounded-md bg-[#FEF2F2] border border-[#FECACA] space-y-1">
-              <div className="text-[11px] font-semibold text-[#991B1B]">
+              <div className="text-[13px] font-semibold text-[#991B1B]">
                 Fixed Fleet Capacity Shortfalls (Schedulable = False)
               </div>
               {shortfalls.map((sf, idx) => (
-                <div key={idx} className="text-[11px] font-mono text-[#B91C1C]">
+                <div key={idx} className="text-[13px] font-mono text-[#B91C1C]">
                   • {sf.message}
                 </div>
               ))}
@@ -397,7 +399,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* GPU Node Spec */}
             <div className="space-y-2 border border-[#E2E6EC] rounded-md p-2.5 bg-[#F7F8FA]/50">
-              <div className="font-semibold text-[11px] text-[#111827] uppercase tracking-wider">
+              <div className="font-semibold text-[13px] text-[#111827] uppercase tracking-wider">
                 Physical GPU Nodes (GPU + Host CPU + Host DRAM)
               </div>
               <div className="grid grid-cols-4 gap-2">
@@ -415,11 +417,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 <HwNum label="Host DRAM (G)" value={hardware.gpu_node_host_dram_gb} min={64} max={2048} step={64} onChange={(v) => onChangeHardware({ gpu_node_host_dram_gb: v })} />
                 <HwNum label="PCIe Agg (G/s)" value={hardware.pcie_agg_bw_gbps} min={12} max={256} step={4} onChange={(v) => onChangeHardware({ pcie_agg_bw_gbps: v })} />
                 <div>
-                  <label className="block text-[10px] text-[#64748B] mb-0.5">Interconnect</label>
+                  <label className="block text-[12px] text-[#64748B] mb-0.5">Interconnect</label>
                   <select
                     value={hardware.intra_node_interconnect}
                     onChange={(e) => onChangeHardware({ intra_node_interconnect: e.target.value as InterconnectType })}
-                    className="w-full bg-white border border-[#D1D5DB] rounded px-1.5 py-1 text-[11px] font-mono text-[#111827]"
+                    className="w-full bg-white border border-[#D1D5DB] rounded px-1.5 py-1 text-[13px] font-mono text-[#111827]"
                   >
                     {(catalog?.interconnects ?? [
                       { id: 'pcie_gen3', label: 'PCIe Gen3' },
@@ -434,14 +436,14 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 </div>
                 <HwNum label="NIC (Gbps)" value={hardware.gpu_node_nic_gbps} min={10} max={400} step={10} onChange={(v) => onChangeHardware({ gpu_node_nic_gbps: v })} />
               </div>
-              <div className="text-[10px] text-[#64748B]">
+              <div className="text-[12px] text-[#64748B]">
                 GPU nodes can also run colocated CPU services (ANN / Feature Store / Control Plane) using idle host CPUs & Host DRAM.
               </div>
             </div>
 
             {/* Pure CPU / Large-Memory Node Spec */}
             <div className="space-y-2 border border-[#E2E6EC] rounded-md p-2.5 bg-[#F7F8FA]/50">
-              <div className="font-semibold text-[11px] text-[#111827] uppercase tracking-wider">
+              <div className="font-semibold text-[13px] text-[#111827] uppercase tracking-wider">
                 Physical Pure-CPU Nodes (0 Allowed → Colocate on GPU Nodes)
               </div>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
@@ -450,7 +452,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 <HwNum label="RAM / Node (G)" value={hardware.cpu_node_ram_gb} min={32} max={2048} step={32} onChange={(v) => onChangeHardware({ cpu_node_ram_gb: v })} />
                 <HwNum label="NIC (Gbps)" value={hardware.cpu_node_nic_gbps} min={10} max={400} step={10} onChange={(v) => onChangeHardware({ cpu_node_nic_gbps: v })} />
               </div>
-              <div className="text-[10px] text-[#64748B]">
+              <div className="text-[12px] text-[#64748B]">
                 Set CPU Nodes = 0 to run all recall, feature store, and cache services directly on GPU hosts&apos; spare CPU &amp; DRAM.
               </div>
             </div>
@@ -460,10 +462,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <div className="border border-[#E2E6EC] rounded-md p-2.5 bg-[#F8FAFC] space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <div className="font-semibold text-[11px] text-[#111827] uppercase tracking-wider">
+                <div className="font-semibold text-[13px] text-[#111827] uppercase tracking-wider">
                   Heterogeneous GPU Node Groups (Optional · Mix A100 / L40S / RTX 4090 / V100S)
                 </div>
-                <div className="text-[10px] text-[#64748B]">
+                <div className="text-[12px] text-[#64748B]">
                   Add multiple GPU node groups to model mixed-GPU clusters or deploy ONE model across heterogeneous GPUs.
                 </div>
               </div>
@@ -488,7 +490,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                   };
                   onChangeHardware({ fleet_mode: 'fixed_fleet', gpu_node_groups: [...cur, nextGroup] });
                 }}
-                className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-white border border-[#D1D5DB] text-[#111827] hover:bg-[#18181B] hover:text-white shrink-0"
+                className="flex items-center gap-1 px-2 py-1 rounded text-[13px] font-medium bg-white border border-[#D1D5DB] text-[#111827] hover:bg-[#18181B] hover:text-white shrink-0"
               >
                 <Plus className="w-3 h-3" />
                 Add GPU Group
@@ -499,7 +501,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 {(hardware.gpu_node_groups ?? []).map((grp, gIdx) => (
                   <div
                     key={`${grp.group_id}-${gIdx}`}
-                    className="grid grid-cols-12 gap-1.5 items-center bg-white border border-[#E2E6EC] rounded px-2 py-1.5 text-[11px]"
+                    className="grid grid-cols-12 gap-1.5 items-center bg-white border border-[#E2E6EC] rounded px-2 py-1.5 text-[13px]"
                   >
                     <select
                       value={grp.gpu_type}
@@ -510,7 +512,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                         next[gIdx] = { ...grp, gpu_type: gt, gpu_hbm_gb: d.hbm, intra_node_interconnect: d.ic, pcie_agg_bw_gbps: d.pcie, nic_gbps: d.nic };
                         onChangeHardware({ gpu_node_groups: next });
                       }}
-                      className="col-span-3 bg-white border border-[#D1D5DB] rounded px-1.5 py-1 font-mono text-[11px]"
+                      className="col-span-3 bg-white border border-[#D1D5DB] rounded px-1.5 py-1 font-mono text-[13px]"
                     >
                       <option value="V100S-32GB">V100S-32GB</option>
                       <option value="RTX4090-24GB">RTX4090-24GB</option>
@@ -518,7 +520,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                       <option value="A100-80GB">A100-80GB</option>
                     </select>
                     <div className="col-span-2 flex items-center gap-1">
-                      <span className="text-[10px] text-[#64748B]">Nodes</span>
+                      <span className="text-[12px] text-[#64748B]">Nodes</span>
                       <NumericBox
                         value={grp.num_nodes}
                         min={0}
@@ -533,7 +535,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                       />
                     </div>
                     <div className="col-span-2 flex items-center gap-1">
-                      <span className="text-[10px] text-[#64748B]">GPUs/n</span>
+                      <span className="text-[12px] text-[#64748B]">GPUs/n</span>
                       <NumericBox
                         value={grp.gpus_per_node}
                         min={1}
@@ -548,7 +550,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                       />
                     </div>
                     <div className="col-span-2 flex items-center gap-1">
-                      <span className="text-[10px] text-[#64748B]">HBM</span>
+                      <span className="text-[12px] text-[#64748B]">HBM</span>
                       <NumericBox
                         value={grp.gpu_hbm_gb}
                         min={16}
@@ -563,7 +565,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                         }}
                       />
                     </div>
-                    <div className="col-span-2 font-mono text-[10px] text-[#475569] truncate">
+                    <div className="col-span-2 font-mono text-[12px] text-[#475569] truncate">
                       {grp.num_nodes * grp.gpus_per_node} GPUs · {grp.intra_node_interconnect}
                     </div>
                     <div className="col-span-1 flex justify-end">
@@ -589,15 +591,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           {physicalNodes.length > 0 && (
             <div className="border border-[#E2E6EC] rounded-md overflow-hidden">
               <div className="px-2.5 py-1.5 bg-[#F7F8FA] border-b border-[#E2E6EC] flex items-center justify-between">
-                <span className="font-semibold text-[11px] text-[#111827] uppercase tracking-wider">
+                <span className="font-semibold text-[13px] text-[#111827] uppercase tracking-wider">
                   Per-Node Physical 4D Resource Packing (GPU / CPU / RAM / NIC)
                 </span>
-                <span className="text-[10px] font-mono text-[#64748B]">
+                <span className="text-[12px] font-mono text-[#64748B]">
                   {physicalNodes.length} physical hosts
                 </span>
               </div>
-              <table className="w-full text-left text-[11px] font-mono tabular-nums">
-                <thead className="bg-white text-[10px] text-[#64748B] border-b border-[#E2E6EC]">
+              <table className="w-full text-left text-[13px] font-mono tabular-nums">
+                <thead className="bg-white text-[12px] text-[#64748B] border-b border-[#E2E6EC]">
                   <tr>
                     <th className="px-2.5 py-1">Host</th>
                     <th className="px-2 py-1 w-[105px]">GPU</th>
@@ -620,7 +622,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                         <td className="px-2.5 py-1.5 font-semibold text-[#111827]">
                           <div>{pn.node_id}</div>
                           {pn.node_type === 'gpu' && pn.gpu_type && (
-                            <div className="text-[9px] font-normal text-[#1D4ED8]">{pn.gpu_type}</div>
+                            <div className="text-[11px] font-normal text-[#1D4ED8]">{pn.gpu_type}</div>
                           )}
                         </td>
                         <td className="px-2 py-1.5">
@@ -650,7 +652,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                             <span className="text-[#15803D]">OK</span>
                           )}
                         </td>
-                        <td className="px-2.5 py-1.5 font-sans text-[10px] text-[#475569] truncate max-w-[260px]">
+                        <td className="px-2.5 py-1.5 font-sans text-[12px] text-[#475569] truncate max-w-[260px]">
                           {pn.assigned_instances.length > 0 ? pn.assigned_instances.join(', ') : '(idle)'}
                         </td>
                       </tr>
@@ -671,7 +673,7 @@ const MiniBar: React.FC<{ label: string; pct: number; alert?: boolean }> = ({ la
   const color = alert || pct > 100 ? 'bg-[#B91C1C]' : pct >= 80 ? 'bg-[#B45309]' : 'bg-[#334155]';
   return (
     <div className="space-y-0.5">
-      <div className={`text-[10px] leading-none ${alert ? 'text-[#B91C1C] font-semibold' : 'text-[#334155]'}`}>{label}</div>
+      <div className={`text-[12px] leading-none ${alert ? 'text-[#B91C1C] font-semibold' : 'text-[#334155]'}`}>{label}</div>
       <div className="h-1 w-full rounded-sm bg-[#E2E6EC] overflow-hidden">
         <div className={`h-full ${color}`} style={{ width: `${clamped}%` }} />
       </div>
@@ -689,7 +691,7 @@ const HwNum: React.FC<{
   onChange: (v: number) => void;
 }> = ({ label, value, min, max, step = 1, disabled, onChange }) => (
   <div>
-    <label className="block text-[10px] text-[#64748B] mb-0.5">{label}</label>
+    <label className="block text-[12px] text-[#64748B] mb-0.5">{label}</label>
     <NumericBox
       value={value}
       min={min}

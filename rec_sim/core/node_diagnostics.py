@@ -100,9 +100,9 @@ def attach_node_issues(
             iss = _issue(
                 "critical",
                 "unschedulable",
-                f"GPU 缺 {deficit} 张 (装不下)",
-                sf.get("message", f"Fixed fleet GPU 缺 {deficit} 张。"),
-                f"在顶部 Fleet & Nodes 中将 GPU Nodes 从 {cur_gpu_nodes} 增配至 {cur_gpu_nodes + extra_n}，或减少 GPU 副本/分片数。",
+                f"GPU Deficit: -{deficit} (Unschedulable)",
+                sf.get("message", f"Fixed fleet is short by {deficit} GPU(s)."),
+                f"Increase GPU Nodes in Fleet & Nodes from {cur_gpu_nodes} to {cur_gpu_nodes + extra_n}, or reduce GPU replicas/shards.",
                 [
                     _qf(
                         f"+{extra_n} GPU Node ({cur_gpu_nodes}→{cur_gpu_nodes + extra_n})",
@@ -126,9 +126,9 @@ def attach_node_issues(
                 _issue(
                     "critical",
                     "unschedulable",
-                    "单副本超 gpus_per_node",
-                    sf.get("message", f"{cid} 单副本卡数超过 gpus_per_node={gpn}。"),
-                    f"将 gpus_per_node 调大至 >= {gpn + deficit}，或拆分为跨机分片部署。",
+                    "Exceeds gpus_per_node",
+                    sf.get("message", f"{cid} single-replica GPU request exceeds gpus_per_node={gpn}."),
+                    f"Raise gpus_per_node to >= {gpn + deficit} or split into cross-node shards.",
                     [
                         _qf(
                             f"gpus_per_node {gpn}→{min(16, gpn + deficit)}",
@@ -151,11 +151,11 @@ def attach_node_issues(
                         _issue(
                             "critical",
                             "unschedulable",
-                            f"单机 GPU 超配 ({host_id})",
-                            sf.get("message", f"{host_id} GPU 槽位超配。"),
-                            f"取消 {cid} 的单机亲和性绑定（切回 Auto Bin-Pack），或在 Fleet 中增配 +1 GPU Node。",
+                            f"Host GPU Oversub. ({host_id})",
+                            sf.get("message", f"{host_id} GPU slots oversubscribed."),
+                            f"Unpin {cid} back to Auto Bin-Pack, or add +1 GPU Node in Fleet & Nodes.",
                             [
-                                _qf("取消单机绑定 (Auto)", "node", {"physical_node_id": None}, node_id=cid, highlight_field="physical_node_id"),
+                                _qf("Unpin Host (Auto)", "node", {"physical_node_id": None}, node_id=cid, highlight_field="physical_node_id"),
                                 _qf(
                                     f"+1 GPU Node ({cur_gpu_nodes}→{cur_gpu_nodes + 1})",
                                     "hardware",
@@ -174,9 +174,9 @@ def attach_node_issues(
                 _issue(
                     "critical",
                     "unschedulable",
-                    f"绑定主机越界 ({host_id})",
-                    sf.get("message", f"组件绑定到了不存在的主机 {host_id}。"),
-                    f"增配 +{deficit} 台 {'GPU' if is_gpu_pin else 'CPU'} Node，或将组件亲和性改回 Auto Bin-Pack。",
+                    f"Invalid Host Pin ({host_id})",
+                    sf.get("message", f"Component pinned to non-existent host {host_id}."),
+                    f"Add +{deficit} {'GPU' if is_gpu_pin else 'CPU'} Node(s), or reset host affinity to Auto Bin-Pack.",
                     [
                         _qf(
                             f"+{deficit} {'GPU' if is_gpu_pin else 'CPU'} Node",
@@ -201,7 +201,7 @@ def attach_node_issues(
             for cid in pn.assigned_instances:
                 qfs = [
                     _qf(
-                        f"{'GPU' if pn.node_type == 'gpu' else 'CPU'} 节点内存 {int(pn.dram_capacity_gb)}→{next_ram}G",
+                        f"{'GPU' if pn.node_type == 'gpu' else 'CPU'} Host RAM {int(pn.dram_capacity_gb)}→{next_ram}G",
                         "hardware",
                         {"gpu_node_host_dram_gb": next_ram} if pn.node_type == "gpu" else {"cpu_node_ram_gb": next_ram},
                     ),
@@ -220,9 +220,9 @@ def attach_node_issues(
                     _issue(
                         "critical",
                         "host_dram",
-                        f"Host DRAM 不足 ({nid_host})",
-                        f"{nid_host} 宿主机内存需求 {pn.dram_used_gb:.0f} GB > 物理上限 {pn.dram_capacity_gb:.0f} GB（缺口 {deficit_gb:.0f} GB），驻留服务：{', '.join(pn.assigned_instances)}。",
-                        f"提高 {'gpu_node_host_dram_gb' if pn.node_type == 'gpu' else 'cpu_node_ram_gb'}、增配节点，或将大内存组件迁出 {nid_host}。",
+                        f"Host DRAM OOM ({nid_host})",
+                        f"{nid_host} Host DRAM demand {pn.dram_used_gb:.0f} GB > physical cap {pn.dram_capacity_gb:.0f} GB (deficit {deficit_gb:.0f} GB); colocated: {', '.join(pn.assigned_instances)}.",
+                        f"Raise {'gpu_node_host_dram_gb' if pn.node_type == 'gpu' else 'cpu_node_ram_gb'}, add nodes, or migrate memory-heavy operators off {nid_host}.",
                         qfs,
                     ),
                 )
@@ -244,15 +244,15 @@ def attach_node_issues(
                     ),
                 ]
                 if pn.node_type == "gpu" and cur_cpu_nodes == 0:
-                    qfs.insert(0, _qf("+1 专用 CPU Node 分流", "hardware", {"num_cpu_nodes": 1}))
+                    qfs.insert(0, _qf("+1 Dedicated CPU Node", "hardware", {"num_cpu_nodes": 1}))
                 _add(
                     cid,
                     _issue(
                         sev,
                         "cpu_cores",
-                        f"宿主机 CPU 超配 {pn.cpu_oversub_ratio:.2f}×",
-                        f"{nid_host} 已分配 {pn.cpu_cores_used} 核 > 物理 {pn.cpu_cores_capacity} 核（缺 {deficit_c} 核），同机服务争抢 CPU 引发排队等待。",
-                        f"增加 {'cpu_node_cores / CPU Nodes' if pn.node_type == 'cpu' else 'gpu_node_cpu_cores 或迁出混部 CPU 组件'}。",
+                        f"Host CPU Oversub. {pn.cpu_oversub_ratio:.2f}x",
+                        f"{nid_host} allocated {pn.cpu_cores_used} cores > {pn.cpu_cores_capacity} physical cores (deficit {deficit_c}c), causing host CPU queueing.",
+                        f"Increase {'cpu_node_cores / CPU Nodes' if pn.node_type == 'cpu' else 'gpu_node_cpu_cores or offload colocated CPU operators'}.",
                         qfs,
                     ),
                 )
@@ -264,11 +264,11 @@ def attach_node_issues(
                 if cid in v2_ctx.dlrm_instances or cid in v2_ctx.llm_instances:
                     qfs = []
                     if hw.intra_node_interconnect == "pcie_gen3":
-                        qfs.append(_qf("升级 PCIe Gen4", "hardware", {"intra_node_interconnect": "pcie_gen4", "pcie_agg_bw_gbps": max(64.0, hw.pcie_agg_bw_gbps)}))
+                        qfs.append(_qf("Upgrade PCIe Gen4", "hardware", {"intra_node_interconnect": "pcie_gen4", "pcie_agg_bw_gbps": max(64.0, hw.pcie_agg_bw_gbps)}))
                     if cid in v2_ctx.dlrm_instances and v2_ctx.dlrm_instances[cid].hbm_cache_gb <= 0:
                         qfs.append(
                             _qf(
-                                "开启 16GB HBM 缓存",
+                                "Enable 16GB HBM Cache",
                                 "node",
                                 {"hbm_cache_gb": 16.0, "hbm_cache_hit_rate": 0.90},
                                 node_id=cid,
@@ -280,9 +280,9 @@ def attach_node_issues(
                         _issue(
                             sev,
                             "pcie_bw",
-                            f"PCIe 争抢 {pn.pcie_contention_factor:.2f}×",
-                            f"{nid_host} 上 {pn.pcie_active_gpus} 张活跃 PCIe GPU 并发访问 Host DRAM，超出单机聚合带宽 {hw.pcie_agg_bw_gbps:.0f} GB/s（延迟放大 {pn.pcie_contention_factor:.2f}×）。",
-                            "开启 DLRM Hybrid HBM 热点缓存减少 H2D 流量，升级 PCIe Gen4/NVLink，或将高带宽 GPU 服务分散到不同物理机。",
+                            f"PCIe Contention {pn.pcie_contention_factor:.2f}x",
+                            f"{pn.pcie_active_gpus} active PCIe GPUs on {nid_host} contend for Host DRAM beyond {hw.pcie_agg_bw_gbps:.0f} GB/s aggregate BW ({pn.pcie_contention_factor:.2f}x slowdown).",
+                            "Enable DLRM Hybrid HBM hot cache to reduce H2D traffic, upgrade to PCIe Gen4/NVLink, or spread BW-heavy GPU stages across hosts.",
                             qfs,
                         ),
                     )
@@ -297,10 +297,10 @@ def attach_node_issues(
             _issue(
                 sev,
                 "protocol_cliff",
-                "HTTP 协议拐点",
-                f"当前入口流量 {eff_qps:.0f} QPS 已跨越 HTTP/1.1+JSON 324 QPS 序列化拐点（控制面开销 {orch_ms:.1f} ms，Feed p99={feed_e2e_p99:.1f} ms）。",
-                "将 Control Plane 传输协议 `orchestrator_protocol` 从 `http_json` 切换为 `grpc`（Protobuf 二进制序列化）。",
-                [_qf("一键切换 gRPC", "blueprint", {"orchestrator_protocol": "grpc"}, highlight_field="orchestrator_protocol")],
+                "HTTP Protocol Cliff",
+                f"Ingress load {eff_qps:.0f} QPS exceeds HTTP/1.1+JSON 324 QPS serialization knee (control overhead {orch_ms:.1f} ms, Feed p99={feed_e2e_p99:.1f} ms).",
+                "Switch Control Plane transport `orchestrator_protocol` from `http_json` to `grpc` (binary Protobuf).",
+                [_qf("Switch to gRPC", "blueprint", {"orchestrator_protocol": "grpc"}, highlight_field="orchestrator_protocol")],
             ),
         )
 
@@ -312,10 +312,10 @@ def attach_node_issues(
         nic_iss = _issue(
             sev,
             "nic_bw",
-            f"NIC 拥塞 {nic_util * 100:.0f}%",
-            f"跨物理机网卡利用率达 {nic_util * 100:.1f}%（链路 {cur_nic:.0f} Gbps，单请求跨机通信 {inter_nic_ms:.1f} ms）。",
-            f"将集群网卡 `gpu_node_nic_gbps` / `cpu_node_nic_gbps` 升级至 {next_nic:.0f}G，或将上下游组件亲和混部到同一物理机。",
-            [_qf(f"升级 NIC → {next_nic:.0f}G", "hardware", {"gpu_node_nic_gbps": next_nic, "cpu_node_nic_gbps": next_nic})],
+            f"NIC Congestion {nic_util * 100:.0f}%",
+            f"Inter-node NIC utilization reached {nic_util * 100:.1f}% ({cur_nic:.0f} Gbps link, {inter_nic_ms:.1f} ms/req cross-node transfer).",
+            f"Upgrade cluster NIC (`gpu_node_nic_gbps` / `cpu_node_nic_gbps`) to {next_nic:.0f}G, or colocate adjacent stages on the same host.",
+            [_qf(f"Upgrade NIC → {next_nic:.0f}G", "hardware", {"gpu_node_nic_gbps": next_nic, "cpu_node_nic_gbps": next_nic})],
         )
         _add("control_plane", nic_iss)
         for fid in v2_ctx.fs_instances:
@@ -344,12 +344,12 @@ def attach_node_issues(
                 _issue(
                     "critical",
                     "gpu_hbm",
-                    "GPU HBM 装不下权重",
-                    f"{hosts} 上 {lspec.model_name} FP16 权重+激活需 {est_w + 1.45:.1f} GB > 配置显存 {hw.gpu_hbm_gb:.0f} GB。",
-                    "在 Fleet & Nodes 中提高 `gpu_hbm_gb`（如 32/80 GB）或切换为 `Qwen2.5-3B-Instruct`。",
+                    "GPU HBM Weights OOM",
+                    f"{lspec.model_name} FP16 weights+activations on {hosts} require {est_w + 1.45:.1f} GB > {hw.gpu_hbm_gb:.0f} GB GPU HBM.",
+                    "Increase `gpu_hbm_gb` in Fleet & Nodes (e.g., 32/80 GB) or switch to `Qwen2.5-3B-Instruct`.",
                     [
                         _qf("GPU HBM → 32GB", "hardware", {"gpu_hbm_gb": 32.0}),
-                        _qf("切换 Qwen2.5-3B", "node", {"llm_model": "Qwen2.5-3B-Instruct"}, node_id=lid, highlight_field="llm_model"),
+                        _qf("Switch Qwen2.5-3B", "node", {"llm_model": "Qwen2.5-3B-Instruct"}, node_id=lid, highlight_field="llm_model"),
                     ],
                 ),
             )
@@ -359,16 +359,16 @@ def attach_node_issues(
             sev = "critical" if (l_evict > 0 or kv_recomp_ms >= 80.0) else "warning"
             qfs = []
             if lspec.kv_policy != "dram_offload":
-                qfs.append(_qf("切换 DRAM-Offload", "node", {"kv_policy": "dram_offload"}, node_id=lid, highlight_field="kv_policy"))
-            qfs.append(_qf(f"+1 LLM 副本 ({lspec.num_replicas}→{lspec.num_replicas + 1})", "node", {"num_replicas": lspec.num_replicas + 1}, node_id=lid, highlight_field="num_replicas"))
+                qfs.append(_qf("Switch DRAM-Offload", "node", {"kv_policy": "dram_offload"}, node_id=lid, highlight_field="kv_policy"))
+            qfs.append(_qf(f"+1 LLM Replica ({lspec.num_replicas}→{lspec.num_replicas + 1})", "node", {"num_replicas": lspec.num_replicas + 1}, node_id=lid, highlight_field="num_replicas"))
             _add(
                 lid,
                 _issue(
                     sev,
                     "gpu_hbm",
-                    f"KV HBM 触顶 ({l_hbm_pct:.0f}%)",
-                    f"{hosts} 上 KV Cache 占用 {l_hbm_pct:.1f}%（发生 {l_evict} 次驱逐，KV 重算开销 {kv_recomp_ms:.0f} ms/会话）。",
-                    "将 `kv_policy` 切换为 `dram_offload`（异步 PCIe 卸载，消除重算），或增加 `num_replicas` / 提升 `gpu_hbm_gb`。",
+                    f"KV HBM Cliff ({l_hbm_pct:.0f}%)",
+                    f"KV Cache on {hosts} reached {l_hbm_pct:.1f}% HBM ({l_evict} evictions, {kv_recomp_ms:.0f} ms/session recompute overhead).",
+                    "Switch `kv_policy` to `dram_offload` (async PCIe offload, zero recompute), or increase `num_replicas` / `gpu_hbm_gb`.",
                     qfs,
                 ),
             )
@@ -381,10 +381,10 @@ def attach_node_issues(
                 _issue(
                     "warning",
                     "host_dram",
-                    "KV 宿主机内存受限",
-                    f"{hosts} 剩余 Host DRAM 仅可提供 {eff_kv:.0f} GB/卡（目标 {lspec.dram_offload_gb_per_replica:.0f} GB/卡），溢出将退化为 KV 重算。",
-                    "提高 `gpu_node_host_dram_gb` 或将 DLRM 迁至其他物理机。",
-                    [_qf(f"GPU 节点内存 → {int(hw.gpu_node_host_dram_gb * 2)}G", "hardware", {"gpu_node_host_dram_gb": min(4096.0, hw.gpu_node_host_dram_gb * 2)})],
+                    "KV Host DRAM Clamped",
+                    f"Available Host DRAM on {hosts} provides only {eff_kv:.0f} GB/GPU (target {lspec.dram_offload_gb_per_replica:.0f} GB/GPU); overflow falls back to KV recompute.",
+                    "Increase `gpu_node_host_dram_gb` or migrate DLRM tables to separate GPU hosts.",
+                    [_qf(f"GPU Host RAM → {int(hw.gpu_node_host_dram_gb * 2)}G", "hardware", {"gpu_node_host_dram_gb": min(4096.0, hw.gpu_node_host_dram_gb * 2)})],
                 ),
             )
 
@@ -393,18 +393,18 @@ def attach_node_issues(
             sev = "critical" if (l_util >= 0.92 or lc_e2e_p99 > float(wl.sla_lc_e2e_p99_ms) * 1.15) else "warning"
             inc = 2 if l_util >= 0.92 else 1
             qfs = [
-                _qf(f"+{inc} LLM 副本 ({lspec.num_replicas}→{lspec.num_replicas + inc})", "node", {"num_replicas": lspec.num_replicas + inc}, node_id=lid, highlight_field="num_replicas"),
+                _qf(f"+{inc} LLM Replicas ({lspec.num_replicas}→{lspec.num_replicas + inc})", "node", {"num_replicas": lspec.num_replicas + inc}, node_id=lid, highlight_field="num_replicas"),
             ]
             if bp.early_exit_turn_cap is None:
-                qfs.append(_qf("开启 Turn-2 早退", "blueprint", {"early_exit_turn_cap": 2}, highlight_field="early_exit_turn_cap"))
+                qfs.append(_qf("Enable Turn-2 Early-Exit", "blueprint", {"early_exit_turn_cap": 2}, highlight_field="early_exit_turn_cap"))
             _add(
                 lid,
                 _issue(
                     sev,
                     "gpu_compute" if l_util >= 0.82 else "queue_backlog",
-                    f"GPU 算力饱和 {l_util * 100:.0f}%" if l_util >= 0.82 else f"LLM 队列积压 Q={l_q}",
-                    f"{hosts} 上 {lspec.num_replicas} 张 GPU 利用率达 {l_util * 100:.1f}%，峰值 LC 排队 Q={l_q}，LLM 排队延迟 {breakdown_ms.get('llm_queue', 0.0):.0f} ms。",
-                    "增加 `num_replicas`（若 Fixed Fleet 满载需同步 +1 GPU Node），或开启 Turn-2 Early Exit 削减尾部生成。",
+                    f"GPU Compute Sat. {l_util * 100:.0f}%" if l_util >= 0.82 else f"LLM Queue Backlog Q={l_q}",
+                    f"{lspec.num_replicas} GPU(s) on {hosts} hit {l_util * 100:.1f}% util, peak LC queue Q={l_q}, LLM queue delay {breakdown_ms.get('llm_queue', 0.0):.0f} ms.",
+                    "Scale `num_replicas` (add +1 GPU Node if Fixed Fleet is full) or enable Turn-2 Early-Exit to cut tail generation.",
                     qfs,
                 ),
             )
@@ -429,12 +429,12 @@ def attach_node_issues(
                 _issue(
                     "critical",
                     "gpu_hbm",
-                    f"GPU HBM OOM ({dspec.emb_gb_per_shard:.0f}G/卡)",
-                    f"{hosts} 上单卡 Emb 需 {dspec.emb_gb_per_shard:.1f} GB > 可用 HBM {usable_dlrm_hbm:.1f} GB，已自动溢出至 Host DRAM（查表延迟放大最高 19.5×）。",
-                    f"开启 Hybrid HBM 热点缓存（`emb_placement='host_dram'`, `hbm_cache_gb=16`, `hbm_cache_hit_rate=0.90`），或将 `mp_shards` 提升至 >= {need_s}。",
+                    f"GPU HBM OOM ({dspec.emb_gb_per_shard:.0f}G/GPU)",
+                    f"Per-shard embedding on {hosts} requires {dspec.emb_gb_per_shard:.1f} GB > {usable_dlrm_hbm:.1f} GB usable HBM; spilled to Host DRAM (up to 19.5x lookup penalty).",
+                    f"Enable Hybrid HBM hot cache (`emb_placement='host_dram'`, `hbm_cache_gb=16`, `hbm_cache_hit_rate=0.90`), or raise `mp_shards` >= {need_s}.",
                     [
                         _qf(
-                            "开启 16GB HBM 缓存",
+                            "Enable 16GB HBM Cache",
                             "node",
                             {"emb_placement": "host_dram", "hbm_cache_gb": 16.0, "hbm_cache_hit_rate": 0.90},
                             node_id=did,
@@ -456,12 +456,12 @@ def attach_node_issues(
                 _issue(
                     "warning",
                     "host_dram",
-                    f"DRAM 查表慢 ({emb_dram_ms:.1f}ms)",
-                    f"{hosts} 上 {dspec.emb_table_gb:.0f} GB 稀疏表驻留 {eff_pl} 且未开启 HBM 热点缓存，导致查表+H2D 耗时 {emb_dram_ms:.1f} ms。",
-                    "配置 `hbm_cache_gb=16`、`hbm_cache_hit_rate=0.90` 启用 TorchRec 风格 HBM 热点缓存。",
+                    f"Slow DRAM Lookup ({emb_dram_ms:.1f}ms)",
+                    f"{dspec.emb_table_gb:.0f} GB sparse table on {hosts} resides in {eff_pl} without HBM hot cache, incurring {emb_dram_ms:.1f} ms lookup+H2D overhead.",
+                    "Set `hbm_cache_gb=16` and `hbm_cache_hit_rate=0.90` to enable TorchRec-style HBM hot-ID caching.",
                     [
                         _qf(
-                            "开启 16GB HBM 缓存",
+                            "Enable 16GB HBM Cache",
                             "node",
                             {"hbm_cache_gb": 16.0, "hbm_cache_hit_rate": 0.90},
                             node_id=did,
@@ -479,12 +479,12 @@ def attach_node_issues(
                 _issue(
                     sev,
                     "gpu_compute",
-                    f"GPU 算力饱和 {d_util * 100:.0f}%",
-                    f"{hosts} 上 DLRM（R={dspec.dp_replicas}×S={dspec.mp_shards}）利用率达 {d_util * 100:.1f}%，峰值排队 Q={d_q}。",
-                    "提高 `dp_replicas` 增加吞吐副本，或在上游插入 Coarse Ranker 截断候选数 K。",
+                    f"GPU Compute Sat. {d_util * 100:.0f}%",
+                    f"DLRM on {hosts} (R={dspec.dp_replicas}×S={dspec.mp_shards}) hit {d_util * 100:.1f}% util, peak queue Q={d_q}.",
+                    "Increase `dp_replicas` for throughput scaling, or insert an upstream Coarse Ranker to prune candidates K.",
                     [
                         _qf(
-                            f"+1 DLRM 副本 (R={dspec.dp_replicas}→{dspec.dp_replicas + 1})",
+                            f"+1 DLRM Replica (R={dspec.dp_replicas}→{dspec.dp_replicas + 1})",
                             "node",
                             {"dp_replicas": dspec.dp_replicas + 1},
                             node_id=did,
@@ -502,12 +502,12 @@ def attach_node_issues(
                 _issue(
                     "critical" if d_to >= 0.30 else "warning",
                     "soft_timeout",
-                    f"软超时截断 {d_to * 100:.0f}%",
-                    f"{did} 有 {d_to * 100:.1f}% 请求超过预算 timeout_ms={dspec.timeout_ms:.0f}ms 触发 {dspec.on_timeout}。",
-                    f"增加 `dp_replicas` 降低排队或放宽 `timeout_ms` 至 {next_to:.0f} ms。",
+                    f"Soft Timeout {d_to * 100:.0f}%",
+                    f"{d_to * 100:.1f}% of requests on {did} exceeded timeout_ms={dspec.timeout_ms:.0f}ms ({dspec.on_timeout}).",
+                    f"Add `dp_replicas` to cut queueing or relax `timeout_ms` to {next_to:.0f} ms.",
                     [
-                        _qf(f"放宽 timeout→{next_to:.0f}ms", "node", {"timeout_ms": next_to}, node_id=did, highlight_field="timeout_ms"),
-                        _qf("+1 DLRM 副本", "node", {"dp_replicas": dspec.dp_replicas + 1}, node_id=did, highlight_field="dp_replicas"),
+                        _qf(f"Relax timeout→{next_to:.0f}ms", "node", {"timeout_ms": next_to}, node_id=did, highlight_field="timeout_ms"),
+                        _qf("+1 DLRM Replica", "node", {"dp_replicas": dspec.dp_replicas + 1}, node_id=did, highlight_field="dp_replicas"),
                     ],
                 ),
             )
@@ -524,7 +524,7 @@ def attach_node_issues(
         if g_util >= 0.72 or g_q >= 4:
             sev = "critical" if g_util >= 0.90 else "warning"
             qfs = [
-                _qf(f"+1 GR 副本 ({gspec.num_replicas}→{gspec.num_replicas + 1})", "node", {"num_replicas": gspec.num_replicas + 1}, node_id=gid, highlight_field="num_replicas"),
+                _qf(f"+1 GR Replica ({gspec.num_replicas}→{gspec.num_replicas + 1})", "node", {"num_replicas": gspec.num_replicas + 1}, node_id=gid, highlight_field="num_replicas"),
             ]
             if gspec.beam_width > 8:
                 next_b = 8 if gspec.beam_width == 16 else 16
@@ -534,9 +534,9 @@ def attach_node_issues(
                 _issue(
                     sev,
                     "queue_backlog" if g_q >= 4 else "gpu_compute",
-                    f"GR 队列/算力饱和 {g_util * 100:.0f}%",
-                    f"{hosts} 上 GR-SID（{gspec.num_replicas} GPU, Beam={gspec.beam_width}）利用率 {g_util * 100:.1f}%，峰值排队 Q={g_q}。",
-                    "增加 `num_replicas`、降低 `beam_width` 或将路由策略切为 `adaptive` 分流至 ANN。",
+                    f"GR Compute/Queue Sat. {g_util * 100:.0f}%",
+                    f"GR-SID on {hosts} ({gspec.num_replicas} GPU, Beam={gspec.beam_width}) reached {g_util * 100:.1f}% util, peak queue Q={g_q}.",
+                    "Increase `num_replicas`, lower `beam_width`, or switch routing to `adaptive` to offload excess load to ANN.",
                     qfs,
                 ),
             )
@@ -547,10 +547,10 @@ def attach_node_issues(
                 _issue(
                     "critical" if g_to >= 0.30 else "warning",
                     "soft_timeout",
-                    f"软超时截断 {g_to * 100:.0f}%",
-                    f"{gid} 有 {g_to * 100:.1f}% 请求触发软超时（{gspec.timeout_ms:.0f}ms）。",
-                    f"增加 GR 副本或放宽 `timeout_ms` 至 {next_to:.0f}ms。",
-                    [_qf(f"放宽 timeout→{next_to:.0f}ms", "node", {"timeout_ms": next_to}, node_id=gid, highlight_field="timeout_ms")],
+                    f"Soft Timeout {g_to * 100:.0f}%",
+                    f"{g_to * 100:.1f}% of requests on {gid} hit soft timeout ({gspec.timeout_ms:.0f}ms).",
+                    f"Add GR replicas or relax `timeout_ms` to {next_to:.0f} ms.",
+                    [_qf(f"Relax timeout→{next_to:.0f}ms", "node", {"timeout_ms": next_to}, node_id=gid, highlight_field="timeout_ms")],
                 ),
             )
 
@@ -575,12 +575,12 @@ def attach_node_issues(
                 _issue(
                     sev,
                     "cpu_cores",
-                    f"CPU 核不足 ({c_shard}c/分片)",
-                    f"{hosts} 上 ANN 每分片仅分配 {c_shard} 核 CPU（实测 16 核前呈线性加速），当前利用率 {a_util * 100:.1f}%、排队 Q={a_q}。",
-                    f"调高 `cpu_cores_per_shard`（{c_shard} → {next_c} 核，直至 16 核内存带宽拐点），或增加 `replica_groups`。",
+                    f"CPU Cores Low ({c_shard}c/shard)",
+                    f"Vector Index on {hosts} uses {c_shard} CPU cores/shard (scales linearly up to 16c); util={a_util * 100:.1f}%, queue Q={a_q}.",
+                    f"Increase `cpu_cores_per_shard` ({c_shard} → {next_c}c up to the 16-core memory-BW knee) or add `replica_groups`.",
                     [
-                        _qf(f"CPU 核 {c_shard}→{next_c}c", "node", {"cpu_cores_per_shard": next_c}, node_id=aid, highlight_field="cpu_cores_per_shard"),
-                        _qf(f"+1 ANN 副本组 (R={aspec.replica_groups}→{aspec.replica_groups + 1})", "node", {"replica_groups": aspec.replica_groups + 1}, node_id=aid, highlight_field="replica_groups"),
+                        _qf(f"CPU Cores {c_shard}→{next_c}c", "node", {"cpu_cores_per_shard": next_c}, node_id=aid, highlight_field="cpu_cores_per_shard"),
+                        _qf(f"+1 Index Replica (R={aspec.replica_groups}→{aspec.replica_groups + 1})", "node", {"replica_groups": aspec.replica_groups + 1}, node_id=aid, highlight_field="replica_groups"),
                     ],
                 ),
             )
@@ -591,11 +591,11 @@ def attach_node_issues(
                 _issue(
                     sev,
                     "cpu_cores",
-                    f"16c 带宽拐点 ({a_util * 100:.0f}%)",
-                    f"{hosts} 上 ANN 单分片已达 {c_shard} 核（超过实测 16 核内存带宽拐点），继续堆核无收益，当前利用率 {a_util * 100:.1f}%。",
-                    f"不要再加单分片核数，请改为增加 `replica_groups (R)` 水平扩展吞吐（{aspec.replica_groups} → {aspec.replica_groups + 1}）。",
+                    f"16c Mem-BW Knee ({a_util * 100:.0f}%)",
+                    f"Vector Index shard on {hosts} already has {c_shard}c (past measured 16c memory-BW knee); util={a_util * 100:.1f}%.",
+                    f"Scale out horizontally by adding `replica_groups (R)` ({aspec.replica_groups} → {aspec.replica_groups + 1}) instead of adding cores/shard.",
                     [
-                        _qf(f"+1 ANN 副本组 (R={aspec.replica_groups}→{aspec.replica_groups + 1})", "node", {"replica_groups": aspec.replica_groups + 1}, node_id=aid, highlight_field="replica_groups"),
+                        _qf(f"+1 Index Replica (R={aspec.replica_groups}→{aspec.replica_groups + 1})", "node", {"replica_groups": aspec.replica_groups + 1}, node_id=aid, highlight_field="replica_groups"),
                     ],
                 ),
             )
@@ -604,17 +604,17 @@ def attach_node_issues(
         if aspec.index_shards >= 4 and sg_tail_ms >= 5.0:
             sev = "critical" if sg_tail_ms >= 15.0 else "warning"
             next_s = max(1, aspec.index_shards // 2)
-            qfs = [_qf(f"减少分片 S={aspec.index_shards}→{next_s}", "node", {"index_shards": next_s}, node_id=aid, highlight_field="index_shards")]
+            qfs = [_qf(f"Reduce Shards S={aspec.index_shards}→{next_s}", "node", {"index_shards": next_s}, node_id=aid, highlight_field="index_shards")]
             if not aspec.timeout_ms:
-                qfs.append(_qf("开启 12ms 软超时", "node", {"timeout_ms": 12.0, "on_timeout": "partial_degrade"}, node_id=aid, highlight_field="timeout_ms"))
+                qfs.append(_qf("Enable 12ms Soft Timeout", "node", {"timeout_ms": 12.0, "on_timeout": "partial_degrade"}, node_id=aid, highlight_field="timeout_ms"))
             _add(
                 aid,
                 _issue(
                     sev,
                     "tail_at_scale",
-                    f"分片尾延迟 +{sg_tail_ms:.1f}ms",
-                    f"{aid} 扇出 S={aspec.index_shards} 分片触发 Tail-at-Scale 长尾放大（+{sg_tail_ms:.1f} ms）。",
-                    f"降低 `index_shards`（{aspec.index_shards} → {next_s}）并将资源转为 `replica_groups`，或开启 `timeout_ms` 分片软超时截断。",
+                    f"Shard Tail +{sg_tail_ms:.1f}ms",
+                    f"Fan-out across S={aspec.index_shards} shards on {aid} triggers scatter-gather tail amplification (+{sg_tail_ms:.1f} ms).",
+                    f"Reduce `index_shards` ({aspec.index_shards} → {next_s}) in favor of `replica_groups`, or enable shard-level `timeout_ms` truncation.",
                     qfs,
                 ),
             )
@@ -627,12 +627,12 @@ def attach_node_issues(
                 _issue(
                     "critical" if a_to >= 0.30 else "warning",
                     "soft_timeout",
-                    f"软超时截断 {a_to * 100:.0f}%",
-                    f"{aid} 有 {a_to * 100:.1f}% 查询超过 timeout_ms={aspec.timeout_ms:.0f}ms 触发部分结果降级。",
-                    f"增加 `replica_groups` 或放宽 `timeout_ms` 至 {next_to:.0f}ms。",
+                    f"Soft Timeout {a_to * 100:.0f}%",
+                    f"{a_to * 100:.1f}% of queries on {aid} exceeded timeout_ms={aspec.timeout_ms:.0f}ms (partial result degradation).",
+                    f"Add `replica_groups` or relax `timeout_ms` to {next_to:.0f} ms.",
                     [
-                        _qf(f"放宽 timeout→{next_to:.0f}ms", "node", {"timeout_ms": next_to}, node_id=aid, highlight_field="timeout_ms"),
-                        _qf("+1 ANN 副本组", "node", {"replica_groups": aspec.replica_groups + 1}, node_id=aid, highlight_field="replica_groups"),
+                        _qf(f"Relax timeout→{next_to:.0f}ms", "node", {"timeout_ms": next_to}, node_id=aid, highlight_field="timeout_ms"),
+                        _qf("+1 Index Replica", "node", {"replica_groups": aspec.replica_groups + 1}, node_id=aid, highlight_field="replica_groups"),
                     ],
                 ),
             )
@@ -647,11 +647,11 @@ def attach_node_issues(
                 _issue(
                     "critical" if rep4d.cpu_host_dram_oom else "warning",
                     "host_dram",
-                    "Host RAM 不足 (缓存截断)",
-                    f"{fc_hosts} 可用内存不足，Feed Cache 容量被截断至 {rep4d.effective_feed_cache_users:,} 用户（目标配额 {bp.feed_cache_ram_gb:.0f} GB）。",
-                    "提高 `cpu_node_ram_gb` 或增配 +1 CPU Node 以恢复完整候选缓存命中率。",
+                    "Host RAM Low (Cache Trunc.)",
+                    f"Insufficient RAM on {fc_hosts}; Materialized Feed Cache truncated to {rep4d.effective_feed_cache_users:,} users (quota {bp.feed_cache_ram_gb:.0f} GB).",
+                    "Increase `cpu_node_ram_gb` or add +1 CPU Node to restore full cache hit rate.",
                     [
-                        _qf(f"CPU 节点内存 → {next_ram}G", "hardware", {"cpu_node_ram_gb": next_ram}),
+                        _qf(f"CPU Host RAM → {next_ram}G", "hardware", {"cpu_node_ram_gb": next_ram}),
                         _qf(f"+1 CPU Node ({cur_cpu_nodes}→{cur_cpu_nodes + 1})", "hardware", {"num_cpu_nodes": cur_cpu_nodes + 1}),
                     ],
                 ),
@@ -685,10 +685,10 @@ def attach_node_issues(
                     _issue(
                         sev,
                         "gpu_compute",
-                        f"GPU 算力饱和 {s_util * 100:.0f}%",
-                        f"{hosts} 上 {sid}（{g_reps} GPU）利用率 {s_util * 100:.1f}%，排队 Q={s_q}。",
-                        f"增加 `gpu_replicas`（{g_reps} → {g_reps + 1}）。",
-                        [_qf(f"+1 GPU 副本 ({g_reps}→{g_reps + 1})", "node", {"gpu_replicas": g_reps + 1}, node_id=sid, highlight_field="gpu_replicas")],
+                        f"GPU Compute Sat. {s_util * 100:.0f}%",
+                        f"{sid} on {hosts} ({g_reps} GPU) reached {s_util * 100:.1f}% util, queue Q={s_q}.",
+                        f"Increase `gpu_replicas` ({g_reps} → {g_reps + 1}).",
+                        [_qf(f"+1 GPU Replica ({g_reps}→{g_reps + 1})", "node", {"gpu_replicas": g_reps + 1}, node_id=sid, highlight_field="gpu_replicas")],
                     ),
                 )
             else:
@@ -698,10 +698,10 @@ def attach_node_issues(
                     _issue(
                         sev,
                         "cpu_cores",
-                        f"CPU 核不足 ({cores}c)",
-                        f"{hosts} 上 {sid} 分配 {cores} 核 CPU，利用率达 {s_util * 100:.1f}%、峰值排队 Q={s_q}。",
-                        f"调高 `cpu_cores`（{cores} → {next_c} 核）或增配 CPU 节点。",
-                        [_qf(f"CPU 核 {cores}→{next_c}c", "node", {"cpu_cores": next_c}, node_id=sid, highlight_field="cpu_cores")],
+                        f"CPU Cores Low ({cores}c)",
+                        f"{sid} on {hosts} uses {cores} CPU cores; util={s_util * 100:.1f}%, peak queue Q={s_q}.",
+                        f"Increase `cpu_cores` ({cores} → {next_c}c) or add CPU nodes.",
+                        [_qf(f"CPU Cores {cores}→{next_c}c", "node", {"cpu_cores": next_c}, node_id=sid, highlight_field="cpu_cores")],
                     ),
                 )
         if s_to >= 0.05 and to_ms:
@@ -711,10 +711,10 @@ def attach_node_issues(
                 _issue(
                     "critical" if s_to >= 0.30 else "warning",
                     "soft_timeout",
-                    f"软超时截断 {s_to * 100:.0f}%",
-                    f"{sid} 有 {s_to * 100:.1f}% 请求超过 timeout_ms={to_ms:.0f}ms 触发截断。",
-                    f"放宽 `timeout_ms` 至 {next_to:.0f}ms 或扩容该阶段算力。",
-                    [_qf(f"放宽 timeout→{next_to:.0f}ms", "node", {"timeout_ms": next_to}, node_id=sid, highlight_field="timeout_ms")],
+                    f"Soft Timeout {s_to * 100:.0f}%",
+                    f"{s_to * 100:.1f}% of requests on {sid} exceeded timeout_ms={to_ms:.0f}ms.",
+                    f"Relax `timeout_ms` to {next_to:.0f} ms or scale out this stage.",
+                    [_qf(f"Relax timeout→{next_to:.0f}ms", "node", {"timeout_ms": next_to}, node_id=sid, highlight_field="timeout_ms")],
                 ),
             )
 

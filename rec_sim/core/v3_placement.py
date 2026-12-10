@@ -387,8 +387,8 @@ def audit_4d_resources_v3(
                 "deficit": fleet_gpu_deficit,
                 "extra_gpu_nodes_needed": extra_gpu_nodes,
                 "message": (
-                    f"GPU 缺 {fleet_gpu_deficit} 张 (需求 {total_gpus} > 现有 {provisioned_gpus} 张)，"
-                    f"至少需增配 +{extra_gpu_nodes} 台 GPU Node。"
+                    f"GPU deficit of {fleet_gpu_deficit} (need {total_gpus} > {provisioned_gpus} provisioned); "
+                    f"add at least +{extra_gpu_nodes} GPU Node(s)."
                 ),
             }
         )
@@ -548,7 +548,7 @@ def audit_4d_resources_v3(
                             "node_id": inst_id,
                             "component_id": inst_id,
                             "deficit": slice_gpus,
-                            "message": f"{inst_id} 需要 {slice_gpus} 张 {req_gt}，但机群中没有该型号 GPU 节点。",
+                            "message": f"{inst_id} requires {slice_gpus}x {req_gt}, but no {req_gt} nodes exist in the fleet.",
                         }
                     )
                     alerts.append(
@@ -987,7 +987,7 @@ def audit_4d_resources_v3(
                     "node_id": nid,
                     "component_id": culprit,
                     "deficit_gb": deficit_gb,
-                    "message": f"{nid} 缺 {deficit_gb:.0f} GB Host DRAM ({mand_dram:.0f}/{dram_cap:.0f} GB)，驻留组件: {nd['instances']}。",
+                    "message": f"{nid} short by {deficit_gb:.0f} GB Host DRAM ({mand_dram:.0f}/{dram_cap:.0f} GB); colocated: {nd['instances']}.",
                 }
             )
             alerts.append(
@@ -1011,7 +1011,7 @@ def audit_4d_resources_v3(
                     "node_id": nid,
                     "component_id": culprit,
                     "deficit": g_def,
-                    "message": f"{nid} GPU 槽位超配 {g_def} 张 ({nd['gpus_used']}/{nd['gpus_cap']} GPUs)。",
+                    "message": f"{nid} GPU slots oversubscribed by {g_def} ({nd['gpus_used']}/{nd['gpus_cap']} GPUs).",
                 }
             )
             alerts.append(
@@ -1058,7 +1058,7 @@ def audit_4d_resources_v3(
                     "node_id": nid,
                     "component_id": culprit,
                     "deficit_cores": c_def,
-                    "message": f"{nid} 缺 {c_def} 核 CPU ({nd['cpu_used']}/{nd['cpu_cap']} cores)。",
+                    "message": f"{nid} short by {c_def} CPU cores ({nd['cpu_used']}/{nd['cpu_cap']} cores).",
                 }
             )
             alerts.append(
@@ -1131,7 +1131,7 @@ def audit_4d_resources_v3(
                     "node_id": nid,
                     "component_id": culprit,
                     "deficit_gb": deficit_gb,
-                    "message": f"{nid} 缺 {deficit_gb:.0f} GB RAM ({mand_dram:.0f}/{dram_cap:.0f} GB)。",
+                    "message": f"{nid} short by {deficit_gb:.0f} GB RAM ({mand_dram:.0f}/{dram_cap:.0f} GB).",
                 }
             )
             alerts.append(
@@ -1152,7 +1152,7 @@ def audit_4d_resources_v3(
                     "node_id": nid,
                     "component_id": nd["instances"][0] if nd["instances"] else "control_plane",
                     "deficit_cores": c_def,
-                    "message": f"{nid} 缺 {c_def} 核 CPU ({nd['cpu_used']}/{nd['cpu_cap']} cores)。",
+                    "message": f"{nid} short by {c_def} CPU cores ({nd['cpu_used']}/{nd['cpu_cap']} cores).",
                 }
             )
             alerts.append(

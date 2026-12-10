@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -7,6 +7,7 @@ import {
   MiniMap,
   ReactFlow,
   applyNodeChanges,
+  useReactFlow,
   type Connection,
   type Edge,
   type NodeChange,
@@ -30,6 +31,7 @@ interface BlueprintCanvasProps {
   dagValidation: DAGValidationInfo | null;
   telemetry: Record<string, NodeTelemetryItem> | null;
   selectedNodeId: string;
+  fitViewKey?: string;
   onSelectNode: (id: string) => void;
   onMoveNodes: (updater: (prev: DAGNodeConfig[]) => DAGNodeConfig[]) => void;
   onConnectEdge: (source: string, target: string) => void;
@@ -45,6 +47,19 @@ const nodeTypes: NodeTypes = {
   blueprintNode: BlueprintNode,
 };
 
+const FIT_VIEW_OPTIONS = { padding: 0.14 } as const;
+
+const CanvasAutoFit: React.FC<{ fitViewKey?: string }> = ({ fitViewKey }) => {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => {
+      void fitView({ padding: 0.14, duration: 180 });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [fitViewKey, fitView]);
+  return null;
+};
+
 export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
   blueprint,
   dagNodes,
@@ -52,6 +67,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
   dagValidation,
   telemetry,
   selectedNodeId,
+  fitViewKey,
   onSelectNode,
   onMoveNodes,
   onConnectEdge,
@@ -90,7 +106,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         subtitle = `${mName} · ${kvPol} · ${eeLabel}`;
         badge = `${reps} GPU`;
       } else if (n.kind === 'feed_cache') {
-        title = n.label || 'Feed Candidate Cache';
+        title = n.label || 'Materialized Feed Cache';
         subtitle = `Warm ${(blueprint.warm_cache_fraction * 100).toFixed(0)}% · ${blueprint.feed_cache_ram_gb}G RAM`;
         badge = `${blueprint.feed_cache_ram_gb}G`;
       } else if (n.kind === 'gr_onerec') {
@@ -111,7 +127,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         const r = Number(p.replica_groups ?? (n.id === 'ann_search' ? annR : 2));
         const c = Number(p.cpu_cores_per_shard ?? blueprint.ann_v2.cpu_cores_per_shard);
         const cat = Number(p.catalog_million ?? blueprint.ann_v2.catalog_million);
-        title = n.label || 'ANN / FAISS-IVF';
+        title = n.label || 'Vector Index (FAISS-IVF)';
         subtitle = `S=${s} Shards × R=${r} · ${cat}M vecs`;
         badge = `${s * r * c}c`;
       } else if (n.kind === 'dlrm_ranker') {
@@ -123,7 +139,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         const hhr = Number(p.hbm_cache_hit_rate ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.hbm_cache_hit_rate ?? 0 : 0));
         const iArch = String(p.interaction_arch ?? (n.id === 'dlrm_ranker' ? blueprint.dlrm_v2.interaction_arch ?? 'dot' : 'dot'));
         const archTag = iArch === 'dot' ? '' : ` · ${iArch === 'dcn_v2' ? 'DCNv2' : iArch === 'din_attention' ? 'DIN' : 'Wukong'}`;
-        title = n.label || 'DLRM Ranker Pool';
+        title = n.label || 'Sparse Table Ranker (DLRM)';
         subtitle = `R=${r}×S=${s} · ${emb}G ${pl}${pl !== 'gpu_hbm' && hc > 0 ? `+${hc}G@${Math.round(hhr * 100)}%` : ''}${archTag}`;
         badge = `${r * s} GPU`;
       } else if (n.kind === 'feature_store') {
@@ -131,7 +147,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         const ram = Number(p.ram_gb ?? blueprint.feature_store.ram_gb);
         const bpi = Number(p.bytes_per_item ?? blueprint.feature_store.bytes_per_item);
         const kc = Number(p.k_candidates ?? blueprint.feature_store.k_candidates);
-        title = n.label || 'Feature Store';
+        title = n.label || 'Feature Store (KV Lookup)';
         subtitle = `K=${kc} · ${bpi}B/item`;
         badge = `${c}c · ${ram}G`;
       } else if (n.kind === 'coarse_ranker') {
@@ -251,7 +267,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         },
         labelStyle: {
           fill: active ? '#1D4ED8' : muted ? '#94A3B8' : '#334155',
-          fontSize: 10,
+          fontSize: 12,
           fontFamily: 'JetBrains Mono',
           fontWeight: 500,
         },
@@ -331,7 +347,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
     >
       {/* Top-Left Legend + Interactive Edge Controls */}
       <div className="absolute top-2.5 left-2.5 z-10 flex flex-wrap items-center gap-2">
-        <div className="flex flex-wrap items-center gap-3 px-2.5 py-1 rounded-md bg-white border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] text-[10px] font-mono text-[#475569]">
+        <div className="flex flex-wrap items-center gap-3 px-2.5 py-1 rounded-md bg-white border border-[#E2E6EC] shadow-[0_1px_2px_rgba(15,23,42,0.04)] text-[12px] font-mono text-[#475569]">
           <span className="flex items-center gap-1.5">
             <span className="w-3.5 h-[1.5px] bg-[#334155] inline-block" /> LC DAG
           </span>
@@ -356,7 +372,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
               onDeleteEdge(selectedEdgeId);
               setSelectedEdgeId(null);
             }}
-            className="flex items-center gap-1 px-2 py-1 rounded-md bg-[#FEF2F2] border border-[#FECACA] text-[10px] font-medium text-[#B91C1C] hover:bg-[#FEE2E2]"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-[#FEF2F2] border border-[#FECACA] text-[12px] font-medium text-[#B91C1C] hover:bg-[#FEE2E2]"
           >
             <Trash2 className="w-3 h-3" />
             Delete Selected Edge
@@ -366,7 +382,7 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
 
       {/* Live DAG Validation Error/Warning Pill */}
       {dagValidation && (!dagValidation.valid || dagValidation.warnings.length > 0) && (
-        <div className="absolute top-2.5 right-2.5 z-10 max-w-sm px-2.5 py-1.5 rounded-md border text-[11px] bg-[#FEF2F2] border-[#FECACA] text-[#991B1B] shadow-sm">
+        <div className="absolute top-2.5 right-2.5 z-10 max-w-sm px-2.5 py-1.5 rounded-md border text-[13px] bg-[#FEF2F2] border-[#FECACA] text-[#991B1B] shadow-sm">
           {!dagValidation.valid ? (
             <div>
               <b>Invalid DAG:</b> {dagValidation.errors[0]}
@@ -399,13 +415,14 @@ export const BlueprintCanvas: React.FC<BlueprintCanvasProps> = ({
         onEdgeClick={(_, edge) => setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id))}
         onPaneClick={() => setSelectedEdgeId(null)}
         fitView
-        fitViewOptions={{ padding: 0.14 }}
+        fitViewOptions={FIT_VIEW_OPTIONS}
         proOptions={{ hideAttribution: true }}
-        minZoom={0.4}
+        minZoom={0.35}
         maxZoom={1.5}
       >
+        <CanvasAutoFit fitViewKey={fitViewKey} />
         <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#D8DDE6" />
-        <Controls showInteractive={false} />
+        <Controls showInteractive={false} fitViewOptions={FIT_VIEW_OPTIONS} />
         <MiniMap
           nodeColor={(n) => {
             const st = (n.data as BlueprintFlowNode['data'])?.telemetry?.status;

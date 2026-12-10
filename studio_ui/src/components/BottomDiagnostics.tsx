@@ -159,7 +159,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           backgroundColor: '#FFFFFF',
           borderColor: '#E2E6EC',
           borderWidth: 1,
-          textStyle: { color: '#111827', fontSize: 11, fontFamily: 'JetBrains Mono' },
+          textStyle: { color: '#111827', fontSize: 13, fontFamily: 'JetBrains Mono' },
           formatter: (params: Array<{ seriesName: string; value: number; color: string }>) => {
             const rows = params
               .filter((p) => p.value > 0.01)
@@ -176,7 +176,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           top: 0,
           left: 0,
           right: 0,
-          textStyle: { color: '#475569', fontSize: 10 },
+          textStyle: { color: '#475569', fontSize: 12 },
           itemWidth: 10,
           itemHeight: 8,
           itemGap: 9,
@@ -187,15 +187,15 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           type: 'value',
           name: 'ms',
           nameGap: 8,
-          nameTextStyle: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
-          axisLabel: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono', margin: 6 },
+          nameTextStyle: { color: '#64748B', fontSize: 12, fontFamily: 'JetBrains Mono' },
+          axisLabel: { color: '#64748B', fontSize: 12, fontFamily: 'JetBrains Mono', margin: 6 },
           axisLine: { lineStyle: { color: '#E2E8F0' } },
           splitLine: { lineStyle: { color: '#E2E8F0', type: 'dashed' } },
         },
         yAxis: {
           type: 'category',
           data: categories,
-          axisLabel: { color: '#111827', fontSize: 11, fontWeight: 500, margin: 8 },
+          axisLabel: { color: '#111827', fontSize: 13, fontWeight: 500, margin: 8 },
           axisLine: { lineStyle: { color: '#CBD5E1' } },
           axisTick: { show: false },
         },
@@ -243,7 +243,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         yAxis: capacityProbe.sla_target_ms,
         name: 'SLA',
         lineStyle: { color: '#B91C1C', type: 'dashed', width: 1.5 },
-        label: { position: 'insideEndTop', formatter: `SLA ${capacityProbe.sla_target_ms.toFixed(0)}ms`, color: '#B91C1C', fontSize: 10, fontFamily: 'JetBrains Mono' },
+        label: { position: 'insideEndTop', formatter: `SLA ${capacityProbe.sla_target_ms.toFixed(0)}ms`, color: '#B91C1C', fontSize: 12, fontFamily: 'JetBrains Mono' },
       },
     ];
     if (capacityProbe.max_sustainable_qps > 0) {
@@ -251,7 +251,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         xAxis: capacityProbe.max_sustainable_qps,
         name: 'Max QPS',
         lineStyle: { color: '#15803D', type: 'dashed', width: 1.5 },
-        label: { position: 'insideEndTop', formatter: `Max ${capacityProbe.max_sustainable_qps.toFixed(1)} QPS`, color: '#15803D', fontSize: 10, fontFamily: 'JetBrains Mono' },
+        label: { position: 'insideEndTop', formatter: `Max ${capacityProbe.max_sustainable_qps.toFixed(1)} QPS`, color: '#15803D', fontSize: 12, fontFamily: 'JetBrains Mono' },
       });
     }
 
@@ -260,7 +260,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         xAxis: ev.qps,
         name: ev.kind,
         lineStyle: { color: '#B45309', type: 'dotted', width: 1.2 },
-        label: { position: i % 2 === 0 ? 'insideStartTop' : 'insideStartBottom', formatter: `${ev.label} @${ev.qps.toFixed(0)}`, color: '#B45309', fontSize: 9, fontFamily: 'JetBrains Mono' },
+        label: { position: i % 2 === 0 ? 'insideStartTop' : 'insideStartBottom', formatter: `${ev.label} @${ev.qps.toFixed(0)}`, color: '#B45309', fontSize: 11, fontFamily: 'JetBrains Mono' },
       });
     });
 
@@ -272,12 +272,12 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           backgroundColor: '#FFFFFF',
           borderColor: '#E2E6EC',
           borderWidth: 1,
-          textStyle: { color: '#111827', fontSize: 11, fontFamily: 'JetBrains Mono' },
+          textStyle: { color: '#111827', fontSize: 13, fontFamily: 'JetBrains Mono' },
         },
         legend: {
           top: 0,
           right: 0,
-          textStyle: { color: '#475569', fontSize: 10 },
+          textStyle: { color: '#475569', fontSize: 12 },
           itemWidth: 12,
           itemHeight: 8,
         },
@@ -287,8 +287,8 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           name: 'Offered QPS',
           nameLocation: 'middle',
           nameGap: 18,
-          nameTextStyle: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
-          axisLabel: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
+          nameTextStyle: { color: '#64748B', fontSize: 12, fontFamily: 'JetBrains Mono' },
+          axisLabel: { color: '#64748B', fontSize: 12, fontFamily: 'JetBrains Mono' },
           splitLine: { lineStyle: { color: '#E2E8F0', type: 'dashed' } },
         },
         yAxis: [
@@ -296,16 +296,16 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
             type: 'value',
             name: 'p99 (ms)',
             nameGap: 12,
-            nameTextStyle: { color: '#1D4ED8', fontSize: 10, fontFamily: 'JetBrains Mono' },
-            axisLabel: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
+            nameTextStyle: { color: '#1D4ED8', fontSize: 12, fontFamily: 'JetBrains Mono' },
+            axisLabel: { color: '#64748B', fontSize: 12, fontFamily: 'JetBrains Mono' },
             splitLine: { lineStyle: { color: '#E2E8F0', type: 'dashed' } },
           },
           {
             type: 'value',
             name: 'Goodput',
             nameGap: 12,
-            nameTextStyle: { color: '#059669', fontSize: 10, fontFamily: 'JetBrains Mono' },
-            axisLabel: { color: '#64748B', fontSize: 10, fontFamily: 'JetBrains Mono' },
+            nameTextStyle: { color: '#059669', fontSize: 12, fontFamily: 'JetBrains Mono' },
+            axisLabel: { color: '#64748B', fontSize: 12, fontFamily: 'JetBrains Mono' },
             splitLine: { show: false },
           },
         ],
@@ -439,12 +439,12 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
       </div>
 
       {/* Row 2: Tab Strip + Compact 4D Watermarks */}
-      <div className="px-3 py-1 border-b border-[#E2E6EC] bg-[#F7F8FA] flex items-center justify-between gap-3 text-[11px]">
+      <div className="px-3 py-1 border-b border-[#E2E6EC] bg-[#F7F8FA] flex items-center justify-between gap-3 text-[13px]">
         <div className="flex items-center gap-1 bg-white border border-[#E2E6EC] rounded p-0.5 shrink-0">
           <button
             type="button"
             onClick={() => setPanelTab('diagnostics')}
-            className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+            className={`px-2 py-0.5 rounded text-[13px] font-medium ${
               panelTab === 'diagnostics' ? 'bg-[#18181B] text-white' : 'text-[#475569] hover:text-[#111827]'
             }`}
           >
@@ -453,13 +453,13 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           <button
             type="button"
             onClick={() => setPanelTab('capacity')}
-            className={`px-2 py-0.5 rounded text-[11px] font-medium flex items-center gap-1.5 ${
+            className={`px-2 py-0.5 rounded text-[13px] font-medium flex items-center gap-1.5 ${
               panelTab === 'capacity' ? 'bg-[#1D4ED8] text-white' : 'text-[#475569] hover:text-[#111827]'
             }`}
           >
             <span>Capacity & Bottlenecks</span>
             {capacityProbe && (
-              <span className={`text-[9px] font-mono px-1 rounded ${panelTab === 'capacity' ? 'bg-white/20 text-white' : 'bg-[#EFF6FF] text-[#1D4ED8]'}`}>
+              <span className={`text-[11px] font-mono px-1 rounded ${panelTab === 'capacity' ? 'bg-white/20 text-white' : 'bg-[#EFF6FF] text-[#1D4ED8]'}`}>
                 {capacityProbe.max_sustainable_qps.toFixed(0)} QPS
               </span>
             )}
@@ -467,7 +467,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
         </div>
 
         {r4 && k && (
-          <div className="hidden md:grid flex-1 grid-cols-5 gap-3 text-[10px] font-mono tabular-nums">
+          <div className="hidden md:grid flex-1 grid-cols-5 gap-3 text-[12px] font-mono tabular-nums">
             <ResourceGauge
               label="GPU"
               pct={k.llm_gpu_utilization * 100}
@@ -506,12 +506,12 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
       {panelTab === 'diagnostics' ? (
         <div className="flex-1 grid grid-cols-12 min-h-0">
           <div className="col-span-12 lg:col-span-7 border-r border-[#E2E6EC] px-3 py-1.5 flex flex-col min-h-0 overflow-hidden">
-            <div className="flex items-center justify-between text-[11px] mb-1 shrink-0 gap-2">
+            <div className="flex items-center justify-between text-[13px] mb-1 shrink-0 gap-2">
               <div className="flex items-center gap-2">
                 <span className="font-semibold text-[#111827]">
                   {isPureRecSys ? 'Mean RecSys Latency Breakdown' : 'Mean LC Latency Breakdown'}
                 </span>
-                <div className="flex items-center bg-[#F7F8FA] border border-[#E2E6EC] rounded p-0.5 text-[10px] font-mono">
+                <div className="flex items-center bg-[#F7F8FA] border border-[#E2E6EC] rounded p-0.5 text-[12px] font-mono">
                   <button
                     type="button"
                     onClick={() => setChartMode('stages')}
@@ -533,7 +533,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
                 </div>
               </div>
               {simResult && (
-                <span className="font-mono tabular-nums text-[10px] text-[#64748B]">
+                <span className="font-mono tabular-nums text-[12px] text-[#64748B]">
                   {isPureRecSys
                     ? `All2All: ${simResult.breakdown_ms.alltoall_comm.toFixed(1)}ms · NIC: ${simResult.breakdown_ms.inter_node_nic.toFixed(1)}ms`
                     : `Fallback: ${simResult.breakdown_ms.feed_fallback_mean.toFixed(1)} ms`}
@@ -545,10 +545,10 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
 
           <div className="col-span-12 lg:col-span-5 px-3 py-1.5 flex flex-col min-h-0 overflow-y-auto bg-[#F7F8FA]/60">
             <div className="flex items-center justify-between mb-1">
-              <span className="text-[11px] font-semibold text-[#111827]">
+              <span className="text-[13px] font-semibold text-[#111827]">
                 4D Resource & Per-Node Diagnostics
               </span>
-              <span className="text-[10px] font-mono text-[#94A3B8]">Click to focus</span>
+              <span className="text-[12px] font-mono text-[#94A3B8]">Click to focus</span>
             </div>
             <div className="space-y-1.5">
               {(simResult?.diagnostics ?? []).map((d, idx) => (
@@ -563,9 +563,9 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           {/* Left: Load vs p99 & Goodput Inflection Curve */}
           <div className="col-span-12 lg:col-span-6 border-r border-[#E2E6EC] px-3 py-1.5 flex flex-col min-h-0 overflow-hidden">
             {isProbingCapacity ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-xs text-[#64748B] px-4">
+              <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-[13px] text-[#64748B] px-4">
                 <div className="w-full max-w-sm space-y-1.5 text-left p-2.5 rounded-md bg-[#EFF6FF] border border-[#BFDBFE]">
-                  <div className="flex justify-between text-[11px] font-mono text-[#1E3A8A]">
+                  <div className="flex justify-between text-[13px] font-mono text-[#1E3A8A]">
                     <span className="font-semibold">
                       {activeJobProgress
                         ? `Probing ${activeJobProgress.completed_steps}/${activeJobProgress.total_steps} (${activeJobProgress.remaining_steps} left)`
@@ -585,42 +585,42 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
                       }}
                     />
                   </div>
-                  <div className="text-[10px] font-mono text-[#1D4ED8] truncate">
+                  <div className="text-[12px] font-mono text-[#1D4ED8] truncate">
                     {activeJobProgress?.phase ?? 'Evaluating load ladder...'}
                   </div>
                 </div>
               </div>
             ) : capacityProbe ? (
               <>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] mb-1 shrink-0">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[13px] mb-1 shrink-0">
                   <div className="flex items-center gap-2 font-mono tabular-nums">
                     <span className="font-sans font-semibold text-[#111827]">Max Capacity:</span>
                     <span className={`px-1.5 py-0.5 rounded font-semibold ${capacityProbe.max_sustainable_qps > 0 ? 'bg-[#DCFCE7] text-[#166534]' : 'bg-[#FEE2E2] text-[#991B1B]'}`}>
                       {capacityProbe.max_sustainable_qps.toFixed(1)} QPS
                     </span>
-                    <span className="text-[10px] text-[#64748B]">
+                    <span className="text-[12px] text-[#64748B]">
                       ${capacityProbe.hourly_cost_usd.toFixed(2)}/hr · ${capacityProbe.cost_per_1k_at_max_usd.toFixed(3)}/1k
                     </span>
                   </div>
-                  <span className="text-[10px] font-mono text-[#64748B]">
+                  <span className="text-[12px] font-mono text-[#64748B]">
                     {capacityProbe.load_curve.length} pts · {(capacityProbe.elapsed_ms / 1000).toFixed(1)}s
                   </span>
                 </div>
                 {capacityProbe.saturation_diagnosis && (
-                  <div className="mb-1 px-2 py-1 rounded bg-[#FFFBEB] border border-[#FDE68A] text-[10px] text-[#92400E] leading-snug shrink-0">
+                  <div className="mb-1 px-2 py-1 rounded bg-[#FFFBEB] border border-[#FDE68A] text-[12px] text-[#92400E] leading-snug shrink-0">
                     {capacityProbe.saturation_diagnosis}
                   </div>
                 )}
                 <div ref={capChartRef} className="flex-1 w-full min-h-[110px]" />
               </>
             ) : (
-              <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-xs text-[#64748B] px-4">
+              <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-[13px] text-[#64748B] px-4">
                 <div>Run a multi-point capacity probe to map the Load vs. p99 inflection curve &amp; Max Sustainable QPS.</div>
                 <button
                   type="button"
                   disabled={isProbingCapacity}
                   onClick={onRunCapacityProbe}
-                  className="px-3 py-1.5 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-medium text-xs"
+                  className="px-3 py-1.5 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-medium text-[13px]"
                 >
                   Find Max Capacity Now
                 </button>
@@ -632,11 +632,11 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
           <div className="col-span-12 lg:col-span-6 px-3 py-1.5 grid grid-cols-1 md:grid-cols-2 gap-2.5 min-h-0 overflow-y-auto bg-[#F7F8FA]/60">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#111827]">Top-3 Bottlenecks</span>
-                <span className="text-[10px] font-mono text-[#94A3B8]">Click to focus</span>
+                <span className="text-[13px] font-semibold text-[#111827]">Top-3 Bottlenecks</span>
+                <span className="text-[12px] font-mono text-[#94A3B8]">Click to focus</span>
               </div>
               {topBottlenecks.length === 0 ? (
-                <div className="text-[11px] text-[#64748B]">Run simulation or capacity probe to rank bottlenecks.</div>
+                <div className="text-[13px] text-[#64748B]">Run simulation or capacity probe to rank bottlenecks.</div>
               ) : (
                 topBottlenecks.map((bn) => (
                   <button
@@ -648,17 +648,17 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1">
-                      <span className="text-[11px] font-semibold text-[#111827] truncate">
+                      <span className="text-[13px] font-semibold text-[#111827] truncate">
                         #{bn.rank} {bn.component_label}
                       </span>
-                      <span className="text-[10px] font-mono tabular-nums font-semibold text-[#B91C1C] shrink-0">
+                      <span className="text-[12px] font-mono tabular-nums font-semibold text-[#B91C1C] shrink-0">
                         {bn.utilization_pct.toFixed(0)}%
                       </span>
                     </div>
-                    <div className="text-[10px] font-mono text-[#475569] mt-0.5">
+                    <div className="text-[12px] font-mono text-[#475569] mt-0.5">
                       {bn.dimension} · @{bn.physical_node_id} · Lat {bn.latency_share_pct.toFixed(0)}%
                     </div>
-                    <div className="text-[10px] text-[#1D4ED8] truncate mt-0.5">→ {bn.recommendation}</div>
+                    <div className="text-[12px] text-[#1D4ED8] truncate mt-0.5">→ {bn.recommendation}</div>
                   </button>
                 ))
               )}
@@ -666,8 +666,8 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[#111827]">Per-Node 4D Watermarks</span>
-                <span className="text-[10px] font-mono text-[#94A3B8]">{hostList.length} hosts</span>
+                <span className="text-[13px] font-semibold text-[#111827]">Per-Node 4D Watermarks</span>
+                <span className="text-[12px] font-mono text-[#94A3B8]">{hostList.length} hosts</span>
               </div>
               <div className="space-y-1">
                 {hostList.map((pn) => {
@@ -678,7 +678,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
                   return (
                     <div
                       key={pn.node_id}
-                      className={`p-1.5 rounded border text-[10px] font-mono tabular-nums ${
+                      className={`p-1.5 rounded border text-[12px] font-mono tabular-nums ${
                         pn.dram_oom || pn.gpus_used > pn.gpus_capacity
                           ? 'bg-[#FEF2F2] border-[#FECACA]'
                           : 'bg-white border-[#E2E6EC]'
@@ -686,7 +686,7 @@ export const BottomDiagnostics: React.FC<BottomDiagnosticsProps> = ({
                     >
                       <div className="flex items-center justify-between mb-1">
                         <span className="font-semibold text-[#111827]">{pn.node_id}</span>
-                        <span className="text-[9px] font-sans text-[#64748B] truncate max-w-[140px]">
+                        <span className="text-[11px] font-sans text-[#64748B] truncate max-w-[140px]">
                           {pn.assigned_instances.join(', ') || 'idle'}
                         </span>
                       </div>
@@ -713,7 +713,7 @@ const HostMicroBar: React.FC<{ k: string; v: string; pct: number; alert?: boolea
   const color = alert || pct > 100 ? 'bg-[#B91C1C]' : pct >= 80 ? 'bg-[#B45309]' : 'bg-[#334155]';
   return (
     <div>
-      <div className="flex justify-between text-[9px]">
+      <div className="flex justify-between text-[11px]">
         <span className="text-[#64748B]">{k}</span>
         <span className={alert ? 'text-[#B91C1C] font-semibold' : 'text-[#111827]'}>{v}</span>
       </div>
@@ -768,10 +768,10 @@ const KpiCell: React.FC<{
 }> = ({ label, value, sub, delta, ok }) => (
   <div className="px-2.5 py-1.5 min-w-0 bg-white">
     <div className="flex items-center justify-between gap-1">
-      <span className="text-[10px] font-medium text-[#64748B] truncate">{label}</span>
+      <span className="text-[12px] font-medium text-[#64748B] truncate">{label}</span>
       {delta && (
         <span
-          className={`text-[10px] font-mono tabular-nums font-semibold ${
+          className={`text-[12px] font-mono tabular-nums font-semibold ${
             delta.positiveGood ? 'text-[#15803D]' : 'text-[#B91C1C]'
           }`}
         >
@@ -780,13 +780,13 @@ const KpiCell: React.FC<{
       )}
     </div>
     <div
-      className={`text-[13px] font-mono tabular-nums font-semibold mt-0.5 truncate ${
+      className={`text-[15px] font-mono tabular-nums font-semibold mt-0.5 truncate ${
         ok === false ? 'text-[#B91C1C]' : ok === true ? 'text-[#15803D]' : 'text-[#111827]'
       }`}
     >
       {value}
     </div>
-    <div className="text-[10px] font-mono tabular-nums text-[#64748B] truncate">{sub}</div>
+    <div className="text-[12px] font-mono tabular-nums text-[#64748B] truncate">{sub}</div>
   </div>
 );
 
@@ -809,10 +809,10 @@ const DiagnosticRow: React.FC<{ alert: DiagnosticAlert; onClick: () => void }> =
     >
       <div className="flex items-center gap-1.5">
         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${styles.dot}`} />
-        <span className={`text-[11px] font-semibold leading-snug ${styles.title}`}>{alert.title}</span>
+        <span className={`text-[13px] font-semibold leading-snug ${styles.title}`}>{alert.title}</span>
       </div>
-      <div className="text-[10px] text-[#475569] leading-snug mt-0.5">{alert.detail}</div>
-      <div className="text-[10px] text-[#1D4ED8] font-medium mt-0.5">→ {alert.action}</div>
+      <div className="text-[12px] text-[#475569] leading-snug mt-0.5">{alert.detail}</div>
+      <div className="text-[12px] text-[#1D4ED8] font-medium mt-0.5">→ {alert.action}</div>
     </button>
   );
 };

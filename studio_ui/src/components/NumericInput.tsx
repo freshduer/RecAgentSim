@@ -113,10 +113,10 @@ export const NumericBox: React.FC<NumericBoxProps> = ({
           }
         }}
         onWheel={(e) => e.currentTarget.blur()}
-        className={`w-full min-w-0 h-full bg-transparent px-1.5 font-mono tabular-nums text-[11px] font-medium text-[#111827] focus:outline-none ${inputClassName}`}
+        className={`w-full min-w-0 h-full bg-transparent px-1.5 font-mono tabular-nums text-[13px] font-medium text-[#111827] focus:outline-none ${inputClassName}`}
       />
       {unit && (
-        <span className="pr-1.5 pl-0.5 text-[10px] font-mono text-[#64748B] select-none shrink-0">
+        <span className="pr-1.5 pl-0.5 text-[12px] font-mono text-[#64748B] select-none shrink-0">
           {unit}
         </span>
       )}
@@ -202,10 +202,10 @@ export const OptionalNumericBox: React.FC<OptionalNumericBoxProps> = ({
           }
         }}
         onWheel={(e) => e.currentTarget.blur()}
-        className="w-full min-w-0 h-full bg-transparent px-1.5 font-mono tabular-nums text-[11px] font-medium text-[#111827] placeholder:text-[#94A3B8] focus:outline-none"
+        className="w-full min-w-0 h-full bg-transparent px-1.5 font-mono tabular-nums text-[13px] font-medium text-[#111827] placeholder:text-[#94A3B8] focus:outline-none"
       />
       {unit && (
-        <span className="pr-1.5 pl-0.5 text-[10px] font-mono text-[#64748B] select-none shrink-0">
+        <span className="pr-1.5 pl-0.5 text-[12px] font-mono text-[#64748B] select-none shrink-0">
           {unit}
         </span>
       )}
@@ -240,13 +240,13 @@ export const NumericStepper: React.FC<NumericStepperProps> = ({
   onChange,
 }) => (
   <div className="flex items-center justify-between gap-2">
-    <span className="text-[11px] text-[#334155] leading-tight">{label}</span>
+    <span className="text-[13px] text-[#334155] leading-tight">{label}</span>
     <div className="flex items-center gap-1 shrink-0">
       <button
         type="button"
         disabled={disabled || value <= min}
         onClick={() => onChange(Math.max(min, integer ? Math.round(value - step) : Number((value - step).toFixed(3))))}
-        className="w-6 h-7 rounded border border-[#CBD5E1] bg-white hover:bg-[#F7F8FA] disabled:opacity-45 text-[#111827] font-mono text-xs flex items-center justify-center"
+        className="w-6 h-7 rounded border border-[#CBD5E1] bg-white hover:bg-[#F7F8FA] disabled:opacity-45 text-[#111827] font-mono text-[13px] flex items-center justify-center"
         aria-label={`Decrease ${label}`}
       >
         -
@@ -268,7 +268,7 @@ export const NumericStepper: React.FC<NumericStepperProps> = ({
         type="button"
         disabled={disabled || value >= max}
         onClick={() => onChange(Math.min(max, integer ? Math.round(value + step) : Number((value + step).toFixed(3))))}
-        className="w-6 h-7 rounded border border-[#CBD5E1] bg-white hover:bg-[#F7F8FA] disabled:opacity-45 text-[#111827] font-mono text-xs flex items-center justify-center"
+        className="w-6 h-7 rounded border border-[#CBD5E1] bg-white hover:bg-[#F7F8FA] disabled:opacity-45 text-[#111827] font-mono text-[13px] flex items-center justify-center"
         aria-label={`Increase ${label}`}
       >
         +
@@ -311,7 +311,7 @@ export const NumericSlider: React.FC<NumericSliderProps> = ({
 
   return (
     <div>
-      <div className="flex items-center justify-between gap-2 text-[11px] mb-1">
+      <div className="flex items-center justify-between gap-2 text-[13px] mb-1">
         <span className="text-[#334155] truncate">{label}</span>
         <NumericBox
           value={value}

@@ -149,17 +149,17 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
         <div className="px-4 py-3 border-b border-[#E2E6EC] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3">
             <div>
-              <h2 className="text-sm font-semibold text-[#111827]">
+              <h2 className="text-[15px] font-semibold text-[#111827]">
                 Capacity &amp; Resource Sizing Workbench
               </h2>
-              <p className="text-[11px] text-[#64748B]">
+              <p className="text-[13px] text-[#64748B]">
                 Bottleneck-driven Resource BOM for your current custom DAG, or template-based 4D Grid Auto-Planner.
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="flex items-center bg-[#F7F8FA] border border-[#E2E6EC] rounded-md p-0.5 text-xs">
+            <div className="flex items-center bg-[#F7F8FA] border border-[#E2E6EC] rounded-md p-0.5 text-[13px]">
               <button
                 type="button"
                 onClick={() => setTab('right_size')}
@@ -192,9 +192,9 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
         {/* TAB 1: Bottleneck-Driven Right-Size for Current Custom DAG */}
         {tab === 'right_size' && (
           <>
-            <div className="p-4 border-b border-[#E2E6EC] bg-[#F7F8FA] grid grid-cols-2 md:grid-cols-7 gap-2.5 text-xs">
+            <div className="p-4 border-b border-[#E2E6EC] bg-[#F7F8FA] grid grid-cols-2 md:grid-cols-7 gap-2.5 text-[13px]">
               <div>
-                <label className="block text-[10px] font-medium text-[#64748B] mb-1">
+                <label className="block text-[12px] font-medium text-[#64748B] mb-1">
                   {isPureRecSys ? 'Target RecSys QPS' : 'Target LC QPS'}
                 </label>
                 <NumericBox
@@ -209,7 +209,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
               </div>
               {!isPureRecSys && (
                 <div>
-                  <label className="block text-[10px] font-medium text-[#64748B] mb-1">Target Feed QPS</label>
+                  <label className="block text-[12px] font-medium text-[#64748B] mb-1">Target Feed QPS</label>
                   <NumericBox
                     value={rsTargetFeed}
                     min={0}
@@ -223,7 +223,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                 </div>
               )}
               <div>
-                <label className="block text-[10px] font-medium text-[#64748B] mb-1">p99 SLA Redline</label>
+                <label className="block text-[12px] font-medium text-[#64748B] mb-1">p99 SLA Redline</label>
                 <NumericBox
                   value={rsSlaMs}
                   min={10}
@@ -236,7 +236,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-medium text-[#64748B] mb-1">Max GPU Nodes</label>
+                <label className="block text-[12px] font-medium text-[#64748B] mb-1">Max GPU Nodes</label>
                 <NumericBox
                   value={rsMaxGpuNodes}
                   min={1}
@@ -247,7 +247,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-medium text-[#64748B] mb-1">Max CPU Nodes</label>
+                <label className="block text-[12px] font-medium text-[#64748B] mb-1">Max CPU Nodes</label>
                 <NumericBox
                   value={rsMaxCpuNodes}
                   min={0}
@@ -258,7 +258,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-medium text-[#64748B] mb-1">Budget Cap</label>
+                <label className="block text-[12px] font-medium text-[#64748B] mb-1">Budget Cap</label>
                 <OptionalNumericBox
                   value={rsMaxHourly}
                   min={1}
@@ -284,18 +284,18 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
 
             <div className="p-4 overflow-y-auto flex-1 bg-white space-y-3">
               {rsError && (
-                <div className="p-3 rounded-md bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B]">
+                <div className="p-3 rounded-md bg-[#FEF2F2] border border-[#FECACA] text-[13px] text-[#991B1B]">
                   {rsError}
                 </div>
               )}
 
               {!rsResult && !rsLoading && !rsError && (
-                <div className="text-center py-10 text-[#64748B] text-xs space-y-1">
+                <div className="text-center py-10 text-[#64748B] text-[13px] space-y-1">
                   <div>
                     Enter your target QPS and p99 SLA above, then click{' '}
                     <span className="text-[#111827] font-semibold">Calculate BOM</span>.
                   </div>
-                  <div className="text-[11px]">
+                  <div className="text-[13px]">
                     Iteratively simulates your <b className="text-[#111827]">exact current DAG</b> ({currentDagNodes.length} nodes), identifies the #1 bottleneck, scales replicas/shards/nodes per <span className="font-mono">gpus_per_node</span>, and generates a Resource BOM Diff.
                   </div>
                 </div>
@@ -305,9 +305,9 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                 <>
                   {/* Summary Header & Apply CTA */}
                   <div className="p-3 rounded-md border border-[#E2E6EC] bg-[#F7F8FA] flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
+                    <div className="flex flex-wrap items-center gap-4 text-[13px] font-mono tabular-nums">
                       <span
-                        className={`px-2 py-0.5 rounded font-semibold text-[11px] ${
+                        className={`px-2 py-0.5 rounded font-semibold text-[13px] ${
                           rsResult.converged
                             ? 'bg-[#DCFCE7] text-[#166534]'
                             : 'bg-[#FEF3C7] text-[#92400E]'
@@ -330,7 +330,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                         <ArrowRight className="inline w-3 h-3 text-[#64748B]" />{' '}
                         <b className="text-[#111827]">${rsResult.after_metrics.hourly_cost_usd.toFixed(2)}/hr</b>
                       </span>
-                      <span className="text-[10px] text-[#64748B]">({(rsResult.elapsed_ms / 1000).toFixed(1)}s)</span>
+                      <span className="text-[12px] text-[#64748B]">({(rsResult.elapsed_ms / 1000).toFixed(1)}s)</span>
                     </div>
 
                     <button
@@ -344,7 +344,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                         );
                         onClose();
                       }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-medium text-xs"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-medium text-[13px]"
                     >
                       <Check className="w-3.5 h-3.5" />
                       Apply BOM to Canvas
@@ -354,11 +354,11 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                   {/* Node-Level BOM Diff */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div className="rounded-md border border-[#E2E6EC] overflow-hidden">
-                      <div className="px-3 py-1.5 bg-[#F7F8FA] border-b border-[#E2E6EC] text-[11px] font-semibold text-[#111827]">
+                      <div className="px-3 py-1.5 bg-[#F7F8FA] border-b border-[#E2E6EC] text-[13px] font-semibold text-[#111827]">
                         Physical Node Fleet Changes (BOM)
                       </div>
-                      <table className="w-full text-left text-[11px] font-mono tabular-nums">
-                        <thead className="bg-white text-[10px] text-[#64748B] border-b border-[#E2E6EC]">
+                      <table className="w-full text-left text-[13px] font-mono tabular-nums">
+                        <thead className="bg-white text-[12px] text-[#64748B] border-b border-[#E2E6EC]">
                           <tr>
                             <th className="px-2.5 py-1 font-sans">Resource</th>
                             <th className="px-2 py-1">Before → After</th>
@@ -374,7 +374,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                               <td className={`px-2 py-1.5 font-semibold ${nd.delta > 0 ? 'text-[#1D4ED8]' : 'text-[#64748B]'}`}>
                                 {nd.delta > 0 ? `+${nd.delta}` : nd.delta === 0 ? '—' : nd.delta}
                               </td>
-                              <td className="px-2.5 py-1.5 font-sans text-[10px] text-[#475569]">{nd.note}</td>
+                              <td className="px-2.5 py-1.5 font-sans text-[12px] text-[#475569]">{nd.note}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -383,26 +383,26 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
 
                     {/* Component-Level BOM Diff */}
                     <div className="rounded-md border border-[#E2E6EC] overflow-hidden">
-                      <div className="px-3 py-1.5 bg-[#F7F8FA] border-b border-[#E2E6EC] text-[11px] font-semibold text-[#111827]">
+                      <div className="px-3 py-1.5 bg-[#F7F8FA] border-b border-[#E2E6EC] text-[13px] font-semibold text-[#111827]">
                         Component Scaling Diff ({rsResult.component_diffs.length} modified)
                       </div>
                       {rsResult.component_diffs.length === 0 ? (
-                        <div className="p-3 text-xs text-[#64748B]">
+                        <div className="p-3 text-[13px] text-[#64748B]">
                           Current configuration already meets target QPS &amp; SLA with zero component changes!
                         </div>
                       ) : (
-                        <div className="divide-y divide-[#E2E6EC] text-[11px]">
+                        <div className="divide-y divide-[#E2E6EC] text-[13px]">
                           {rsResult.component_diffs.map((cd) => (
                             <div key={cd.component_id} className="px-3 py-1.5">
                               <div className="flex items-center justify-between gap-2">
                                 <span className="font-medium text-[#111827]">{cd.label}</span>
-                                <span className="font-mono text-[10px] text-[#1D4ED8]">
+                                <span className="font-mono text-[12px] text-[#1D4ED8]">
                                   {cd.gpu_delta !== 0 ? `${cd.gpu_delta > 0 ? '+' : ''}${cd.gpu_delta} GPU ` : ''}
                                   {cd.cpu_delta !== 0 ? `${cd.cpu_delta > 0 ? '+' : ''}${cd.cpu_delta}c CPU ` : ''}
                                   {cd.ram_gb_delta !== 0 ? `${cd.ram_gb_delta > 0 ? '+' : ''}${cd.ram_gb_delta}G RAM` : ''}
                                 </span>
                               </div>
-                              <div className="text-[10px] font-mono text-[#475569] mt-0.5">
+                              <div className="text-[12px] font-mono text-[#475569] mt-0.5">
                                 {cd.changes.join(' · ')}
                                 {cd.placed_on.length > 0 ? ` @ [${cd.placed_on.join(', ')}]` : ''}
                               </div>
@@ -416,10 +416,10 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                   {/* Step-by-Step Sizing Audit Trail */}
                   {rsResult.step_log.length > 0 && (
                     <div className="rounded-md border border-[#E2E6EC] overflow-hidden">
-                      <div className="px-3 py-1.5 bg-[#F7F8FA] border-b border-[#E2E6EC] text-[11px] font-semibold text-[#111827]">
+                      <div className="px-3 py-1.5 bg-[#F7F8FA] border-b border-[#E2E6EC] text-[13px] font-semibold text-[#111827]">
                         Bottleneck-Driven Sizing Steps ({rsResult.step_log.length} iterations)
                       </div>
-                      <div className="divide-y divide-[#E2E6EC] text-[11px] font-mono">
+                      <div className="divide-y divide-[#E2E6EC] text-[13px] font-mono">
                         {rsResult.step_log.map((st) => (
                           <div key={st.step} className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
                             <span className="text-[#111827]">
@@ -428,7 +428,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                               <span className="font-sans text-[#111827]">{st.action}</span>
                             </span>
                             {st.resulting_p99_ms !== undefined && (
-                              <span className="text-[10px] text-[#475569]">
+                              <span className="text-[12px] text-[#475569]">
                                 p99={st.resulting_p99_ms}ms · ${st.resulting_hourly_usd}/hr{' '}
                                 <b className={st.meets_sla ? 'text-[#15803D]' : 'text-[#B91C1C]'}>
                                   {st.meets_sla ? 'PASS' : 'ITER'}
@@ -449,13 +449,13 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
         {/* TAB 2: 4D Grid Auto-Planner */}
         {tab === 'grid_planner' && (
           <>
-            <div className="p-4 border-b border-[#E2E6EC] bg-[#F7F8FA] space-y-3 text-xs">
+            <div className="p-4 border-b border-[#E2E6EC] bg-[#F7F8FA] space-y-3 text-[13px]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1 bg-white border border-[#E2E6EC] rounded-md p-0.5">
                   <button
                     type="button"
                     onClick={() => setMode('agentic')}
-                    className={`px-2.5 py-1 rounded text-xs font-medium ${
+                    className={`px-2.5 py-1 rounded text-[13px] font-medium ${
                       mode === 'agentic' ? 'bg-[#18181B] text-white' : 'text-[#475569] hover:text-[#111827]'
                     }`}
                   >
@@ -468,7 +468,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                       setLcQps((q) => Math.max(60, q));
                       setFeedQps(0);
                     }}
-                    className={`px-2.5 py-1 rounded text-xs font-medium ${
+                    className={`px-2.5 py-1 rounded text-[13px] font-medium ${
                       mode === 'pure_recsys' ? 'bg-[#18181B] text-white' : 'text-[#475569] hover:text-[#111827]'
                     }`}
                   >
@@ -476,7 +476,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                   </button>
                 </div>
 
-                <div className="flex items-center gap-4 text-[11px] text-[#334155]">
+                <div className="flex items-center gap-4 text-[13px] text-[#334155]">
                   <label className="flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"
@@ -502,7 +502,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
 
               <div className="grid grid-cols-2 md:grid-cols-7 gap-2.5">
                 <div>
-                  <label className="block text-[10px] font-medium text-[#64748B] mb-1">Max GPUs</label>
+                  <label className="block text-[12px] font-medium text-[#64748B] mb-1">Max GPUs</label>
                   <NumericBox
                     value={budget}
                     min={1}
@@ -513,7 +513,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-medium text-[#64748B] mb-1">Max CPU Nodes</label>
+                  <label className="block text-[12px] font-medium text-[#64748B] mb-1">Max CPU Nodes</label>
                   <NumericBox
                     value={maxCpuNodes}
                     min={1}
@@ -524,7 +524,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-medium text-[#64748B] mb-1">Emb Table</label>
+                  <label className="block text-[12px] font-medium text-[#64748B] mb-1">Emb Table</label>
                   <NumericBox
                     value={embTableGb}
                     min={1}
@@ -537,7 +537,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] font-medium text-[#64748B] mb-1">
+                  <label className="block text-[12px] font-medium text-[#64748B] mb-1">
                     {mode === 'pure_recsys' ? 'Target RecSys QPS' : 'Target LC QPS'}
                   </label>
                   <NumericBox
@@ -552,7 +552,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                 </div>
                 {mode === 'agentic' ? (
                   <div>
-                    <label className="block text-[10px] font-medium text-[#64748B] mb-1">Small-LLM Model</label>
+                    <label className="block text-[12px] font-medium text-[#64748B] mb-1">Small-LLM Model</label>
                     <select
                       value={model}
                       onChange={(e) => setModel(e.target.value as LLMModelId)}
@@ -564,14 +564,14 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                   </div>
                 ) : (
                   <div>
-                    <label className="block text-[10px] font-medium text-[#64748B] mb-1">Target p99 SLA</label>
+                    <label className="block text-[12px] font-medium text-[#64748B] mb-1">Target p99 SLA</label>
                     <div className="px-2 py-1.5 rounded-md bg-white border border-[#E2E6EC] font-mono text-[#475569]">
                       {Math.min(200, currentWorkload.sla_lc_e2e_p99_ms)} ms
                     </div>
                   </div>
                 )}
                 <div>
-                  <label className="block text-[10px] font-medium text-[#64748B] mb-1">Objective</label>
+                  <label className="block text-[12px] font-medium text-[#64748B] mb-1">Objective</label>
                   <select
                     value={objective}
                     onChange={(e) => setObjective(e.target.value as typeof objective)}
@@ -599,20 +599,20 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
 
             <div className="p-4 overflow-y-auto flex-1 bg-white">
               {error && (
-                <div className="p-3 rounded-md bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B]">
+                <div className="p-3 rounded-md bg-[#FEF2F2] border border-[#FECACA] text-[13px] text-[#991B1B]">
                   {error}
                 </div>
               )}
 
               {!result && !loading && !error && (
-                <div className="text-center py-10 text-[#64748B] text-xs">
+                <div className="text-center py-10 text-[#64748B] text-[13px]">
                   Search across standard template topologies (DLRM R×S, Hybrid Cache, ANN S×R, GPU/CPU node counts) and filter out OOM/NIC-saturated configs.
                 </div>
               )}
 
               {result && (
                 <div className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[13px] text-[#475569]">
                     <span>
                       Evaluated{' '}
                       <b className="font-mono tabular-nums text-[#111827]">{result.evaluated_candidates}</b>{' '}
@@ -626,14 +626,14 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                       )}{' '}
                       in <b className="font-mono tabular-nums text-[#111827]">{(result.elapsed_ms / 1000).toFixed(2)}s</b>
                     </span>
-                    <span className="text-[11px] font-mono text-[#64748B]">
+                    <span className="text-[13px] font-mono text-[#64748B]">
                       Mode: {result.mode ?? mode} · Obj: {result.optimize_for}
                     </span>
                   </div>
 
                   <div className="overflow-x-auto rounded-md border border-[#E2E6EC]">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-[#F7F8FA] text-[10px] uppercase text-[#64748B] font-mono border-b border-[#E2E6EC]">
+                    <table className="w-full text-left text-[13px]">
+                      <thead className="bg-[#F7F8FA] text-[12px] uppercase text-[#64748B] font-mono border-b border-[#E2E6EC]">
                         <tr>
                           <th className="px-3 py-2">Topology</th>
                           <th className="px-2 py-2">Nodes / Split</th>
@@ -647,12 +647,12 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                           <th className="px-3 py-2 text-right">Action</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[#E2E6EC] font-mono tabular-nums text-[11px]">
+                      <tbody className="divide-y divide-[#E2E6EC] font-mono tabular-nums text-[13px]">
                         {result.top_candidates.map((cand: AutoPlanCandidate, i: number) => (
                           <tr key={cand.name + i} className={i === 0 ? 'bg-[#EFF6FF]/60' : 'hover:bg-[#F7F8FA]'}>
                             <td className="px-3 py-2 font-sans font-medium text-[#111827] max-w-[210px] truncate">
                               {i === 0 && (
-                                <span className="mr-1.5 px-1.5 py-0.5 text-[9px] font-mono rounded bg-[#18181B] text-white">
+                                <span className="mr-1.5 px-1.5 py-0.5 text-[11px] font-mono rounded bg-[#18181B] text-white">
                                   BEST
                                 </span>
                               )}
@@ -661,11 +661,11 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                             <td className="px-2 py-2 text-[#1D4ED8] font-medium whitespace-nowrap">
                               {cand.nodes ? `${cand.nodes} (${cand.allocation})` : cand.allocation}
                             </td>
-                            <td className="px-2 py-2 text-[#334155] text-[10px] whitespace-nowrap">
+                            <td className="px-2 py-2 text-[#334155] text-[12px] whitespace-nowrap">
                               {cand.dlrm_config ?? '—'} · {cand.ann_config ?? '—'}
                             </td>
                             <td className="px-2 py-2">
-                              <span className={`text-[10px] font-semibold ${cand.meets_all_sla ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
+                              <span className={`text-[12px] font-semibold ${cand.meets_all_sla ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
                                 {cand.meets_all_sla ? 'PASS' : 'MISS'}
                               </span>
                             </td>
@@ -683,7 +683,7 @@ export const AutoPlannerModal: React.FC<AutoPlannerModalProps> = ({
                                   onApplyBlueprint(cand.blueprint, lcQps, mode === 'pure_recsys' ? 0 : feedQps);
                                   onClose();
                                 }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-sans font-medium text-[11px]"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-sans font-medium text-[13px]"
                               >
                                 <Check className="w-3 h-3" />
                                 Apply

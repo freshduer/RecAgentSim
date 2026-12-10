@@ -80,11 +80,11 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
 
       {/* Compact Header Row */}
       <div className="flex items-center justify-between gap-1.5">
-        <h3 className="text-[12px] font-semibold text-[#111827] truncate leading-tight">
+        <h3 className="text-[14px] font-semibold text-[#111827] truncate leading-tight">
           {data.title}
         </h3>
         <div className="flex items-center gap-1 shrink-0">
-          <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]">
+          <span className="text-[12px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[#334155]">
             {data.badge}
           </span>
           <span
@@ -108,17 +108,17 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
       </div>
 
       <div className="flex items-center justify-between gap-2 mt-0.5">
-        <p className="text-[10px] text-[#64748B] truncate leading-tight">{data.subtitle}</p>
+        <p className="text-[12px] text-[#64748B] truncate leading-tight">{data.subtitle}</p>
         <div className="flex items-center gap-1 shrink-0">
           {data.timeoutMs != null && data.timeoutMs > 0 && (
             <span
-              className="text-[9px] font-mono tabular-nums px-1 py-0.2 rounded bg-[#FFFBEB] border border-[#FDE68A] text-[#B45309]"
+              className="text-[11px] font-mono tabular-nums px-1 py-0.2 rounded bg-[#FFFBEB] border border-[#FDE68A] text-[#B45309]"
               title={`Soft Timeout: ${data.timeoutMs} ms`}
             >
               TO {data.timeoutMs}ms
             </span>
           )}
-          <span className="text-[9px] font-mono text-[#64748B] bg-[#F7F8FA] border border-[#E2E6EC] rounded px-1">
+          <span className="text-[11px] font-mono text-[#64748B] bg-[#F7F8FA] border border-[#E2E6EC] rounded px-1">
             {data.physicalNodes && data.physicalNodes.length > 0
               ? data.physicalNodes.length === 1
                 ? data.physicalNodes[0].replace('_node_', '#')
@@ -132,7 +132,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
 
       {/* Live Utilization Bar + optional KV HBM Bar */}
       <div className="mt-2 space-y-1.5">
-        <div className="text-[10px] font-mono tabular-nums text-[#334155] truncate">
+        <div className="text-[12px] font-mono tabular-nums text-[#334155] truncate">
           {data.telemetry?.metric_primary ?? 'Ready'}
         </div>
         <div className="h-1 w-full rounded-sm bg-[#E2E6EC] overflow-hidden">
@@ -144,7 +144,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
 
         {hbmPct !== undefined && (
           <div className="space-y-0.5 pt-0.5">
-            <div className="flex justify-between text-[10px] font-mono tabular-nums text-[#64748B]">
+            <div className="flex justify-between text-[12px] font-mono tabular-nums text-[#64748B]">
               <span>KV HBM</span>
               <span className={hbmPct >= 90 ? 'text-[#B91C1C] font-semibold' : 'text-[#334155]'}>
                 {hbmPct.toFixed(1)}%
@@ -164,7 +164,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
 
       {/* Footer Telemetry + Inline GR Toggle */}
       <div className="mt-2 pt-1.5 border-t border-[#E2E6EC] flex items-center justify-between gap-2">
-        <span className="text-[10px] font-mono tabular-nums text-[#64748B] truncate">
+        <span className="text-[12px] font-mono tabular-nums text-[#64748B] truncate">
           {data.telemetry?.metric_secondary ?? 'Click to inspect'}
         </span>
         {data.kind === 'gr_onerec' && data.onToggleGr && (
@@ -174,7 +174,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
               e.stopPropagation();
               data.onToggleGr?.();
             }}
-            className={`text-[10px] font-mono px-1.5 py-0.5 rounded border transition-colors ${
+            className={`text-[12px] font-mono px-1.5 py-0.5 rounded border transition-colors ${
               status !== 'disabled'
                 ? 'bg-[#18181B] border-[#18181B] text-white hover:bg-[#27272A]'
                 : 'bg-white border-[#D1D5DB] text-[#475569] hover:bg-[#F7F8FA]'
@@ -193,7 +193,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
           onMouseLeave={() => setPopoverOpen(false)}
         >
           <div
-            className={`flex items-center justify-between gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium leading-tight ${
+            className={`flex items-center justify-between gap-1 px-1.5 py-0.5 rounded border text-[12px] font-medium leading-tight ${
               primaryIssue.severity === 'critical'
                 ? 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
                 : 'bg-[#FFFBEB] border-[#FDE68A] text-[#B45309]'
@@ -209,7 +209,7 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
             </span>
             {issues.length > 1 && (
               <span
-                className={`px-1 rounded text-[9px] font-mono tabular-nums shrink-0 ${
+                className={`px-1 rounded text-[11px] font-mono tabular-nums shrink-0 ${
                   primaryIssue.severity === 'critical'
                     ? 'bg-[#FEE2E2] text-[#991B1B]'
                     : 'bg-[#FEF3C7] text-[#92400E]'
@@ -226,10 +226,10 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
               className="nodrag nopan absolute left-0 top-full mt-1.5 z-50 w-[290px] rounded-md bg-white border border-[#CBD5E1] shadow-[0_4px_14px_rgba(15,23,42,0.12)] p-2.5 space-y-2 text-left"
             >
               <div className="flex items-center justify-between border-b border-[#E2E6EC] pb-1">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+                <span className="text-[12px] font-semibold uppercase tracking-wider text-[#475569]">
                   Root-Cause Diagnostics ({issues.length})
                 </span>
-                <span className="text-[9px] font-mono text-[#64748B]">Click node for Quick-Fix</span>
+                <span className="text-[11px] font-mono text-[#64748B]">Click node for Quick-Fix</span>
               </div>
               <div className="space-y-2 max-h-[220px] overflow-y-auto">
                 {issues.map((iss, idx) => (
@@ -241,16 +241,16 @@ export const BlueprintNode: React.FC<NodeProps<BlueprintFlowNode>> = ({ data }) 
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span
-                        className={`text-[11px] font-semibold leading-tight ${
+                        className={`text-[13px] font-semibold leading-tight ${
                           iss.severity === 'critical' ? 'text-[#991B1B]' : 'text-[#92400E]'
                         }`}
                       >
                         {iss.short_tag}
                       </span>
-                      <span className="text-[9px] font-mono text-[#64748B]">{iss.dimension}</span>
+                      <span className="text-[11px] font-mono text-[#64748B]">{iss.dimension}</span>
                     </div>
-                    <div className="text-[10px] text-[#334155] leading-snug">{iss.reason}</div>
-                    <div className="text-[10px] text-[#1D4ED8] leading-snug">→ {iss.fix_suggestion}</div>
+                    <div className="text-[12px] text-[#334155] leading-snug">{iss.reason}</div>
+                    <div className="text-[12px] text-[#1D4ED8] leading-snug">→ {iss.fix_suggestion}</div>
                   </div>
                 ))}
               </div>

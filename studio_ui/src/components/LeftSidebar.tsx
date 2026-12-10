@@ -30,14 +30,14 @@ interface LeftSidebarProps {
 }
 
 const PALETTE_BLOCKS: Array<{ kind: NodeKind; label: string; desc: string; group: 'gpu' | 'cpu' }> = [
-  { kind: 'dlrm_ranker', label: 'DLRM Ranker', desc: 'R×S sharded + HBM cache', group: 'gpu' },
-  { kind: 'ann_search', label: 'ANN / FAISS', desc: 'S-shard scatter-gather', group: 'cpu' },
+  { kind: 'dlrm_ranker', label: 'Sparse Table Ranker (DLRM)', desc: 'R×S sharded + HBM cache', group: 'gpu' },
+  { kind: 'ann_search', label: 'Vector Index (FAISS-IVF)', desc: 'S-shard scatter-gather', group: 'cpu' },
   { kind: 'gr_onerec', label: 'GR-OneRec SID', desc: '4-layer prefix-trie GPU', group: 'gpu' },
   { kind: 'small_llm_pool', label: 'Small-LLM Pool', desc: 'TP=1 Qwen + KV policy', group: 'gpu' },
-  { kind: 'feature_store', label: 'Feature Store', desc: 'Batch feature fetch', group: 'cpu' },
+  { kind: 'feature_store', label: 'Feature Store (KV Lookup)', desc: 'Batch KV feature fetch', group: 'cpu' },
   { kind: 'coarse_ranker', label: 'Coarse Ranker', desc: 'Funnel K_in → K_out', group: 'cpu' },
   { kind: 'second_stage_reranker', label: '2nd-Stage Rerank', desc: 'Heavy top-K listwise', group: 'gpu' },
-  { kind: 'feed_cache', label: 'Feed Cache', desc: 'DRAM cache + fallback', group: 'cpu' },
+  { kind: 'feed_cache', label: 'Materialized Feed Cache', desc: 'DRAM cache + fallback', group: 'cpu' },
   { kind: 'custom_stage', label: 'Custom Stage', desc: 'Guardrail / rules stage', group: 'cpu' },
 ];
 
@@ -126,10 +126,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       {/* Multi-Instance Component Palette */}
       <div className="p-2.5 border-b border-[#E2E6EC]">
         <div className="flex items-center justify-between mb-1.5">
-          <h2 className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+          <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[#64748B]">
             Addable Components
           </h2>
-          <span className="text-[10px] font-mono text-[#94A3B8]">Multi-Instance</span>
+          <span className="text-[12px] font-mono text-[#94A3B8]">Multi-Instance</span>
         </div>
 
         {/* Anchor Gateway */}
@@ -143,12 +143,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           }`}
         >
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-medium text-[#111827] truncate">Control Plane Gateway</span>
-            <span className="text-[9px] font-mono px-1 rounded bg-white border border-[#E2E6EC] text-[#64748B]">
+            <span className="text-[13px] font-medium text-[#111827] truncate">Control Plane Gateway</span>
+            <span className="text-[11px] font-mono px-1 rounded bg-white border border-[#E2E6EC] text-[#64748B]">
               ENTRY
             </span>
           </div>
-          <div className="text-[10px] text-[#64748B] truncate mt-0.5">
+          <div className="text-[12px] text-[#64748B] truncate mt-0.5">
             {isPureRecSys ? 'Pure RecSys Router (0 LLM)' : 'Dual-Mode gRPC/HTTP Router'}
           </div>
         </div>
@@ -179,16 +179,16 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   <GripVertical className="w-3 h-3 text-[#94A3B8] shrink-0" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-1">
-                      <span className="text-[11px] font-medium text-[#111827] truncate leading-tight">
+                      <span className="text-[13px] font-medium text-[#111827] truncate leading-tight">
                         {item.label}
                       </span>
                       {cnt > 0 && (
-                        <span className="text-[9px] font-mono tabular-nums px-1 rounded bg-[#F1F5F9] text-[#334155]">
+                        <span className="text-[11px] font-mono tabular-nums px-1 rounded bg-[#F1F5F9] text-[#334155]">
                           ×{cnt}
                         </span>
                       )}
                     </div>
-                    <div className="text-[10px] text-[#64748B] truncate leading-tight mt-0.5">
+                    <div className="text-[12px] text-[#64748B] truncate leading-tight mt-0.5">
                       {item.desc}
                     </div>
                   </div>
@@ -201,7 +201,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                     e.stopPropagation();
                     onAddComponent(item.kind);
                   }}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-mono border shrink-0 flex items-center gap-0.5 bg-white border-[#D1D5DB] text-[#111827] hover:bg-[#18181B] hover:text-white hover:border-[#18181B]"
+                  className="px-1.5 py-0.5 rounded text-[12px] font-mono border shrink-0 flex items-center gap-0.5 bg-white border-[#D1D5DB] text-[#111827] hover:bg-[#18181B] hover:text-white hover:border-[#18181B]"
                   title={`Add another ${item.label} instance to DAG`}
                 >
                   <Plus className="w-2.5 h-2.5" />
@@ -216,11 +216,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       {/* Workload & SLA Controls */}
       <div className="p-2.5 space-y-2 border-b border-[#E2E6EC]">
         <div className="flex items-center justify-between">
-          <h2 className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+          <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[#64748B]">
             Workload & SLA
           </h2>
           {isPureRecSys && (
-            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8]">
+            <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8]">
               0-LLM RecSys
             </span>
           )}
@@ -277,7 +277,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
         <div className="border-t border-[#E2E6EC] pt-2 space-y-2">
           {isPureRecSys && (
-            <div className="text-[10px] font-mono text-[#475569] bg-[#F7F8FA] border border-[#E2E6EC] rounded px-2 py-1">
+            <div className="text-[12px] font-mono text-[#475569] bg-[#F7F8FA] border border-[#E2E6EC] rounded px-2 py-1">
               0-LLM Total Arrival:{' '}
               <span className="font-semibold text-[#111827]">
                 {Math.round(workload.lc_qps + workload.feed_qps)} QPS
@@ -322,9 +322,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           )}
 
           <div className="flex items-center justify-between gap-1.5 pt-0.5">
-            <span className="text-[11px] text-[#64748B]">Horizon</span>
+            <span className="text-[13px] text-[#64748B]">Horizon</span>
             <div className="flex items-center gap-1">
-              <div className="flex items-center gap-0.5 bg-[#F7F8FA] border border-[#E2E6EC] rounded p-0.5 text-[10px] font-mono tabular-nums">
+              <div className="flex items-center gap-0.5 bg-[#F7F8FA] border border-[#E2E6EC] rounded p-0.5 text-[12px] font-mono tabular-nums">
                 {[
                   { label: '15s', dur: 15, warm: 3 },
                   { label: '30s', dur: 30, warm: 5 },
@@ -366,20 +366,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <button
           type="button"
           onClick={() => setTraceOpen((v) => !v)}
-          className="w-full px-2.5 py-2 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#64748B] hover:bg-[#F7F8FA]"
+          className="w-full px-2.5 py-2 flex items-center justify-between text-[12px] font-semibold uppercase tracking-wider text-[#64748B] hover:bg-[#F7F8FA]"
         >
           <span className="flex items-center gap-1">
             {traceOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
             Real Traffic Trace
           </span>
           {workload.custom_trace_content && (
-            <span className="text-[9px] font-mono px-1 rounded bg-[#EFF6FF] text-[#1D4ED8]">ACTIVE</span>
+            <span className="text-[11px] font-mono px-1 rounded bg-[#EFF6FF] text-[#1D4ED8]">ACTIVE</span>
           )}
         </button>
 
         {traceOpen && (
-          <div className="px-2.5 pb-2.5 space-y-1.5 text-[11px]">
-            <p className="text-[10px] text-[#64748B] leading-snug">
+          <div className="px-2.5 pb-2.5 space-y-1.5 text-[13px]">
+            <p className="text-[12px] text-[#64748B] leading-snug">
               Import CSV/JSONL (<span className="font-mono">timestamp_s, req_type, k_candidates</span>) to replay real production traffic.
             </p>
             <input
@@ -393,7 +393,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="flex-1 flex items-center justify-center gap-1 px-2 py-1 rounded border border-[#D1D5DB] bg-white hover:bg-[#F7F8FA] text-[10px] font-medium text-[#111827]"
+                className="flex-1 flex items-center justify-center gap-1 px-2 py-1 rounded border border-[#D1D5DB] bg-white hover:bg-[#F7F8FA] text-[12px] font-medium text-[#111827]"
               >
                 <Upload className="w-3 h-3" />
                 Upload CSV/JSONL
@@ -413,20 +413,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               <button
                 type="button"
                 onClick={() => onLoadSampleTrace('pure_recsys')}
-                className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-[#F7F8FA] hover:bg-[#EFF6FF] text-[10px] text-[#334155] font-medium"
+                className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-[#F7F8FA] hover:bg-[#EFF6FF] text-[12px] text-[#334155] font-medium"
               >
                 Sample RecSys
               </button>
               <button
                 type="button"
                 onClick={() => onLoadSampleTrace('dual_mode')}
-                className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-[#F7F8FA] hover:bg-[#EFF6FF] text-[10px] text-[#334155] font-medium"
+                className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-[#F7F8FA] hover:bg-[#EFF6FF] text-[12px] text-[#334155] font-medium"
               >
                 Sample Dual
               </button>
             </div>
             {workload.custom_trace_content && (
-              <div className="p-1.5 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[10px] font-mono text-[#334155]">
+              <div className="p-1.5 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[12px] font-mono text-[#334155]">
                 <div className="flex items-center gap-1 truncate font-semibold text-[#111827]">
                   <FileText className="w-3 h-3 shrink-0" />
                   <span className="truncate">{workload.custom_trace_name ?? 'custom_trace'}</span>
@@ -447,20 +447,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <button
           type="button"
           onClick={() => setQpOpen((v) => !v)}
-          className="w-full px-2.5 py-2 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#64748B] hover:bg-[#F7F8FA]"
+          className="w-full px-2.5 py-2 flex items-center justify-between text-[12px] font-semibold uppercase tracking-wider text-[#64748B] hover:bg-[#F7F8FA]"
         >
           <span className="flex items-center gap-1">
             {qpOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
             Quality Profile (Opt.)
           </span>
-          <span className="text-[9px] font-mono px-1 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[#475569]">
+          <span className="text-[11px] font-mono px-1 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[#475569]">
             {qp.enabled && qp.mode !== 'none' ? qp.mode : 'OFF'}
           </span>
         </button>
 
         {qpOpen && (
-          <div className="px-2.5 pb-3 space-y-1.5 text-[11px]">
-            <p className="text-[10px] text-[#64748B] leading-snug">
+          <div className="px-2.5 pb-3 space-y-1.5 text-[13px]">
+            <p className="text-[12px] text-[#64748B] leading-snug">
               Pure Performance Mode by default. Optionally attach offline-measured branch scores.
             </p>
             <div className="grid grid-cols-3 gap-1">
@@ -492,7 +492,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         handleApplyCustomQp();
                       }
                     }}
-                    className={`py-1 rounded border text-[10px] font-mono ${
+                    className={`py-1 rounded border text-[12px] font-mono ${
                       active
                         ? 'bg-[#18181B] border-[#18181B] text-white'
                         : 'bg-white border-[#E2E6EC] text-[#475569]'
@@ -510,13 +510,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   rows={5}
                   value={qpDraft}
                   onChange={(e) => setQpDraft(e.target.value)}
-                  className="w-full p-1.5 rounded border border-[#D1D5DB] bg-white font-mono text-[10px] text-[#111827]"
+                  className="w-full p-1.5 rounded border border-[#D1D5DB] bg-white font-mono text-[12px] text-[#111827]"
                 />
-                {qpErr && <div className="text-[10px] text-[#B91C1C] font-mono">{qpErr}</div>}
+                {qpErr && <div className="text-[12px] text-[#B91C1C] font-mono">{qpErr}</div>}
                 <button
                   type="button"
                   onClick={handleApplyCustomQp}
-                  className="w-full py-1 rounded bg-[#18181B] text-white text-[10px] font-medium"
+                  className="w-full py-1 rounded bg-[#18181B] text-white text-[12px] font-medium"
                 >
                   Apply JSON Profile
                 </button>

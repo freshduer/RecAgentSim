@@ -163,28 +163,28 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     <aside className="w-[318px] shrink-0 border-l border-[#E2E6EC] bg-white flex flex-col overflow-y-auto">
       <div className="px-3 py-2.5 border-b border-[#E2E6EC] flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="text-xs font-semibold text-[#111827] truncate">
+          <h2 className="text-[13px] font-semibold text-[#111827] truncate">
             {nodeObj?.label || selectedNodeId}
           </h2>
-          <p className="text-[10px] font-mono text-[#64748B] truncate">
+          <p className="text-[12px] font-mono text-[#64748B] truncate">
             {selectedNodeId} · {kind}
           </p>
         </div>
-        <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[#475569] shrink-0">
+        <span className="text-[12px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] border border-[#E2E6EC] text-[#475569] shrink-0">
           {isGpuKind ? 'GPU+Host' : nodeObj?.node_group === 'gpu_pool' ? 'On GPU-Node' : nodeObj?.node_group === 'auto' ? 'Auto Pool' : 'CPU-Pool'}
         </span>
       </div>
 
-      <div className="p-3 space-y-3 flex-1 text-xs">
+      <div className="p-3 space-y-3 flex-1 text-[13px]">
         {/* Top-Pinned Node Diagnostics & 1-Click Quick-Fix Panel */}
         {selectedTelemetry?.issues && selectedTelemetry.issues.length > 0 && (
           <div className="rounded-md border border-[#E2E6EC] bg-[#F7F8FA] overflow-hidden">
             <div className="px-2.5 py-1.5 border-b border-[#E2E6EC] flex items-center justify-between bg-white">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#111827] flex items-center gap-1">
+              <span className="text-[12px] font-semibold uppercase tracking-wider text-[#111827] flex items-center gap-1">
                 <Wrench className="w-3 h-3 text-[#B91C1C]" />
                 Node Diagnostics ({selectedTelemetry.issues.length})
               </span>
-              <span className="text-[9px] font-mono text-[#64748B]">1-Click Fix</span>
+              <span className="text-[11px] font-mono text-[#64748B]">1-Click Fix</span>
             </div>
             <div className="divide-y divide-[#E2E6EC]">
               {selectedTelemetry.issues.map((iss, idx) => (
@@ -198,7 +198,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span
-                      className={`text-[11px] font-semibold flex items-center gap-1 ${
+                      className={`text-[13px] font-semibold flex items-center gap-1 ${
                         iss.severity === 'critical' ? 'text-[#991B1B]' : 'text-[#92400E]'
                       }`}
                     >
@@ -209,10 +209,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       )}
                       {iss.short_tag}
                     </span>
-                    <span className="text-[9px] font-mono text-[#64748B]">{iss.dimension}</span>
+                    <span className="text-[11px] font-mono text-[#64748B]">{iss.dimension}</span>
                   </div>
-                  <p className="text-[10px] text-[#334155] leading-snug">{iss.reason}</p>
-                  <p className="text-[10px] text-[#475569] leading-snug">
+                  <p className="text-[12px] text-[#334155] leading-snug">{iss.reason}</p>
+                  <p className="text-[12px] text-[#475569] leading-snug">
                     <b className="text-[#111827]">Fix:</b> {iss.fix_suggestion}
                   </p>
                   {iss.quick_fixes.length > 0 && onApplyQuickFix && (
@@ -222,7 +222,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                           key={`${qf.label}-${qIdx}`}
                           type="button"
                           onClick={() => onApplyQuickFix(qf.patch)}
-                          className="px-2 py-0.5 rounded border border-[#BFDBFE] bg-white hover:bg-[#1D4ED8] hover:text-white hover:border-[#1D4ED8] text-[#1D4ED8] text-[10px] font-mono font-medium transition-colors"
+                          className="px-2 py-0.5 rounded border border-[#BFDBFE] bg-white hover:bg-[#1D4ED8] hover:text-white hover:border-[#1D4ED8] text-[#1D4ED8] text-[12px] font-mono font-medium transition-colors"
                         >
                           Apply: {qf.label}
                         </button>
@@ -236,7 +236,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         )}
 
         {highlightedField && (
-          <div className="px-2 py-1 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[10px] font-mono text-[#1D4ED8]">
+          <div className="px-2 py-1 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[12px] font-mono text-[#1D4ED8]">
             Applied Quick-Fix to <b>{highlightedField}</b> · re-simulating...
           </div>
         )}
@@ -247,7 +247,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               type="text"
               value={nodeObj.label}
               onChange={(e) => onUpdateNode(nodeObj.id, { label: e.target.value })}
-              className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs text-[#111827]"
+              className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px] text-[#111827]"
             />
           </Field>
         )}
@@ -258,7 +258,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <select
                 value={blueprint.cluster_mode}
                 onChange={(e) => onChangeBlueprint({ cluster_mode: e.target.value as ClusterMode })}
-                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs text-[#111827]"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-[13px] text-[#111827]"
               >
                 {(catalog?.cluster_modes ?? []).map((m) => (
                   <option key={m.id} value={m.id}>
@@ -283,8 +283,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                           : 'bg-white border-[#E2E6EC] text-[#64748B]'
                       }`}
                     >
-                      <div className="font-semibold text-[11px]">{p.label}</div>
-                      <div className="text-[10px] font-mono tabular-nums text-[#64748B] mt-0.5">
+                      <div className="font-semibold text-[13px]">{p.label}</div>
+                      <div className="text-[12px] font-mono tabular-nums text-[#64748B] mt-0.5">
                         500Q: {p.p99_at_500qps_ms ?? '—'}ms
                       </div>
                     </button>
@@ -315,7 +315,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   setParam('llm_model', val);
                   if (isDefaultId) onChangeBlueprint({ llm_model: val });
                 }}
-                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs text-[#111827]"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-[13px] text-[#111827]"
               >
                 {(catalog?.llm_models ?? []).map((m) => (
                   <option key={m.id} value={m.id}>
@@ -325,12 +325,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </select>
               {selectedModel && (
                 <div className="mt-1 space-y-1">
-                  <div className="grid grid-cols-3 gap-1 text-[10px] font-mono tabular-nums bg-[#F7F8FA] border border-[#E2E6EC] rounded px-2 py-1 text-[#334155]">
+                  <div className="grid grid-cols-3 gap-1 text-[12px] font-mono tabular-nums bg-[#F7F8FA] border border-[#E2E6EC] rounded px-2 py-1 text-[#334155]">
                     <div>KV {dynKvGib.toFixed(1)}G</div>
                     <div>PF {selectedModel.prefill_512_ms}ms</div>
                     <div>Dec {selectedModel.decode_bs1_ms}ms</div>
                   </div>
-                  <div className="text-[10px] text-[#64748B] leading-snug">
+                  <div className="text-[12px] text-[#64748B] leading-snug">
                     Dynamic HBM ({blueprint.hardware.gpu_hbm_gb}G → ~{dynKvGib.toFixed(1)}G KV). Compute kernels calibrated on V100S-32GB.
                   </div>
                 </div>
@@ -351,7 +351,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
             {/* 4D Host Resource Quotas for GPU Service */}
             <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+              <div className="text-[12px] font-semibold uppercase tracking-wider text-[#475569]">
                 4D Host Resource Quotas / Replica
               </div>
               <NumberStepper
@@ -381,7 +381,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   setParam('kv_policy', val);
                   if (isDefaultId) onChangeBlueprint({ kv_policy: val });
                 }}
-                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs text-[#111827]"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-[13px] text-[#111827]"
               >
                 {(catalog?.kv_policies ?? []).map((k) => (
                   <option key={k.id} value={k.id}>
@@ -418,7 +418,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       key={String(opt.val)}
                       type="button"
                       onClick={() => onChangeBlueprint({ early_exit_turn_cap: opt.val })}
-                      className={`py-1 rounded-md border text-[11px] font-medium ${
+                      className={`py-1 rounded-md border text-[13px] font-medium ${
                         blueprint.early_exit_turn_cap === opt.val
                           ? 'bg-[#18181B] border-[#18181B] text-white'
                           : 'bg-white border-[#E2E6EC] text-[#475569] hover:bg-[#F7F8FA]'
@@ -478,7 +478,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {kind === 'dlrm_ranker' && (
           <>
-            <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] text-[10px] font-mono tabular-nums space-y-0.5 text-[#334155]">
+            <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] text-[12px] font-mono tabular-nums space-y-0.5 text-[#334155]">
               <div className="flex justify-between">
                 <span>Instance GPUs (R × S)</span>
                 <b className="text-[#111827]">{dlrmR * dlrmS} GPUs</b>
@@ -543,7 +543,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     onChangeBlueprint({ dlrm_v2: { ...blueprint.dlrm_v2, emb_placement: val } });
                   }
                 }}
-                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs text-[#111827]"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-[13px] text-[#111827]"
               >
                 <option value="gpu_hbm">GPU HBM (Fastest, HBM-Bound)</option>
                 <option value="host_dram">Host DRAM (PCIe H2D + Opt. HBM Cache)</option>
@@ -566,7 +566,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
             {dlrmPlacement !== 'gpu_hbm' && (
               <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+                <div className="text-[12px] font-semibold uppercase tracking-wider text-[#475569]">
                   Hybrid HBM Hot-ID Cache (TorchRec)
                 </div>
                 <NumberStepper
@@ -608,7 +608,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     setParam('emb_dim', v);
                     if (isDefaultId) onChangeBlueprint({ dlrm_v2: { ...blueprint.dlrm_v2, emb_dim: v } });
                   }}
-                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs font-mono"
+                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px] font-mono"
                 >
                   <option value={32}>32</option>
                   <option value={64}>64</option>
@@ -623,7 +623,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     setParam('num_sparse_fields', v);
                     if (isDefaultId) onChangeBlueprint({ dlrm_v2: { ...blueprint.dlrm_v2, num_sparse_fields: v } });
                   }}
-                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs font-mono"
+                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px] font-mono"
                 >
                   <option value={26}>26</option>
                   <option value={64}>64</option>
@@ -646,7 +646,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     onClick={() => {
                       if (nodeObj) onUpdateNode(nodeObj.id, { params: { ...(nodeObj.params ?? {}), ...pr.patch } });
                     }}
-                    className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-[#F7F8FA] hover:border-[#1D4ED8] text-[10px] font-medium text-[#111827] text-left truncate"
+                    className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-[#F7F8FA] hover:border-[#1D4ED8] text-[12px] font-medium text-[#111827] text-left truncate"
                   >
                     {pr.label}
                   </button>
@@ -658,7 +658,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <select
                 value={String(params.interaction_arch ?? 'dot')}
                 onChange={(e) => setParam('interaction_arch', e.target.value)}
-                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px]"
               >
                 <option value="dot">Dot-Product DLRM (1.00× V100S Calibrated)</option>
                 <option value="dcn_v2">DCN-v2 Low-Rank CrossNet (1.28× dense)</option>
@@ -675,7 +675,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   setParam('mlp_size', v);
                   if (isDefaultId) onChangeBlueprint({ dlrm_v2: { ...blueprint.dlrm_v2, mlp_size: v } });
                 }}
-                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px]"
               >
                 <option value="small">Small</option>
                 <option value="med">Medium</option>
@@ -698,7 +698,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
             {/* 4D Host Resource Quotas for DLRM */}
             <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+              <div className="text-[12px] font-semibold uppercase tracking-wider text-[#475569]">
                 4D Host Resource Quotas / Replica
               </div>
               <NumberStepper
@@ -730,7 +730,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
         {kind === 'ann_search' && (
           <>
-            <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] text-[10px] font-mono tabular-nums space-y-0.5 text-[#334155]">
+            <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] text-[12px] font-mono tabular-nums space-y-0.5 text-[#334155]">
               <div className="flex justify-between">
                 <span>Instance CPU Cores</span>
                 <b className="text-[#111827]">{annS * annR * annCpu}c</b>
@@ -836,7 +836,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
             {/* 4D Host Resource Quotas for GR-SID */}
             <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+              <div className="text-[12px] font-semibold uppercase tracking-wider text-[#475569]">
                 4D Host Resource Quotas / Replica
               </div>
               <NumberStepper
@@ -863,7 +863,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <select
                   value={blueprint.routing_policy}
                   onChange={(e) => onChangeBlueprint({ routing_policy: e.target.value as RoutingPolicy })}
-                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-xs"
+                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1.5 text-[13px]"
                 >
                   {(catalog?.routing_policies ?? []).map((r) => (
                     <option key={r.id} value={r.id}>
@@ -876,7 +876,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
             {/* GR-OneRec / Generative RecSys Model Architecture Controls */}
             <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+              <div className="text-[12px] font-semibold uppercase tracking-wider text-[#475569]">
                 Generative RecSys Architecture
               </div>
               <div className="grid grid-cols-2 gap-1">
@@ -905,7 +905,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       if (nodeObj) onUpdateNode(nodeObj.id, { params: { ...(nodeObj.params ?? {}), ...pr.patch } });
                       if (isDefaultId) onChangeBlueprint({ gr_beam_width: pr.patch.beam_width as 4 | 8 | 16 | 32 });
                     }}
-                    className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-white hover:border-[#1D4ED8] text-[10px] font-medium text-[#111827] text-left truncate"
+                    className="px-1.5 py-1 rounded border border-[#E2E6EC] bg-white hover:border-[#1D4ED8] text-[12px] font-medium text-[#111827] text-left truncate"
                   >
                     {pr.label}
                   </button>
@@ -915,7 +915,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 <select
                   value={String(params.gr_arch ?? 'tiger_decoder_only')}
                   onChange={(e) => setParam('gr_arch', e.target.value)}
-                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs"
+                  className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px]"
                 >
                   <option value="tiger_decoder_only">TIGER / Decoder-Only SID (1.00× V100S Calib)</option>
                   <option value="onerec_enc_dec">Kuaishou OneRec Enc-Dec MoE (0.72×)</option>
@@ -927,7 +927,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <select
                     value={Number(params.model_params_b ?? 0.5)}
                     onChange={(e) => setParam('model_params_b', Number(e.target.value))}
-                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-xs font-mono"
+                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-[13px] font-mono"
                   >
                     <option value={0.1}>0.1B</option>
                     <option value={0.3}>0.3B</option>
@@ -941,7 +941,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <select
                     value={Number(params.sid_depth ?? 4)}
                     onChange={(e) => setParam('sid_depth', Number(e.target.value))}
-                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-xs font-mono"
+                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-[13px] font-mono"
                   >
                     <option value={2}>2 layers</option>
                     <option value={3}>3 layers</option>
@@ -956,7 +956,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <select
                     value={Number(params.user_history_len ?? 256)}
                     onChange={(e) => setParam('user_history_len', Number(e.target.value))}
-                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-xs font-mono"
+                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-[13px] font-mono"
                   >
                     <option value={64}>64</option>
                     <option value={128}>128</option>
@@ -969,7 +969,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <select
                     value={String(params.trie_mode ?? 'python_trie')}
                     onChange={(e) => setParam('trie_mode', e.target.value)}
-                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-xs"
+                    className="w-full bg-white border border-[#D1D5DB] rounded-md px-1.5 py-1 text-[13px]"
                   >
                     <option value="python_trie">Python Trie</option>
                     <option value="cpp_trie">C++ Trie</option>
@@ -986,7 +986,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         key={bs}
                         type="button"
                         onClick={() => setParam('max_batch_size', bs)}
-                        className={`py-1 rounded border text-[10px] font-mono font-semibold ${
+                        className={`py-1 rounded border text-[12px] font-mono font-semibold ${
                           active ? 'bg-[#1D4ED8] border-[#1D4ED8] text-white' : 'bg-white border-[#D1D5DB] text-[#334155]'
                         }`}
                       >
@@ -1014,10 +1014,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         : 'bg-white border-[#E2E6EC]'
                     }`}
                   >
-                    <div className="font-mono tabular-nums font-semibold text-[11px] text-[#111827]">
+                    <div className="font-mono tabular-nums font-semibold text-[13px] text-[#111827]">
                       Beam = {b.beam_width}
                     </div>
-                    <div className="text-[10px] font-mono tabular-nums text-[#64748B]">
+                    <div className="text-[12px] font-mono tabular-nums text-[#64748B]">
                       {b.p50_ms}ms · {b.est_capacity_qps_per_gpu}/G
                     </div>
                   </button>
@@ -1125,7 +1125,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         }
                         onChangeNodeGroup(selectedNodeId, ng);
                       }}
-                      className={`py-1 rounded-md border text-[11px] font-mono uppercase ${
+                      className={`py-1 rounded-md border text-[13px] font-mono uppercase ${
                         curDev === dev
                           ? 'bg-[#18181B] border-[#18181B] text-white'
                           : 'bg-white border-[#E2E6EC] text-[#475569]'
@@ -1210,7 +1210,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         }
                         onChangeNodeGroup(selectedNodeId, ng);
                       }}
-                      className={`py-1 rounded-md border text-[11px] font-mono uppercase ${
+                      className={`py-1 rounded-md border text-[13px] font-mono uppercase ${
                         curDev === dev
                           ? 'bg-[#18181B] border-[#18181B] text-white'
                           : 'bg-white border-[#E2E6EC] text-[#475569]'
@@ -1312,10 +1312,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {supportsSoftTimeout && nodeObj && (
           <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+              <span className="text-[12px] font-semibold uppercase tracking-wider text-[#475569]">
                 Branch Traffic Routing
               </span>
-              <span className="text-[9px] font-mono text-[#1D4ED8]">
+              <span className="text-[11px] font-mono text-[#1D4ED8]">
                 {String(params.branch_mode ?? 'parallel_fanout') === 'exclusive_split' ? 'Split' : 'Fan-Out'} · {Math.round(Number(params.traffic_fraction ?? 1.0) * 100)}%
               </span>
             </div>
@@ -1330,7 +1330,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     key={m.id}
                     type="button"
                     onClick={() => setParam('branch_mode', m.id)}
-                    className={`py-1 rounded border text-[10px] font-medium ${
+                    className={`py-1 rounded border text-[12px] font-medium ${
                       active ? 'bg-[#18181B] border-[#18181B] text-white' : 'bg-white border-[#E2E6EC] text-[#475569]'
                     }`}
                   >
@@ -1352,8 +1352,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             />
             <div className="text-[9.5px] text-[#64748B] leading-snug">
               {String(params.branch_mode ?? 'parallel_fanout') === 'exclusive_split'
-                ? '同层所有 Exclusive Split 并行分支按权重互斥分流（如 GR 10% / DLRM-A 40% / DLRM-B 50%），随后共同汇聚至下游 DLRM。'
-                : '并行扇出模式：每条请求以设定概率独立调用本节点（如多路召回 ANN 100% || GR 10%）。'}
+                ? 'Exclusive Split routes each request to one sibling branch by normalized weight (e.g., GR 10% / DLRM-A 40% / DLRM-B 50%) before merging downstream.'
+                : 'Parallel Fan-Out invokes this operator independently per request at the configured sample rate (e.g., Vector Index 100% || GR 10%).'}
             </div>
           </div>
         )}
@@ -1362,16 +1362,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {nodeObj && (kind === 'small_llm_pool' || kind === 'dlrm_ranker' || kind === 'gr_onerec') && (
           <div className="p-2 rounded-md bg-[#F8FAFC] border border-[#E2E6EC] space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#1E3A8A]">
+              <span className="text-[12px] font-semibold uppercase tracking-wider text-[#1E3A8A]">
                 GPU Model / Heterogeneous Mix
               </span>
-              <span className="text-[9px] font-mono text-[#64748B]">Multi-GPU-Type</span>
+              <span className="text-[11px] font-mono text-[#64748B]">Multi-GPU-Type</span>
             </div>
             <Field label="Preferred Single GPU Type">
               <select
                 value={String(params.gpu_type ?? '')}
                 onChange={(e) => setParam('gpu_type', e.target.value || undefined)}
-                className="w-full bg-white border border-[#D1D5DB] rounded px-2 py-1 text-xs font-mono text-[#111827]"
+                className="w-full bg-white border border-[#D1D5DB] rounded px-2 py-1 text-[13px] font-mono text-[#111827]"
               >
                 <option value="">Auto (Fleet Default / Mix Below)</option>
                 <option value="V100S-32GB">V100S-32GB (32G · 1.0× ref)</option>
@@ -1381,13 +1381,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               </select>
             </Field>
             <div className="space-y-1">
-              <div className="flex items-center justify-between text-[10px] text-[#475569]">
+              <div className="flex items-center justify-between text-[12px] text-[#475569]">
                 <span>Single-Model Mixed GPUs (replicas per type)</span>
                 {Object.values((params.gpu_mix as Record<string, number> | undefined) ?? {}).some((v) => v > 0) && (
                   <button
                     type="button"
                     onClick={() => setParam('gpu_mix', {})}
-                    className="text-[9px] text-[#1D4ED8] hover:underline"
+                    className="text-[11px] text-[#1D4ED8] hover:underline"
                   >
                     Clear Mix
                   </button>
@@ -1399,7 +1399,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   const val = Number(curMix[gt] ?? 0);
                   return (
                     <div key={gt} className="flex items-center justify-between gap-1 bg-white border border-[#E2E6EC] rounded px-1.5 py-1">
-                      <span className="text-[10px] font-mono text-[#334155] truncate">{gt.split('-')[0]}</span>
+                      <span className="text-[12px] font-mono text-[#334155] truncate">{gt.split('-')[0]}</span>
                       <input
                         type="number"
                         min={0}
@@ -1417,7 +1417,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                             else setParam('num_replicas', total);
                           }
                         }}
-                        className="w-11 text-right font-mono text-[11px] border border-[#D1D5DB] rounded px-1 py-0.5"
+                        className="w-11 text-right font-mono text-[13px] border border-[#D1D5DB] rounded px-1 py-0.5"
                       />
                     </div>
                   );
@@ -1453,7 +1453,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   const val = e.target.value || null;
                   onUpdateNode(nodeObj.id, { physical_node_id: val });
                 }}
-                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs font-mono text-[#111827]"
+                className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px] font-mono text-[#111827]"
               >
                 <option value="">Auto Bin-Pack (Least Loaded)</option>
                 {affinityOptions.map((hostId) => (
@@ -1467,7 +1467,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             {supportsSoftTimeout && (
               <div className="p-2 rounded-md bg-[#F7F8FA] border border-[#E2E6EC] space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-[#475569]">
+                  <span className="text-[12px] font-semibold uppercase tracking-wider text-[#475569]">
                     Soft Timeout Truncation
                   </span>
                   <button
@@ -1479,7 +1479,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                         onUpdateNode(nodeObj.id, { timeout_ms: 15, on_timeout: 'partial_degrade' });
                       }
                     }}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                    className={`px-1.5 py-0.5 rounded text-[12px] font-mono border ${
                       nodeObj.timeout_ms && nodeObj.timeout_ms > 0
                         ? 'bg-[#18181B] border-[#18181B] text-white'
                         : 'bg-white border-[#D1D5DB] text-[#64748B]'
@@ -1504,7 +1504,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       <select
                         value={nodeObj.on_timeout ?? 'partial_degrade'}
                         onChange={(e) => onUpdateNode(nodeObj.id, { on_timeout: e.target.value as TimeoutAction })}
-                        className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs"
+                        className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px]"
                       >
                         <option value="partial_degrade">Partial Degrade (Proceed w/ Partial)</option>
                         <option value="fail">Hard Fail Branch</option>
@@ -1522,11 +1522,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {/* A/B Baseline Selector */}
         {compareMode && (
           <div className="pt-3 border-t border-[#E2E6EC] space-y-2">
-            <div className="flex items-center gap-1.5 text-[#1D4ED8] font-semibold text-[11px]">
+            <div className="flex items-center gap-1.5 text-[#1D4ED8] font-semibold text-[13px]">
               <GitCompare className="w-3.5 h-3.5" />
               <span>A/B Baseline</span>
             </div>
-            <p className="text-[10px] text-[#64748B] font-mono truncate">{baselineBlueprint.name}</p>
+            <p className="text-[12px] text-[#64748B] font-mono truncate">{baselineBlueprint.name}</p>
             <div className="grid grid-cols-2 gap-1.5">
               {[
                 { id: 'preset', label: 'Preset Base' },
@@ -1543,7 +1543,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       v.id as 'preset' | 'no_gr' | 'naive_colocate' | 'lru_recompute' | 'http_json',
                     )
                   }
-                  className="px-2 py-1 rounded-md bg-[#F7F8FA] hover:bg-[#EFF6FF] border border-[#E2E6EC] text-[10px] text-[#334155] hover:text-[#1D4ED8] font-medium"
+                  className="px-2 py-1 rounded-md bg-[#F7F8FA] hover:bg-[#EFF6FF] border border-[#E2E6EC] text-[12px] text-[#334155] hover:text-[#1D4ED8] font-medium"
                 >
                   vs. {v.label}
                 </button>
@@ -1558,7 +1558,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
 const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
   <div>
-    <label className="block text-[11px] font-medium text-[#334155] mb-1">{label}</label>
+    <label className="block text-[13px] font-medium text-[#334155] mb-1">{label}</label>
     {children}
   </div>
 );
@@ -1571,7 +1571,7 @@ const NodeGroupSelect: React.FC<{ value: NodeGroup; onChange: (g: NodeGroup) => 
     <select
       value={value}
       onChange={(e) => onChange(e.target.value as NodeGroup)}
-      className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-xs"
+      className="w-full bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px]"
     >
       <option value="cpu_pool">CPU Nodes (Fallback to GPU Nodes if 0 CPU)</option>
       <option value="gpu_pool">Colocate on GPU Nodes (Idle CPU/DRAM)</option>
@@ -1584,7 +1584,7 @@ const RemoveButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
   <button
     type="button"
     onClick={onClick}
-    className="w-full mt-1 flex items-center justify-center gap-1.5 py-1.5 rounded-md border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] text-[11px] font-medium"
+    className="w-full mt-1 flex items-center justify-center gap-1.5 py-1.5 rounded-md border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] text-[13px] font-medium"
   >
     <Trash2 className="w-3.5 h-3.5" />
     Remove Instance from DAG
@@ -1597,7 +1597,7 @@ const ToggleRow: React.FC<{ label: string; checked: boolean; onChange: (v: boole
   onChange,
 }) => (
   <label className="flex items-center justify-between gap-2 cursor-pointer py-0.5">
-    <span className="text-[11px] text-[#334155]">{label}</span>
+    <span className="text-[13px] text-[#334155]">{label}</span>
     <button
       type="button"
       role="switch"
