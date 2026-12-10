@@ -318,6 +318,11 @@ for (const [k, v] of Object.entries(ZH)) ZH_NORM.set(k.replace(/&amp;/g, '&').tr
 function translate(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
+  const num = trimmed.match(/^(\d+ · )(.+)$/);
+  if (num) {
+    const inner = translate(num[2]);
+    if (inner !== null) return text.replace(trimmed, num[1] + inner);
+  }
   const hit = ZH_NORM.get(trimmed);
   if (hit) return text.replace(trimmed, hit);
   if (trimmed.endsWith(':') || trimmed.endsWith('：')) {

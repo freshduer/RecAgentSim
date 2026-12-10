@@ -1352,7 +1352,7 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 1. Small (4 GPU · Present · 0-LLM) ─────────────────────────────────
         _pack(
             "preset_t1_small_recsys",
-            "Single-Node Data/Rec Pipeline (4 GPU · 0-LLM)",
+            "1 · Single-Node Data/Rec Pipeline (4 GPU · 0-LLM)",
             "1×4 V100S + 1 CPU · Vector Index → Feature Store → Coarse → DLRM-DCNv2 → Rerank → Rules (6 stages, 200 QPS)",
             "4 GPU · 0-LLM",
             BlueprintConfig(
@@ -1392,7 +1392,7 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 2. Medium (12 GPU · Present · 0-LLM) ───────────────────────────────
         _pack(
             "preset_t2_medium_multitask_funnel",
-            "Pure Data/Rec Pipeline (12 GPU · 0-LLM Multi-Table)",
+            "2 · Pure Data/Rec Pipeline (12 GPU · 0-LLM Multi-Table)",
             "3×4 V100S + 3 CPU · 3-Way Recall → Feature Store → GPU Coarse → CTR||CVR (256G Hybrid Cache) → Fusion → Rerank (380 QPS)",
             "12 GPU · 0-LLM",
             BlueprintConfig(
@@ -1432,7 +1432,7 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 3. Large (16 GPU · Present→Next · 0-LLM) ───────────────────────────
         _pack(
             "preset_t3_industrial_gr_dlrm_split",
-            "Generative Split-Merge Pipeline (16 GPU · GR + DLRM)",
+            "3 · Generative Split-Merge Pipeline (16 GPU · GR + DLRM)",
             "4×4 V100S + 3 CPU · Multi-Recall w/ 10% OneRec-MoE → Coarse → Split [GR 10% / DCNv2 40% / DIN 50%] → Fusion → Rerank (200 QPS)",
             "16 GPU · GR Split",
             BlueprintConfig(
@@ -1472,7 +1472,7 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 4. XLarge (20 GPU · Future Hetero · 0-LLM) ─────────────────────────
         _pack(
             "preset_t4_hetero_nextgen_gr_cluster",
-            "Heterogeneous Fleet Pipeline (20 GPU · A100 + 4090 + V100S)",
+            "4 · Heterogeneous Fleet Pipeline (20 GPU · A100 + 4090 + V100S)",
             "5 Hetero GPU Nodes + 4 CPU · 22% OneRec-1.0B (A100) + GPU Coarse + Multi-GPU Mix DCNv2 (4090+V100S) + Wukong Fusion (280 QPS)",
             "20 GPU · Hetero",
             BlueprintConfig(
@@ -1512,7 +1512,7 @@ def _build_presets() -> List[Dict[str, Any]]:
         # ── 5. Future (24 GPU · Agentic Full-Stack Dual-Mode) ──────────────────
         _pack(
             "preset_t5_future_agentic_fullstack",
-            "Agentic Data Pipeline (24 GPU · Dual-Mode)",
+            "5 · Agentic Data Pipeline (24 GPU · Dual-Mode)",
             "4×A100 + 8×4090 + 12×V100S · Small-LLM (A100+4090 Mix, Turn-2 EE) + Materialized Feed Cache + OneRec + Multi-Stage Ranker + Guardrail",
             "24 GPU · Agentic",
             BlueprintConfig(
