@@ -105,13 +105,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   return (
     <header className="shrink-0 border-b border-[#E2E6EC] bg-white z-20 flex flex-col">
       {/* Row 1: Brand + Preset Selector + Primary Actions */}
-      <div className="h-12 px-3.5 flex items-center justify-between gap-2">
+      <div className="min-h-12 px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-semibold text-[15px] tracking-tight text-[#111827] whitespace-nowrap">
             RecAgentSim Studio
-          </span>
-          <span className="text-[12px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-[#F7F8FA] text-[#475569] border border-[#E2E6EC] whitespace-nowrap">
-            v3.0 · Perf-First
           </span>
           {isPureRecSys && (
             <span className="hidden xl:inline text-[12px] font-mono px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE] whitespace-nowrap">
@@ -122,7 +119,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 
         {/* Preset dropdown */}
         <div className="flex items-center gap-1.5 min-w-0">
-          <span className="hidden xl:inline text-[12px] font-medium uppercase tracking-wider text-[#64748B]">
+          <span className="text-[12px] font-medium uppercase tracking-wider text-[#64748B]">
             Preset
           </span>
           <select
@@ -131,7 +128,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               const found = presets.find((p) => p.id === e.target.value);
               if (found) onSelectPreset(found);
             }}
-            className="max-w-[340px] bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px] text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
+            className="min-w-0 w-full max-w-[340px] truncate bg-white border border-[#D1D5DB] rounded-md px-2 py-1 text-[13px] text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
           >
             <option value="" disabled>
               Custom Pipeline (Edited DAG)
