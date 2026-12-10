@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/54f19d32-33ad-4c18-83eb-475f16dcc22e
+
 # RecAgentSim (Rec-Vidur) v3.2
 
 Performance-first discrete-event simulator and visual workbench for capacity planning and bottleneck diagnosis of **distributed RecSys** (0-LLM) and **agentic RecSys** (small LLM + RecSys DAG) clusters.
