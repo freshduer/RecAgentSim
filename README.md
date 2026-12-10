@@ -25,7 +25,14 @@ OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" \
 OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" .venv/bin/pytest -q tests/
 ```
 
-Studio ships 8 presets (paper experiments, v2 sharded DLRM, v3 pure RecSys, v3.2 heterogeneous fleet). Full UI guide and tutorials (中文): [docs/STUDIO_GUIDE_AND_TUTORIAL.md](docs/STUDIO_GUIDE_AND_TUTORIAL.md).
+Studio ships 5 progressive presets (1 · Small 4-GPU 0-LLM → 2 · Medium 12-GPU → 3 · Large 16-GPU GR+DLRM split → 4 · XLarge 20-GPU heterogeneous → 5 · Future 24-GPU agentic).
+
+Studio UI notes:
+- The UI and all backend diagnostics/suggestions are in English by default; use the **EN | 中** toggle in the top bar to switch to Chinese (choice is saved in the browser; English mode is never altered). Backend-generated messages are translated client-side via templates in `studio_ui/src/i18n.tsx`; untranslated strings stay English — add entries there to extend coverage.
+- After changing backend code, restart `uvicorn`; after changing frontend code, re-run `npm run build`.
+- "Find Max Capacity" probes the load-vs-p99 curve and reports the max sustainable QPS and top bottlenecks.
+
+Full UI guide and tutorials (中文): [docs/STUDIO_GUIDE_AND_TUTORIAL.md](docs/STUDIO_GUIDE_AND_TUTORIAL.md).
 
 ## Repository layout
 
@@ -35,7 +42,7 @@ Studio ships 8 presets (paper experiments, v2 sharded DLRM, v3 pure RecSys, v3.2
 | `rec_sim/planner/`, `rec_sim/api/`, `studio_ui/` | Auto-planner, FastAPI server, React Studio |
 | `profiler/`, `data/profiles/` | Real-hardware microbenchmarks and measured CSV profiles |
 | `ground_truth/`, `slurm/` | Real-cluster runners and sbatch scripts |
-| `experiments/`, `data/validation_v3/`, `figures/` | Validation scripts, reports, figures |
+| `experiments/`, `data/validation_v3/`, `figures/` | Validation scripts, reports, figures (`figures/vldb/` via `experiments/plot_vldb_paper_figs.py`) |
 
 ## Validation (measured vs. simulated)
 
